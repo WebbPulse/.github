@@ -8,7 +8,7 @@ description: >-
 
 inputs:
   needs-json:
-    description: "The caller's `needs` context, passed as `${{ toJSON(needs) }}`."
+    description: "The caller's needs context serialised with the toJSON expression function."
     required: true
   allow-skipped:
     description: "`true` treats a skipped job as passing; `false` fails on it."

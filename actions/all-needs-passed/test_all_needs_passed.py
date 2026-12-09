@@ -127,3 +127,12 @@ def test_action_passes_inputs_through_env() -> None:
     assert step["env"]["GATE_ALLOW_SKIPPED"] == "${{ inputs.allow-skipped }}"
     assert action["inputs"]["needs-json"]["required"] is True
     assert action["inputs"]["allow-skipped"]["default"] == "true"
+
+
+def test_descriptions_hold_no_expressions() -> None:
+    """The runner evaluates expressions in input descriptions, so none may carry one."""
+    action = yaml.safe_load((HERE / "action.yml").read_text(encoding="utf-8"))
+    descriptions = [action["description"]] + [
+        spec["description"] for spec in action["inputs"].values()
+    ]
+    assert all("${{" not in text for text in descriptions)
