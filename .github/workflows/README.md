@@ -2073,6 +2073,46 @@ fails when the reply is empty, is `None`, or holds more than one line.
 
 ---
 
+## `actions/all-needs-passed`
+
+A composite action that is the body of every repository's required `all-checks-passed`
+job. It replaces the inline step each product carried a copy of, which grepped
+`toJSON(needs)` for `"result": *"(failure|cancelled)"` and so depended on the JSON's
+whitespace. The action parses the document with `jq` and reads each job's `result`
+field.
+
+The job stays in the caller, because its `needs:` list is per repository and the
+rulesets in WebbPulse-Platform require the check by the name `all-checks-passed`:
+
+```yaml
+  all-checks-passed:
+    name: all-checks-passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [lint, test, build]
+    if: always()
+    steps:
+      - name: Fail unless every upstream job passed
+        uses: WebbPulse/.github/actions/all-needs-passed@v3
+        with:
+          needs-json: ${{ toJSON(needs) }}
+```
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `needs-json` | required | The caller's `needs` context, as `${{ toJSON(needs) }}`. |
+| `allow-skipped` | `"true"` | `"false"` also fails on a skipped job. |
+
+The step prints one `::error::` line per upstream job whose result is anything other
+than `success`, or `skipped` while skips are allowed, so `failure` and `cancelled`
+each name their job. An empty `{}` passes, since a gate with no upstream jobs has
+nothing to fail. Input that is not a JSON object, or an `allow-skipped` other than
+`true` or `false`, fails the step rather than passing vacuously. Without `if: always()`
+the gate job is itself skipped when an upstream job fails, and a skipped required check
+counts as passing, so the caller must keep it.
+
+---
+
 ## `check-runs-gate.yml`
 
 Answers one question, **are the checks on this exact commit actually green**, in a way
