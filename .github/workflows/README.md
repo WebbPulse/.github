@@ -1316,7 +1316,8 @@ frontend requests need minted CloudFront signed cookies. `gate-signing-key-ssm-p
 signing key is read from SSM by the suite so the PEM never reaches the workflow. All three are
 empty in production, which has no gate.
 
-**The check run is always published.** The last step runs under `if: always()` with
+**The check run is always published** once the suite job runs, unless a push run yields to a
+deploy that appeared during the Terraform wait. The last step runs under `if: always()` with
 `checks: write` and creates a check named `check-name` on the `sha` input, defaulting to the
 caller's `github.sha`. Its summary links the run, reports the suite outcome, and lists the
 failed test ids parsed out of the junit report when one was written. The job itself still
@@ -1326,7 +1327,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | --- | --- | --- | --- |
 | `environment` | string | `""` | `staging` or `production`. Empty derives it from the deployed branch. |
 | `sha` | string | `""` | Commit the check run lands on. Empty lets the gate resolve it. |
-| `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. Empty disables the sibling wait. |
+| `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. On a `push` run, any of them having a run on the commit makes the push run yield. Empty disables the sibling wait. |
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
 | `api-base-url` | string | `""` | Empty reads `vars.E2E_API_BASE_URL`. |
@@ -1383,6 +1384,9 @@ on:
     workflows: ["Deploy Backend", "Frontend Deploy"]
     types: [completed]
     branches: [main, staging]
+  push:
+    branches: [staging, main]
+    paths: ["terraform/**"]
   workflow_dispatch:
 
 permissions:
@@ -1410,6 +1414,14 @@ jobs:
     secrets:
       E2E_USER_PASSWORD: ${{ secrets.E2E_USER_PASSWORD }}
 ```
+
+The `push` stanza is what verifies a merge that only changes `terraform/`. Every deploy
+workflow is path filtered to application code, so such a merge starts no deploy and therefore
+no `workflow_run` e2e, and the release check would otherwise read an older commit's result.
+Point `paths` at the directory the product's plane workspaces watch, and pass
+`terraform-workspaces` so the suite runs after the apply. A commit that touches both
+application code and `terraform/` fires the push run and a deploy, and the push run yields to
+the deploy-triggered run, so the commit still gets exactly one suite.
 
 `deploy-workflows` must list the same workflow names as the `workflow_run` trigger. List
 order only breaks a tie between deploys that finished in the same second. `actions: read` is what lets the gate poll sibling runs, and `checks: write`
@@ -1440,9 +1452,18 @@ gh api repos/<owner>/<repo>/environments/staging/deployment-branch-policies -f n
 The first job decides whether this run owns the suite, which commit it verifies, and which
 environment it targets.
 
-- On `workflow_dispatch`, when `deploy-workflows` is empty, or on any event that is not
-  `workflow_run`, the run owns the suite. The commit is the `sha` input or `github.sha`, and
-  the environment is the `environment` input or derived from `github.ref_name`.
+- On `workflow_dispatch`, when `deploy-workflows` is empty, or on any event that is neither
+  `workflow_run` nor `push`, the run owns the suite. The commit is the `sha` input or
+  `github.sha`, and the environment is the `environment` input or derived from
+  `github.ref_name`.
+- On `push` with `deploy-workflows` set, the commit is the `sha` input or `github.sha` and the
+  environment is derived from the pushed branch the same way. The gate looks up runs of every
+  listed name on that commit. If any exists, whatever its state, the commit also changed
+  application code, so the run that deploy triggers owns the suite: the push run yields with
+  a notice and publishes no check run. If none exists, the push run owns the suite.
+- A deploy can be queued a moment after the push run's gate looked. The suite job therefore
+  looks again once the `terraform-workspaces` wait has finished, and if a listed deploy now
+  has a run on the commit it yields the same way, skipping the suite and the check run.
 - On `workflow_run` the triggering deploy must have concluded `success`, otherwise the suite
   is skipped. The commit is the deploy's `head_sha`, and the environment is `production` when
   the deploy's branch equals `production-branch` and `staging` otherwise. An explicit
