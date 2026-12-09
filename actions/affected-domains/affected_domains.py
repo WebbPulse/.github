@@ -8,6 +8,11 @@ entrypoint import closure contains it, and anything that rebuilds every image
 belongs to all of them. The result drives which CI shards and which deploys
 actually run.
 
+In `ci` mode the test tree is walked the same way. A domain's shard loads every
+file under `tests/domains/<name>/`, the `conftest.py` and `__init__.py` files above
+it, and everything those import, so a change to any file in that closure runs the
+shard, and a test data file outside a domain runs every shard.
+
 The walk is static, so it holds for the image that ships without importing
 anything. Module level and function body imports are both followed, TYPE_CHECKING
 blocks are skipped, and the lazy per-domain router loaders are attributed only to
@@ -155,22 +160,44 @@ def read_reachability_config(work_dir):
 
 
 class ImportGraph:
-    """Module level and function body `app` imports for every file under `app/`."""
+    """Module level and function body imports, within one package, for every file in it.
 
-    def __init__(self, app_dir):
-        self.app_dir = app_dir
-        self.work_dir = app_dir.parent
-        self.files = {
-            path for path in app_dir.rglob("*.py") if "__pycache__" not in path.parts
+    The package is the top level directory the graph is built over, such as `app`
+    or `tests`, and only imports of that package are followed. A `pytest_plugins`
+    list naming modules of the package counts as an eager import of each.
+    """
+
+    def __init__(self, root: Path) -> None:
+        """Parse every Python file under the package root.
+
+        Args:
+            root: The package directory, an immediate child of the working directory.
+        """
+        self.root: Path = root
+        self.package: str = root.name
+        self.work_dir: Path = root.parent
+        self.files: set[Path] = {
+            path for path in root.rglob("*.py") if "__pycache__" not in path.parts
         }
         self.eager = {}
         self.lazy = {}
         for path in self.files:
             self.eager[path], self.lazy[path] = self._edges(path)
 
+    def in_package(self, module: str) -> bool:
+        """Whether a dotted module name belongs to the graph's package.
+
+        Args:
+            module: A dotted module name.
+
+        Returns:
+            True when the module is the package itself or one of its submodules.
+        """
+        return module == self.package or module.startswith(self.package + ".")
+
     def module_files(self, module):
         """Every file that importing the dotted module executes."""
-        if not module.startswith("app"):
+        if not self.in_package(module):
             return []
         parts = module.split(".")
         found = []
@@ -191,7 +218,7 @@ class ImportGraph:
         a closure reaches one particular module, since every closure reaches
         `app/__init__.py`.
         """
-        if not module.startswith("app"):
+        if not self.in_package(module):
             return None
         parts = module.split(".")
         leaf = self.work_dir.joinpath(*parts).with_suffix(".py")
@@ -219,7 +246,7 @@ class ImportGraph:
                 prefix = ".".join(base + ((node.module,) if node.module else ()))
             else:
                 prefix = node.module or ""
-            if prefix.startswith("app"):
+            if self.in_package(prefix):
                 found.extend(self.module_files(prefix))
                 for alias in node.names:
                     found.extend(self.module_files(f"{prefix}.{alias.name}"))
@@ -238,6 +265,9 @@ class ImportGraph:
                     continue
                 if isinstance(child, (ast.Import, ast.ImportFrom)):
                     (lazy if in_function else eager).update(resolve(child))
+                if not in_function:
+                    for module in _plugin_modules(child):
+                        eager.update(self.module_files(module))
                 visit(child, in_function)
 
         try:
@@ -246,6 +276,36 @@ class ImportGraph:
             return eager, lazy
         visit(tree, False)
         return eager, lazy
+
+
+def _plugin_modules(node: ast.AST) -> list[str]:
+    """The module names a module level `pytest_plugins` assignment lists.
+
+    Args:
+        node: A statement of the module being parsed.
+
+    Returns:
+        Each string the assignment names, or an empty list for any other statement.
+    """
+    if isinstance(node, ast.Assign):
+        targets = node.targets
+        value = node.value
+    elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        targets = [node.target]
+        value = node.value
+    else:
+        return []
+    if not any(isinstance(target, ast.Name) and target.id == "pytest_plugins" for target in targets):
+        return []
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return [value.value]
+    if isinstance(value, (ast.List, ast.Tuple)):
+        return [
+            element.value
+            for element in value.elts
+            if isinstance(element, ast.Constant) and isinstance(element.value, str)
+        ]
+    return []
 
 
 def domain_of(path, domains_dir):
@@ -267,7 +327,7 @@ def build_closures(graph, domains):
     domain is a per-domain router loader: it counts for `<name>` alone, never for
     whoever happens to reach the loader.
     """
-    domains_dir = graph.app_dir / "domains"
+    domains_dir = graph.root / "domains"
 
     loader_edges = {domain: set() for domain in domains}
     for path in graph.files:
@@ -308,6 +368,45 @@ def build_closures(graph, domains):
                 break
             reached = grown
         closures[domain] = reached
+    return closures
+
+
+def build_test_closures(graph: ImportGraph, domains: list[str]) -> dict[str, set[Path]]:
+    """Every test file each domain's shard loads, keyed by domain name.
+
+    A shard collects `tests/domains/<name>/`, so it loads every file there, the
+    `conftest.py` and package `__init__.py` files on the way down to it, and the
+    transitive imports of all of those, eager or lazy alike, since a test runs its
+    function bodies.
+
+    Args:
+        graph: The import graph of the `tests` package.
+        domains: The domain names discovered under `app/domains/`.
+
+    Returns:
+        The files each domain's shard loads.
+    """
+    tests_dir = graph.root
+    domains_dir = tests_dir / "domains"
+    ancestors = {
+        directory / name
+        for directory in (tests_dir, domains_dir)
+        for name in ("conftest.py", "__init__.py")
+    } & graph.files
+
+    closures: dict[str, set[Path]] = {}
+    for domain in domains:
+        own_dir = domains_dir / domain
+        seen: set[Path] = set()
+        stack = [path for path in graph.files if own_dir in path.parents] + sorted(ancestors)
+        while stack:
+            current = stack.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            stack.extend(graph.eager.get(current, ()))
+            stack.extend(graph.lazy.get(current, ()))
+        closures[domain] = seen
     return closures
 
 
@@ -369,11 +468,24 @@ def is_readme(name):
     return name.upper().startswith("README")
 
 
-def attribute(paths, *, work_dir_rel, mode, unattributed, extra_full_paths, domains, closures, name_owners, work_dir):
+def attribute(
+    paths,
+    *,
+    work_dir_rel,
+    mode,
+    unattributed,
+    extra_full_paths,
+    domains,
+    closures,
+    name_owners,
+    work_dir,
+    test_closures: dict[str, set[Path]] | None = None,
+):
     """Map each changed path to the domains it affects.
 
     Returns the per-path attribution, whether every domain is forced, and whether
-    the shared CI shard has to run.
+    the shared CI shard has to run. `test_closures` holds the files each domain's
+    test shard loads, and is only read in `ci` mode.
     """
     all_domains = set(domains)
     attribution = {}
@@ -384,7 +496,6 @@ def attribute(paths, *, work_dir_rel, mode, unattributed, extra_full_paths, doma
     common_prefix = f"{work_dir_rel}/app/common"
     app_prefix = f"{work_dir_rel}/app"
     tests_prefix = f"{work_dir_rel}/tests"
-    test_domains_prefix = f"{tests_prefix}/domains"
 
     for path in paths:
         if matches_any(path, extra_full_paths):
@@ -450,12 +561,22 @@ def attribute(paths, *, work_dir_rel, mode, unattributed, extra_full_paths, doma
             shared = True
             continue
 
-        if under(path, test_domains_prefix):
-            rest = path[len(test_domains_prefix) + 1 :].split("/")
-            if mode == "ci" and len(rest) >= 2 and rest[0] in all_domains:
-                attribution[path] = ("test-domain", {rest[0]})
-            else:
-                attribution[path] = ("test-domain", set())
+        if under(path, tests_prefix) and mode == "ci":
+            label, owners = _test_attribution(
+                path[len(tests_prefix) + 1 :],
+                work_dir / relative,
+                domains=domains,
+                test_closures=test_closures or {},
+            )
+            attribution[path] = (label, owners)
+            if label in FORCING_TEST_LABELS:
+                forced = True
+            if label not in DOMAIN_TEST_LABELS:
+                shared = True
+            continue
+
+        if under(path, f"{tests_prefix}/domains"):
+            attribution[path] = ("test-domain", set())
             continue
 
         attribution[path] = ("support", set())
@@ -466,6 +587,55 @@ def attribute(paths, *, work_dir_rel, mode, unattributed, extra_full_paths, doma
         shared = False
 
     return attribution, forced, shared
+
+
+DOMAIN_TEST_LABELS = frozenset({"test-domain", "test-domain-imported"})
+"""Test attributions that belong to a domain's own tree, so they skip the shared shard."""
+
+FORCING_TEST_LABELS = frozenset({"test-conftest", "test-data"})
+"""Test attributions that run every domain shard."""
+
+
+def _test_attribution(
+    inner: str,
+    absolute: Path,
+    *,
+    domains: list[str],
+    test_closures: dict[str, set[Path]],
+) -> tuple[str, set[str]]:
+    """Label a changed file under `tests/` and name the domain shards it affects.
+
+    A file under `tests/domains/<name>/` belongs to `<name>`, plus every other
+    domain whose shard imports it. A `conftest.py` at `tests/` or `tests/domains/`
+    is loaded by every shard. A Python file anywhere else belongs to the shards
+    whose closure reaches it, and a data file outside a domain, which the walk
+    cannot follow, belongs to every shard.
+
+    Args:
+        inner: The path relative to the `tests` directory.
+        absolute: The file's absolute path.
+        domains: The domain names discovered under `app/domains/`.
+        test_closures: The files each domain's shard loads.
+
+    Returns:
+        The attribution label and the domains it affects.
+    """
+    parts = inner.split("/")
+    name = parts[-1]
+    reached = {domain for domain in domains if absolute in test_closures.get(domain, set())}
+
+    if len(parts) >= 3 and parts[0] == "domains" and parts[1] in domains:
+        owners = {parts[1]} | reached
+        return ("test-domain" if owners == {parts[1]} else "test-domain-imported", owners)
+    if name == "conftest.py" and parts[:-1] in ([], ["domains"]):
+        return ("test-conftest", set(domains))
+    if not name.endswith(".py"):
+        if is_readme(name):
+            return ("support", set())
+        return ("test-data", set(domains))
+    if reached:
+        return ("test-support", reached)
+    return ("support", set())
 
 
 def _domain_file_owners(absolute, owning_domain, domains, closures, name_owners):
@@ -588,6 +758,10 @@ def main(argv=None):
         closures = build_closures(graph, domains)
         config = read_reachability_config(work_dir)
         name_owners = by_name_owners(graph, closures, config, domains)
+        tests_dir = work_dir / "tests"
+        test_closures: dict[str, set[Path]] = {}
+        if args.mode == "ci" and tests_dir.is_dir():
+            test_closures = build_test_closures(ImportGraph(tests_dir), domains)
 
         attribution, forced, shared = attribute(
             paths,
@@ -599,6 +773,7 @@ def main(argv=None):
             closures=closures,
             name_owners=name_owners,
             work_dir=work_dir,
+            test_closures=test_closures,
         )
         affected = set()
         for _label, owners in attribution.values():

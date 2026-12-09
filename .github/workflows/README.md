@@ -1991,8 +1991,11 @@ contains an `entrypoint.py`, which is the same thing the image build means by `D
 | `<wd>/app/common/**.py` | every domain whose entrypoint closure reaches the file |
 | `<wd>/app/common/**` non Python | every domain, because the walk cannot follow a data file |
 | Other `<wd>/app/**`, for example `app/main.py` | per `unattributed` |
-| `<wd>/tests/domains/<name>/**` | that domain in `ci` mode, nothing in `deploy` mode |
-| Other `<wd>/tests/**`, `<wd>/e2e/**`, `<wd>/scripts/**`, docs | `shared` only in `ci` mode, nothing in `deploy` mode |
+| `<wd>/tests/domains/<name>/**` | in `ci` mode, that domain plus every other domain whose test closure reaches the file; nothing in `deploy` mode |
+| `<wd>/tests/conftest.py`, `<wd>/tests/domains/conftest.py` | in `ci` mode, every domain and `shared`, because every shard loads them; nothing in `deploy` mode |
+| Other `<wd>/tests/**.py` | in `ci` mode, `shared` plus every domain whose test closure reaches the file; nothing in `deploy` mode |
+| Other `<wd>/tests/**` non Python, except `README*` | in `ci` mode, every domain and `shared`, because the walk cannot follow a data file; nothing in `deploy` mode |
+| `<wd>/e2e/**`, `<wd>/scripts/**`, docs, a `README*` under `tests/` | `shared` only in `ci` mode, nothing in `deploy` mode |
 | Anything outside `<wd>/` and not in `extra-full-paths` | nothing |
 
 The action writes a changed path to domains table to `$GITHUB_STEP_SUMMARY`, so a run
@@ -2012,6 +2015,16 @@ belongs to `<name>`, and it additionally belongs to every other domain whose ent
 closure reaches it, so a fix to a module one domain imports from another deploys both
 functions instead of leaving the importer on stale code. A file no closure reaches, such as
 a test helper, stays with `<name>` alone.
+
+### The test walk
+
+In `ci` mode the action builds the same static graph over `<wd>/tests/`, following
+`tests.*` imports, relative imports and `pytest_plugins` entries. A domain's **test
+closure** is every file its shard loads: all of `tests/domains/<name>/`, the `conftest.py`
+and `__init__.py` files at `tests/` and `tests/domains/`, and everything those import,
+whether at module level or inside a test. A change to a shared fixture or helper such as
+`tests/common/factories.py` therefore runs exactly the shards that load it, and a
+per-domain `conftest.py` stays with its domain unless another domain's tests import it.
 
 ### Modules loaded by name
 
