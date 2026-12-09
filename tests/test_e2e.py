@@ -1,0 +1,569 @@
+"""Behaviour of e2e.yml's gate on push events and of the product caller template."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "e2e.yml"
+README = ROOT / ".github" / "workflows" / "README.md"
+TEMPLATE = ROOT / "templates" / "e2e.yml"
+SHA = "c" * 40
+BEFORE = "b" * 40
+OTHER_SHA = "a" * 40
+NAMES = "Deploy Backend, Frontend Deploy"
+
+BACKEND = """\
+name: Deploy Backend
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, staging]
+    paths:
+      - "backend/**"
+      - "!backend/tests/**"
+      - "!backend/README.md"
+      - ".github/workflows/deploy-backend.yml"
+"""
+
+FRONTEND = """\
+name: Frontend Deploy
+on:
+  push:
+    branches: [main, staging]
+    paths: ["frontend/**", ".github/workflows/frontend-deploy.yml"]
+"""
+
+GH_STUB = """\
+import json
+import os
+import sys
+
+state_path = os.environ["GH_STATE"]
+with open(os.environ["GH_FIXTURE"], encoding="utf-8") as handle:
+    fixture = json.load(handle)
+with open(state_path, encoding="utf-8") as handle:
+    state = json.load(handle)
+url = sys.argv[2]
+state["calls"].append(url)
+for prefix, responses in fixture.items():
+    if url.startswith(prefix):
+        index = state["served"].get(prefix, 0)
+        state["served"][prefix] = index + 1
+        response = responses[min(index, len(responses) - 1)]
+        break
+else:
+    response = None
+with open(state_path, "w", encoding="utf-8") as handle:
+    json.dump(state, handle)
+if response is None:
+    sys.stderr.write("HTTP 404: " + url + "\\n")
+    sys.exit(1)
+sys.stdout.write(json.dumps(response))
+"""
+
+YQ_STUB = """\
+import json
+import sys
+
+import yaml
+
+with open(sys.argv[-1], encoding="utf-8") as handle:
+    document = yaml.safe_load(handle)
+if isinstance(document, dict) and True in document:
+    document["on"] = document.pop(True)
+sys.stdout.write(json.dumps(document))
+"""
+
+
+def load_workflow() -> dict[str, object]:
+    """Parse e2e.yml.
+
+    Returns:
+        The parsed workflow document.
+    """
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    return document
+
+
+def gate_steps() -> list[dict[str, object]]:
+    """Return the gate job's steps.
+
+    Returns:
+        The step mappings in order.
+    """
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    gate = jobs["gate"]
+    assert isinstance(gate, dict)
+    steps = gate["steps"]
+    assert isinstance(steps, list)
+    return [step for step in steps if isinstance(step, dict)]
+
+
+def decide_step() -> dict[str, object]:
+    """Return the step that decides whether the run owns the suite.
+
+    Returns:
+        The step whose id is decide.
+    """
+    return next(step for step in gate_steps() if step.get("id") == "decide")
+
+
+def run(workflow_run: dict[str, object] | None = None, *, sha: str = SHA) -> dict[str, object]:
+    """Build one entry of a workflow runs listing.
+
+    Args:
+        workflow_run: Fields that override the defaults.
+        sha: The run's head commit.
+
+    Returns:
+        The run mapping.
+    """
+    return {"id": 1, "name": "Deploy Backend", "head_sha": sha, "status": "queued", "conclusion": None} | (
+        workflow_run or {}
+    )
+
+
+def runs(*entries: dict[str, object]) -> dict[str, object]:
+    """Wrap runs in a workflow runs listing.
+
+    Args:
+        *entries: The runs.
+
+    Returns:
+        The listing body.
+    """
+    return {"workflow_runs": list(entries)}
+
+
+def compare(*files: str) -> dict[str, object]:
+    """Build a compare response that changed the given files.
+
+    Args:
+        *files: The changed paths.
+
+    Returns:
+        The compare body.
+    """
+    return {"files": [{"filename": name} for name in files]}
+
+
+@dataclass
+class Gate:
+    """The finished gate script and what it did.
+
+    Attributes:
+        process: The finished bash process.
+        outputs: The step outputs it wrote.
+        calls: The API paths it requested, in order.
+    """
+
+    process: subprocess.CompletedProcess[str]
+    outputs: dict[str, str]
+    calls: list[str]
+
+    @property
+    def log(self) -> str:
+        """Return stdout and stderr together.
+
+        Returns:
+            The combined output.
+        """
+        return self.process.stdout + self.process.stderr
+
+
+def run_gate(
+    tmp_path: Path,
+    fixture: dict[str, list[object]],
+    *,
+    workflows: dict[str, str] | None = None,
+    with_yq: bool = True,
+    **env: str,
+) -> Gate:
+    """Run the decide step's script for a push to staging with stubbed tools.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: API path prefixes mapped to the responses served in turn; the last repeats.
+        workflows: Workflow file names mapped to their source, the caller's checkout.
+        with_yq: Whether a yq executable is on the PATH.
+        **env: Step environment variables to override.
+
+    Returns:
+        The finished gate.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    stubs = {"gh": GH_STUB, **({"yq": YQ_STUB} if with_yq else {})}
+    for name, body in stubs.items():
+        script = tools / f"{name}.py"
+        script.write_text(body, encoding="utf-8")
+        wrapper = tools / name
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    sleeper = tools / "sleep"
+    sleeper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleeper.chmod(0o755)
+    for binary in ("jq", "bash", "cat", "grep", "sed", "seq", "tr"):
+        found = shutil.which(binary)
+        assert found, f"{binary} is required to run the gate"
+        (tools / binary).symlink_to(found)
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    for name, source in (workflows if workflows is not None else {"deploy-backend.yml": BACKEND, "frontend-deploy.yml": FRONTEND}).items():
+        (checkout / name).write_text(source, encoding="utf-8")
+
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"calls": [], "served": {}}), encoding="utf-8")
+    output = tmp_path / "output"
+    output.write_text("", encoding="utf-8")
+
+    declared = decide_step()["env"]
+    assert isinstance(declared, dict)
+    base = {name: str(value) for name, value in declared.items() if "${{" not in str(value)}
+    environment = {
+        **base,
+        "PATH": str(tools),
+        "GH_TOKEN": "token",
+        "REPOSITORY": "WebbPulse/Example",
+        "EVENT_NAME": "push",
+        "BEFORE_SHA": BEFORE,
+        "WORKFLOWS_DIR": str(checkout),
+        "HEAD_SHA": "",
+        "HEAD_BRANCH": "",
+        "CONCLUSION": "",
+        "THIS_WORKFLOW": "",
+        "THIS_RUN_ID": "",
+        "THIS_RUN_ATTEMPT": "",
+        "DEPLOY_WORKFLOWS": NAMES,
+        "PRODUCTION_BRANCH": "main",
+        "INPUT_ENVIRONMENT": "",
+        "INPUT_SHA": "",
+        "FALLBACK_BRANCH": "staging",
+        "READ_ONLY_ENVIRONMENTS": "production",
+        "GITHUB_SHA": SHA,
+        "GITHUB_OUTPUT": str(output),
+        "GH_FIXTURE": str(fixture_path),
+        "GH_STATE": str(state_path),
+        **env,
+    }
+    assert set(declared) <= set(environment)
+    script = decide_step()["run"]
+    assert isinstance(script, str)
+    process = subprocess.run(  # noqa: S603
+        [str(tools / "bash"), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    return Gate(process=process, outputs=outputs, calls=list(state["calls"]))
+
+
+ON_COMMIT = f"repos/WebbPulse/Example/actions/runs?head_sha={SHA}"
+ON_BRANCH = "repos/WebbPulse/Example/actions/runs?branch=staging"
+COMPARE = f"repos/WebbPulse/Example/compare/{BEFORE}...{SHA}"
+
+
+def test_push_yields_when_a_deploy_already_runs_on_the_commit(tmp_path: Path) -> None:
+    """A deploy run on the pushed commit owns the suite, so the push run yields at once."""
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs(run())]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["sha"] == SHA
+    assert "Deploy Backend has a run" in gate.log
+    assert not any(call.startswith("repos/WebbPulse/Example/compare") for call in gate.calls)
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        ("README.md",),
+        ("docs/guide.md", ".github/workflows/ci.yml"),
+        ("backend/tests/test_api.py", "backend/README.md"),
+        ("terraform/main.tf",),
+    ],
+)
+def test_push_owns_the_suite_when_no_deploy_filter_matches(tmp_path: Path, files: tuple[str, ...]) -> None:
+    """A commit no deploy's push filters match runs the suite against what is deployed."""
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare(*files)], ON_BRANCH: [runs()]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["sha"] == SHA
+    assert gate.outputs["environment"] == "staging"
+    assert "nothing deploys this commit" in gate.log
+    assert "::warning::" not in gate.log
+    assert gate.calls.count(ON_COMMIT + "&per_page=100") == 2
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        ("backend/app/main.py",),
+        ("frontend/src/App.tsx",),
+        (".github/workflows/deploy-backend.yml",),
+        ("README.md", "backend/pyproject.toml"),
+    ],
+)
+def test_push_waits_for_a_matching_deploy_to_start_and_yields(tmp_path: Path, files: tuple[str, ...]) -> None:
+    """A commit a deploy's filters match waits for that deploy's run rather than racing it."""
+    gate = run_gate(
+        tmp_path,
+        {ON_COMMIT: [runs(), runs(), runs(run({"name": "Frontend Deploy"}))], COMPARE: [compare(*files)]},
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert "Frontend Deploy has a run" in gate.log
+    assert gate.calls.count(ON_COMMIT + "&per_page=100") == 3
+    assert ON_BRANCH + "&per_page=100" not in gate.calls
+
+
+def test_push_owns_the_suite_with_a_warning_when_an_expected_deploy_never_starts(tmp_path: Path) -> None:
+    """A predicted deploy that never starts still leaves the commit with a suite run."""
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("backend/app/main.py")], ON_BRANCH: [runs()]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert "::warning::No run of Deploy Backend started" in gate.log
+    assert gate.calls.count(ON_COMMIT + "&per_page=100") == 21
+
+
+@pytest.mark.parametrize(
+    ("overrides", "fixture_compare", "with_yq", "workflows"),
+    [
+        ({"BEFORE_SHA": "0" * 40}, None, True, None),
+        ({}, None, True, None),
+        ({}, {"files": [{"filename": f"docs/{index}.md"} for index in range(300)]}, True, None),
+        ({}, compare("README.md"), False, None),
+        ({}, compare("README.md"), True, {}),
+        ({}, compare("README.md"), True, {"deploy-backend.yml": "name: Deploy Backend\non: [push\n"}),
+    ],
+    ids=["new-branch", "compare-refused", "too-many-files", "no-yq", "no-definitions", "unparseable"],
+)
+def test_push_treats_an_unknown_answer_as_an_expected_deploy(
+    tmp_path: Path,
+    overrides: dict[str, str],
+    fixture_compare: dict[str, object] | None,
+    with_yq: bool,  # noqa: FBT001
+    workflows: dict[str, str] | None,
+) -> None:
+    """When the filters cannot be evaluated the gate waits for a deploy before owning the suite."""
+    fixture: dict[str, list[object]] = {ON_COMMIT: [runs()], ON_BRANCH: [runs()]}
+    if fixture_compare is not None:
+        fixture[COMPARE] = [fixture_compare]
+    gate = run_gate(tmp_path, fixture, workflows=workflows, with_yq=with_yq, **overrides)
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert "could not be evaluated" in gate.log
+    assert "::warning::No run of" in gate.log
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected"),
+    [
+        ("push:\n    branches: [main]\n    paths: ['backend/**']", "do not match"),
+        ("push:\n    branches-ignore: ['stag*']", "do not match"),
+        ("push:\n    tags: ['v*']", "do not match"),
+        ("push:\n    branches: ['**']", "match this commit"),
+        ("push:\n    paths-ignore: ['**/*.md']", "do not match"),
+        ("push:\n    paths-ignore: ['docs/**']", "match this commit"),
+        ("[push, workflow_dispatch]", "match this commit"),
+        ("workflow_dispatch:", "do not match"),
+        ("workflow_run:\n    workflows: [CI]", "could not be evaluated"),
+    ],
+)
+def test_push_evaluates_each_trigger_shape(tmp_path: Path, trigger: str, expected: str) -> None:
+    """Branch, tag and path filters follow GitHub's push filter rules."""
+    separator = " " if trigger.startswith("[") else "\n  "
+    source = f"name: Deploy Backend\non:{separator}{trigger}\n"
+    gate = run_gate(
+        tmp_path,
+        {ON_COMMIT: [runs()], COMPARE: [compare("README.md", "backend/README.md")], ON_BRANCH: [runs()]},
+        workflows={"deploy-backend.yml": source, "frontend-deploy.yml": FRONTEND},
+        DEPLOY_WORKFLOWS="Deploy Backend",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert f"Deploy Backend: its push filters {expected}" in gate.log
+
+
+def test_push_waits_for_a_deploy_of_an_earlier_commit_to_finish(tmp_path: Path) -> None:
+    """The suite verifies a settled environment, not one an earlier commit is still deploying."""
+    earlier = run({"id": 7, "status": "in_progress"}, sha=OTHER_SHA)
+    unrelated = run({"id": 8, "name": "CI", "status": "in_progress"}, sha=OTHER_SHA)
+    gate = run_gate(
+        tmp_path,
+        {
+            ON_COMMIT: [runs()],
+            COMPARE: [compare("README.md")],
+            ON_BRANCH: [runs(earlier, unrelated), runs(earlier, unrelated), runs(unrelated)],
+        },
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.log.count("Waiting for Deploy Backend run 7 on aaaaaaa to finish") == 2
+    assert "CI run 8" not in gate.log
+    assert "::warning::" not in gate.log
+
+
+def test_push_runs_the_suite_with_a_warning_when_an_earlier_deploy_never_settles(tmp_path: Path) -> None:
+    """A deploy stuck in flight bounds the wait, and the commit still gets its check."""
+    earlier = run({"id": 7, "status": "in_progress"}, sha=OTHER_SHA)
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(earlier)]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert "::warning::Still waiting on Deploy Backend run 7" in gate.log
+
+
+def test_push_production_targets_production_read_only(tmp_path: Path) -> None:
+    """A push to the production branch verifies production, read only."""
+    on_main = "repos/WebbPulse/Example/actions/runs?branch=main"
+    gate = run_gate(
+        tmp_path,
+        {ON_COMMIT: [runs()], COMPARE: [compare("docs/x.md")], on_main: [runs()]},
+        FALLBACK_BRANCH="main",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["environment"] == "production"
+    assert gate.outputs["read-only"] == "true"
+
+
+@pytest.mark.parametrize("deploy_workflows", [NAMES, ""])
+def test_dispatch_warns_that_its_check_may_not_satisfy_the_ruleset(tmp_path: Path, deploy_workflows: str) -> None:
+    """A dispatched run owns the suite and says in the job summary how to get a counted check."""
+    summary = tmp_path / "summary.md"
+    gate = run_gate(
+        tmp_path, {}, EVENT_NAME="workflow_dispatch", DEPLOY_WORKFLOWS=deploy_workflows, GITHUB_STEP_SUMMARY=str(summary)
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.calls == []
+    assert "::warning::A dispatched run" in gate.log
+    written = summary.read_text(encoding="utf-8")
+    assert "push or pull_request" in written
+    assert "gh run rerun" in written
+    assert "never merge it by API" in written
+
+
+@pytest.mark.parametrize("event", ["push", "workflow_run"])
+def test_only_a_dispatch_warns_about_the_ruleset(tmp_path: Path, event: str) -> None:
+    """Push and workflow_run runs publish into their own event's suite, so they do not warn."""
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
+    gate = run_gate(tmp_path, {}, EVENT_NAME=event, DEPLOY_WORKFLOWS="", GITHUB_STEP_SUMMARY=str(summary))
+    assert gate.process.returncode == 0, gate.log
+    assert "A dispatched run" not in gate.log
+    assert summary.read_text(encoding="utf-8") == ""
+
+
+def test_gate_checks_out_only_the_pushed_commits_workflows() -> None:
+    """The checkout that feeds the filter evaluation is sparse, credential free and push only."""
+    checkout = next(step for step in gate_steps() if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", str(checkout["uses"]))
+    assert checkout["if"] == "github.event_name == 'push' && inputs.deploy-workflows != ''"
+    options = checkout["with"]
+    assert isinstance(options, dict)
+    assert options["sparse-checkout"] == ".github/workflows"
+    assert options["persist-credentials"] is False
+    assert options["path"] == ".e2e-gate"
+    env = decide_step()["env"]
+    assert isinstance(env, dict)
+    assert env["WORKFLOWS_DIR"] == "${{ github.workspace }}/.e2e-gate/.github/workflows"
+
+
+def test_gate_budget_fits_inside_its_timeout() -> None:
+    """The longest push wait, start plus settle, stays inside the gate job's timeout."""
+    env = decide_step()["env"]
+    assert isinstance(env, dict)
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    gate = jobs["gate"]
+    assert isinstance(gate, dict)
+    longest = (
+        int(env["START_POLL_SECONDS"]) * int(env["START_ATTEMPTS"])
+        + int(env["GRACE_SECONDS"])
+        + int(env["SETTLE_POLL_SECONDS"]) * int(env["SETTLE_ATTEMPTS"])
+    )
+    assert longest < int(gate["timeout-minutes"]) * 60 - 300
+
+
+def load_template() -> dict[object, object]:
+    """Parse the product caller template.
+
+    Returns:
+        The parsed template.
+    """
+    document = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    return document
+
+
+def test_template_runs_on_every_push_to_staging_and_main() -> None:
+    """Every staging and main commit fires the caller, whatever paths it touched."""
+    triggers = load_template()[True]
+    assert isinstance(triggers, dict)
+    assert triggers["push"] == {"branches": ["staging", "main"]}
+    assert "workflow_dispatch" in triggers
+    workflow_run = triggers["workflow_run"]
+    assert isinstance(workflow_run, dict)
+    jobs = load_template()["jobs"]
+    assert isinstance(jobs, dict)
+    caller = jobs["e2e"]
+    assert isinstance(caller, dict)
+    inputs = caller["with"]
+    assert isinstance(inputs, dict)
+    listed = [name.strip() for name in str(inputs["deploy-workflows"]).split(",")]
+    assert listed == workflow_run["workflows"]
+    assert str(caller["uses"]).endswith("/e2e.yml@v3")
+
+
+def test_template_cancels_superseded_runs_per_commit() -> None:
+    """One concurrency group per verified commit, so only a newer run on that commit cancels."""
+    concurrency = load_template()["concurrency"]
+    assert isinstance(concurrency, dict)
+    assert concurrency["cancel-in-progress"] is True
+    group = str(concurrency["group"])
+    assert "github.event.workflow_run.head_sha || github.sha" in group
+    assert "github.event.workflow_run.head_branch || github.ref_name" in group
+
+
+def test_readme_shows_the_template_verbatim() -> None:
+    """The caller shape the README documents is the template file, byte for byte."""
+    readme = README.read_text(encoding="utf-8")
+    template = TEMPLATE.read_text(encoding="utf-8")
+    assert f"```yaml\n{template}```" in readme
+
+
+def test_template_is_valid_for_the_reusable_workflow() -> None:
+    """Every input the template passes is declared by e2e.yml."""
+    triggers = load_workflow()[True]
+    assert isinstance(triggers, dict)
+    declared = triggers["workflow_call"]["inputs"]
+    assert isinstance(declared, dict)
+    jobs = load_template()["jobs"]
+    assert isinstance(jobs, dict)
+    caller = jobs["e2e"]
+    assert isinstance(caller, dict)
+    inputs = caller["with"]
+    assert isinstance(inputs, dict)
+    assert set(inputs) <= set(declared)
+    permissions = caller["permissions"]
+    assert isinstance(permissions, dict)
+    assert permissions["checks"] == "write"
+    assert permissions["actions"] == "read"

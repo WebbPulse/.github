@@ -31,6 +31,10 @@ names live here. Every one of those values arrives from the calling repository a
   unhashed lockfiles, floating installs, undigested images and unlocked Terraform; and
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every
   repository's required `all-checks-passed` gate job.
+- **`templates/e2e.yml`** is the product caller for `e2e.yml`: it runs on every deploy and
+  on every push to `staging` and `main`, so each commit gets an `e2e (<environment>)` check
+  run even when it deploys nothing. It is documented in
+  [`.github/workflows/README.md`](.github/workflows/README.md#the-caller).
 - **`templates/dependabot.yml`** is the Dependabot baseline every repository copies:
   cooldown on version updates, grouped minor and patch bumps, and every ecosystem that
   keeps a hash or digest pin current. It is documented in
