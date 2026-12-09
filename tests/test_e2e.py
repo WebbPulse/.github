@@ -45,6 +45,7 @@ on:
 
 GH_STUB = """\
 import json
+import os
 import sys
 
 state_path = os.environ["GH_STATE"]
