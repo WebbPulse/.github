@@ -354,6 +354,21 @@ def test_codeartifact_credentials_come_from_the_resolved_role(name: str) -> None
 
 
 @pytest.mark.parametrize("name", CODEARTIFACT_CI_WORKFLOWS)
+def test_codeartifact_credentials_default_to_the_domain_region(name: str) -> None:
+    """An empty aws-region falls back to us-west-2, where the CodeArtifact domain lives."""
+    checked = 0
+    for job in workflow_jobs(name).values():
+        for step in load_steps(job):
+            if not str(step.get("uses", "")).startswith("aws-actions/configure-aws-credentials@"):
+                continue
+            inputs = step["with"]
+            assert isinstance(inputs, dict)
+            assert inputs["aws-region"] == "${{ inputs.aws-region || 'us-west-2' }}"
+            checked += 1
+    assert checked > 0
+
+
+@pytest.mark.parametrize("name", CODEARTIFACT_CI_WORKFLOWS)
 def test_shared_ci_never_skips_a_job_on_a_missing_role(name: str) -> None:
     """No job condition looks at the role, so lint, type check, test and build always run."""
     for job in workflow_jobs(name).values():

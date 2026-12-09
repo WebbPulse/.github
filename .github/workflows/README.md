@@ -168,7 +168,7 @@ needed to adopt this.
 | `runs-on` | string | `ubuntu-latest` | Runner label. |
 | `codeartifact-domain` | string | `""` | Non empty enables the CodeArtifact auth step. |
 | `codeartifact-index` | string | `codeartifact` | Name of the `[[tool.uv.index]]` entry the token authenticates. |
-| `aws-region` | string | `""` | Required with `codeartifact-domain`. |
+| `aws-region` | string | `""` | Region for the CodeArtifact token. Empty means `us-west-2`, where the domain lives. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |

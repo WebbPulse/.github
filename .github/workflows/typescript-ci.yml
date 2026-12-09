@@ -228,7 +228,7 @@ jobs:
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
 
       - name: Log in to CodeArtifact for npm
         if: inputs.codeartifact-domain != ''
