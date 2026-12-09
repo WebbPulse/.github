@@ -168,14 +168,27 @@ needed to adopt this.
 | `runs-on` | string | `ubuntu-latest` | Runner label. |
 | `codeartifact-domain` | string | `""` | Non empty enables the CodeArtifact auth step. |
 | `codeartifact-index` | string | `codeartifact` | Name of the `[[tool.uv.index]]` entry the token authenticates. |
-| `aws-region` | string | `""` | Required with `codeartifact-domain`. |
+| `aws-region` | string | `""` | Region for the CodeArtifact token. Empty means `us-west-2`, where the domain lives. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
-| `role-to-assume` | no | Needed only for the CodeArtifact auth step. |
-| `codeartifact-domain-owner` | no | Account id owning the domain. |
+| `role-to-assume` | no | Role that reads CodeArtifact. Empty reads `vars.CI_AWS_ROLE_ARN`, then the org variable `vars.CODEARTIFACT_READ_ROLE_ARN`. See [CodeArtifact role fallback](#codeartifact-role-fallback). |
+| `codeartifact-domain-owner` | no | Account id owning the domain. Empty reads `vars.CODEARTIFACT_DOMAIN_OWNER`, then the account of `vars.CODEARTIFACT_READ_ROLE_ARN`. |
 
 Outputs: none.
+
+### CodeArtifact role fallback
+
+When `codeartifact-domain` is set, each job that installs resolves the role it assumes for the
+CodeArtifact token in this order: the `role-to-assume` secret, the caller's
+`vars.CI_AWS_ROLE_ARN`, then the org variable `vars.CODEARTIFACT_READ_ROLE_ARN`. That org role
+lives in the Artifacts account and can only read packages, so a new product's backend lints,
+type checks, tests and builds on its first PR, before its staging workspace has created a
+product CI role. The domain owner resolves from the `codeartifact-domain-owner` secret,
+`vars.CODEARTIFACT_DOMAIN_OWNER`, then the account id in `vars.CODEARTIFACT_READ_ROLE_ARN`.
+When none of them is set the job fails with an `::error::` naming the variable to set; it is
+never skipped. Callers should not gate their CI job on `vars.CI_AWS_ROLE_ARN`; keep that
+condition only on jobs that need the product account itself.
 
 ### The `codeartifact` index name
 
@@ -261,8 +274,8 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 
 | Secret | Required | Notes |
 | --- | --- | --- |
-| `role-to-assume` | no | Needed only for the CodeArtifact login. |
-| `codeartifact-domain-owner` | no | Account id owning the domain. |
+| `role-to-assume` | no | Role that reads CodeArtifact. Same fallback as `python-ci.yml`. |
+| `codeartifact-domain-owner` | no | Account id owning the domain. Same fallback as `python-ci.yml`. |
 
 ### Scope the npm login
 
@@ -1746,8 +1759,8 @@ commit nobody is looking at.
 
 | Secret | Required | Notes |
 | --- | --- | --- |
-| `role-to-assume` | with `codeartifact-domain` | Reads CodeArtifact and nothing else. Empty reads `vars.CI_AWS_ROLE_ARN`. |
-| `codeartifact-domain-owner` | with `codeartifact-domain` | Empty reads `vars.CODEARTIFACT_DOMAIN_OWNER`. |
+| `role-to-assume` | no | Reads CodeArtifact and nothing else. Same fallback as `python-ci.yml`. |
+| `codeartifact-domain-owner` | no | Same fallback as `python-ci.yml`. |
 
 Outputs: none. The result is the check run.
 
