@@ -192,18 +192,48 @@ jobs:
               ;;
           esac
 
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+          else
+            echo "Reading CodeArtifact through this repository's CI role."
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
       - name: Configure AWS credentials for CodeArtifact
         if: inputs.codeartifact-domain != ''
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          role-to-assume: ${{ secrets.role-to-assume }}
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
           aws-region: ${{ inputs.aws-region }}
 
       - name: Log in to CodeArtifact for npm
         if: inputs.codeartifact-domain != ''
         env:
           CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_DOMAIN_OWNER: ${{ secrets.codeartifact-domain-owner }}
           CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
           CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
         run: |

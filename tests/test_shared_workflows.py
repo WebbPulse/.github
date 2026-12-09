@@ -282,3 +282,205 @@ def test_floci_image_wants_a_digest_and_warns_on_a_bare_tag(
         assert "::" not in result.stdout
     else:
         assert annotation in result.stdout
+
+
+CODEARTIFACT_CI_WORKFLOWS = ("python-ci.yml", "typescript-ci.yml", "e2e-local.yml")
+CI_ROLE = "arn:aws:iam::111111111111:role/product-ci"
+READ_ROLE = "arn:aws:iam::222222222222:role/github-ci-codeartifact-read"
+
+
+def workflow_jobs(name: str) -> dict[str, dict[str, object]]:
+    """Return a shared workflow's jobs keyed by id.
+
+    Args:
+        name: The workflow file name under .github/workflows.
+
+    Returns:
+        Each job mapping keyed by its id.
+    """
+    jobs = parse((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"]
+    assert isinstance(jobs, dict)
+    return {key: job for key, job in jobs.items() if isinstance(job, dict)}
+
+
+def assumes_aws_role(job: dict[str, object]) -> bool:
+    """Say whether a job runs configure-aws-credentials.
+
+    Args:
+        job: One job mapping.
+
+    Returns:
+        True when any step uses aws-actions/configure-aws-credentials.
+    """
+    return any(
+        str(step.get("uses", "")).startswith("aws-actions/configure-aws-credentials@")
+        for step in load_steps(job)
+    )
+
+
+def resolve_role_scripts() -> list[str]:
+    """Return every Resolve the CodeArtifact role script across the shared CI workflows.
+
+    Returns:
+        The run body of each resolve step, one per job that reads CodeArtifact.
+    """
+    return [
+        str(step["run"])
+        for name in CODEARTIFACT_CI_WORKFLOWS
+        for job in workflow_jobs(name).values()
+        for step in load_steps(job)
+        if step.get("name") == "Resolve the CodeArtifact role"
+    ]
+
+
+@pytest.mark.parametrize("name", CODEARTIFACT_CI_WORKFLOWS)
+def test_codeartifact_credentials_come_from_the_resolved_role(name: str) -> None:
+    """Each credentials step assumes the role the resolve step just chose."""
+    jobs = workflow_jobs(name)
+    checked = 0
+    for job in jobs.values():
+        steps = load_steps(job)
+        names = [step.get("name") for step in steps]
+        for index, step in enumerate(steps):
+            uses = str(step.get("uses", ""))
+            if not uses.startswith("aws-actions/configure-aws-credentials@"):
+                continue
+            inputs = step["with"]
+            assert isinstance(inputs, dict)
+            assert inputs["role-to-assume"] == "${{ env.CODEARTIFACT_ROLE_ARN }}"
+            assert "Resolve the CodeArtifact role" in names[:index]
+            checked += 1
+    assert checked > 0
+
+
+@pytest.mark.parametrize("name", CODEARTIFACT_CI_WORKFLOWS)
+def test_shared_ci_never_skips_a_job_on_a_missing_role(name: str) -> None:
+    """No job condition looks at the role, so lint, type check, test and build always run."""
+    for job in workflow_jobs(name).values():
+        condition = str(job.get("if", ""))
+        assert "role-to-assume" not in condition
+        assert "ROLE_ARN" not in condition
+
+
+@pytest.mark.parametrize("name", CODEARTIFACT_CI_WORKFLOWS)
+def test_id_token_write_is_granted_only_to_jobs_that_assume_a_role(name: str) -> None:
+    """OIDC token permission follows the credentials step exactly."""
+    for key, job in workflow_jobs(name).items():
+        permissions = job.get("permissions")
+        granted = (
+            isinstance(permissions, dict) and permissions.get("id-token") == "write"
+        )
+        assert granted == assumes_aws_role(job), key
+
+
+def test_every_resolve_step_runs_the_same_script() -> None:
+    """The fallback behaves identically in every job that reads CodeArtifact."""
+    scripts = resolve_role_scripts()
+    assert len(scripts) == 7
+    assert len(set(scripts)) == 1
+
+
+@pytest.mark.parametrize(
+    ("values", "role", "owner"),
+    [
+        (
+            {"ROLE_TO_ASSUME": CI_ROLE, "DOMAIN_OWNER_SECRET": "333333333333"},
+            CI_ROLE,
+            "333333333333",
+        ),
+        (
+            {"ROLE_TO_ASSUME": CI_ROLE, "CODEARTIFACT_READ_ROLE_ARN": READ_ROLE},
+            CI_ROLE,
+            "222222222222",
+        ),
+        (
+            {"CI_AWS_ROLE_ARN": CI_ROLE, "DOMAIN_OWNER_VARIABLE": "333333333333"},
+            CI_ROLE,
+            "333333333333",
+        ),
+        ({"CODEARTIFACT_READ_ROLE_ARN": READ_ROLE}, READ_ROLE, "222222222222"),
+        (
+            {
+                "CODEARTIFACT_READ_ROLE_ARN": READ_ROLE,
+                "DOMAIN_OWNER_SECRET": "333333333333",
+            },
+            READ_ROLE,
+            "333333333333",
+        ),
+    ],
+)
+def test_resolve_step_prefers_the_ci_role_and_falls_back_to_the_read_role(
+    tmp_path: Path, values: dict[str, str], role: str, owner: str
+) -> None:
+    """The product CI role wins when set; otherwise the org read role and its account are used."""
+    result, exported = run_resolve_role(tmp_path, values)
+    assert result.returncode == 0, result.stdout
+    assert exported == {
+        "CODEARTIFACT_ROLE_ARN": role,
+        "CODEARTIFACT_DOMAIN_OWNER": owner,
+    }
+
+
+@pytest.mark.parametrize(
+    ("values", "variable"),
+    [
+        ({}, "CODEARTIFACT_READ_ROLE_ARN"),
+        ({"DOMAIN_OWNER_SECRET": "333333333333"}, "CODEARTIFACT_READ_ROLE_ARN"),
+        ({"ROLE_TO_ASSUME": CI_ROLE}, "CODEARTIFACT_DOMAIN_OWNER"),
+        (
+            {"ROLE_TO_ASSUME": CI_ROLE, "DOMAIN_OWNER_SECRET": "not-an-account"},
+            "CODEARTIFACT_DOMAIN_OWNER",
+        ),
+    ],
+)
+def test_resolve_step_fails_loudly_when_nothing_is_configured(
+    tmp_path: Path, values: dict[str, str], variable: str
+) -> None:
+    """A missing role or owner is an error naming the variable to set, never a silent skip."""
+    result, exported = run_resolve_role(tmp_path, values)
+    assert result.returncode != 0
+    assert "::error::" in result.stdout
+    assert variable in result.stdout
+    assert exported == {}
+
+
+def run_resolve_role(
+    tmp_path: Path, values: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    """Run the resolve step's script with the given inputs.
+
+    Args:
+        tmp_path: A scratch directory for the GITHUB_ENV file.
+        values: The step's environment; names it does not set are empty.
+
+    Returns:
+        The completed process and the variables it wrote to GITHUB_ENV.
+    """
+    github_env = tmp_path / "github_env"
+    github_env.write_text("", encoding="utf-8")
+    names = (
+        "ROLE_TO_ASSUME",
+        "CI_AWS_ROLE_ARN",
+        "CODEARTIFACT_READ_ROLE_ARN",
+        "DOMAIN_OWNER_SECRET",
+        "DOMAIN_OWNER_VARIABLE",
+    )
+    environment = {
+        **os.environ,
+        **dict.fromkeys(names, ""),
+        **values,
+        "GITHUB_ENV": str(github_env),
+    }
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", resolve_role_scripts()[0]],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    exported = dict(
+        line.split("=", 1)
+        for line in github_env.read_text(encoding="utf-8").splitlines()
+        if line
+    )
+    return result, exported
