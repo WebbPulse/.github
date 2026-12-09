@@ -2369,6 +2369,7 @@ The workflow itself has `permissions: contents: read`, a 10 minute timeout, and 
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `trusted-owners` | `WebbPulse` | Owners, comma or whitespace separated, whose actions and reusable workflows may be referenced by tag or branch. |
+| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/workflow-lint` runs. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller
 
@@ -2388,9 +2389,13 @@ python -m pip install pyyaml==6.0.3
 python path/to/.github/actions/workflow-lint/workflow_lint.py --repo-root .
 ```
 
-This repository's own `ci.yml` calls the workflow by its local path, and on
-`WebbPulse/.github` the workflow uses the checked-out `./actions/workflow-lint` rather
-than `@v3`, so a pull request here is linted by the version of the checker it changes.
+The workflow checks the action out of `WebbPulse/.github` at `tooling-ref` into
+`.workflow-lint-tooling/`, which is untracked in the caller and so never linted. A step
+`uses:` cannot be chosen at run time, and the runner resolves every step's action before
+any `if:` is read, so a checkout is the only way to switch the version. On
+`WebbPulse/.github` itself the checkout takes the commit under test, so a pull request
+here is linted by the checker it changes. This repository's own `ci.yml` calls the
+workflow by its local path.
 
 ---
 

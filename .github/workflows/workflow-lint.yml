@@ -10,6 +10,13 @@ on:
         type: string
         required: false
         default: "WebbPulse"
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose actions/workflow-lint runs. Leave it at the moving
+          major. On WebbPulse/.github itself the commit under test is used instead.
+        type: string
+        required: false
+        default: "v3"
 
 permissions:
   contents: read
@@ -29,14 +36,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Lint with this repository's own copy of the action
-        if: github.repository == 'WebbPulse/.github'
-        uses: ./actions/workflow-lint
+      - name: Check out the workflow-lint action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          trusted-owners: ${{ inputs.trusted-owners }}
+          repository: WebbPulse/.github
+          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          path: .workflow-lint-tooling
+          persist-credentials: false
 
       - name: Lint workflows
-        if: github.repository != 'WebbPulse/.github'
-        uses: WebbPulse/.github/actions/workflow-lint@v3
+        uses: ./.workflow-lint-tooling/actions/workflow-lint
         with:
           trusted-owners: ${{ inputs.trusted-owners }}
