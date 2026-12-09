@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -46,7 +45,6 @@ on:
 
 GH_STUB = """\
 import json
-import os
 import sys
 
 state_path = os.environ["GH_STATE"]
@@ -216,7 +214,7 @@ def run_gate(
     sleeper = tools / "sleep"
     sleeper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     sleeper.chmod(0o755)
-    for binary in ("jq", "bash"):
+    for binary in ("jq", "bash", "cat", "grep", "sed", "seq", "tr"):
         found = shutil.which(binary)
         assert found, f"{binary} is required to run the gate"
         (tools / binary).symlink_to(found)
@@ -238,7 +236,7 @@ def run_gate(
     base = {name: str(value) for name, value in declared.items() if "${{" not in str(value)}
     environment = {
         **base,
-        "PATH": f"{tools}{os.pathsep}/usr/bin{os.pathsep}/bin",
+        "PATH": str(tools),
         "GH_TOKEN": "token",
         "REPOSITORY": "WebbPulse/Example",
         "EVENT_NAME": "push",
