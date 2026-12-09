@@ -154,7 +154,7 @@ needed to adopt this.
 | --- | --- | --- | --- |
 | `python-version` | string | `3.13` | Python uv provisions for the project environment. |
 | `working-directory` | string | `backend` | Directory holding `pyproject.toml` and `uv.lock`. |
-| `install-command` | string | `uv sync --locked` | Run in `working-directory`. Override to float a package, see below. |
+| `install-command` | string | `uv sync --locked` | Run in `working-directory`. Keep it frozen to `uv.lock`: internal packages such as `webbpulse` are bumped in a PR, never re-locked in CI. |
 | `ruff-target` | string | `.` | Paths for ruff. Empty skips both ruff steps. |
 | `lint-commands` | string | `""` | Extra lint commands, one per line. |
 | `typecheck-command` | string | `""` | Empty skips the type check job. |
@@ -214,9 +214,6 @@ jobs:
       typecheck-command: pyright
       codeartifact-domain: webbpulse
       aws-region: us-west-2
-      install-command: >-
-        uv lock --upgrade-package webbpulse && uv sync --locked &&
-        uv run --no-sync python -c "import importlib.metadata as m; print('webbpulse', m.version('webbpulse'))"
       security-commands: |
         bandit -r app -ll
         uv export --frozen --no-dev --no-emit-project --no-hashes -o /tmp/requirements-audit.txt && pip-audit --no-deps -r /tmp/requirements-audit.txt
@@ -225,9 +222,10 @@ jobs:
       codeartifact-domain-owner: ${{ secrets.CODEARTIFACT_DOMAIN_OWNER }}
 ```
 
-That `install-command` re-locks only `webbpulse`, so an adopter picks up the newest shared
-package on every run while every other dependency stays at the committed lock. A repository
-that is itself the package uses the default `uv sync --locked`.
+The default `uv sync --locked` installs exactly what `uv.lock` pins. Internal packages
+(`webbpulse`, `@webbpulse/*`) are bumped in a pull request that updates the lockfile, so CI,
+deploys and production all run the version that pull request tested. No shared workflow
+re-locks or floats a package at run time.
 ---
 
 ## `typescript-ci.yml`
@@ -250,7 +248,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `typecheck-command` | string | `npm run type-check` | Empty skips the step. |
 | `test-command` | string | `npm test -- --run --coverage` | Empty skips the step. |
 | `build-command` | string | `npm run build` | Empty skips the step. |
-| `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci` and `npm update`, including an `install-command` override, never make their own implicit audit call; this step is the only audit. |
+| `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
 | `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `npx madge --circular --extensions ts,tsx`. Empty skips the check. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
@@ -1669,7 +1667,7 @@ commit nobody is looking at.
 | `aws-region` | string | `us-west-2` | For the CodeArtifact token. The stack calls no AWS API. |
 | `node-version` | string | `22` | |
 | `frontend-directory` | string | `frontend` | Holds `package.json` and `package-lock.json`. |
-| `frontend-install-command` | string | `""` | Run in `frontend-directory`. Empty means `npm ci`, then `npm update` of every `@webbpulse/*` dependency in `package.json`, so the PR build floats to the newest shared packages like the product CI and deploys do. The update is skipped when there are none. |
+| `frontend-install-command` | string | `""` | Run in `frontend-directory`. Empty means `pnpm install --frozen-lockfile` when a `pnpm-lock.yaml` is present, otherwise `npm ci`. The install is frozen to the lockfile; internal `@webbpulse/*` packages are bumped in a PR. |
 | `frontend-build-command` | string | `npm run build` | Run in `frontend-directory`. |
 | `frontend-build-env-json` | string | `{}` | Exported before the build, for the Vite variable carrying the local API base URL. |
 | `preview-command` | string | `npx vite preview --host 127.0.0.1 --port 4173` | Backgrounded in `frontend-directory`. |
