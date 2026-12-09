@@ -257,7 +257,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-latest` | |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
-| `tooling-ref` | string | `v3` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | string | `v3` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
