@@ -342,6 +342,185 @@ def test_a_cross_cutting_test_change_runs_the_shared_shard_only(repo):
     assert run(repo, base, head, mode="deploy")["shared"] == "false"
 
 
+def setup_tests(repo: Path, files: dict[str, str]) -> None:
+    """Commit test tree files the next change builds on, so they are not in its diff.
+
+    Args:
+        repo: The fixture repository.
+        files: Relative path to text for every file to commit.
+    """
+    commit(repo, files, message="test setup")
+
+
+def test_the_root_conftest_runs_every_domain_shard(repo: Path) -> None:
+    """Every shard loads the root conftest, so a change to it alone runs them all."""
+    base, head = commit(repo, {"backend/tests/conftest.py": "import pytest\n"})
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha", "beta"]
+    assert ci["all"] == "true"
+    assert ci["shared"] == "true"
+    assert "test-conftest" in ci["_summary"]
+
+
+def test_a_test_only_change_still_deploys_nothing(repo: Path) -> None:
+    """The root conftest never ships, so a deploy ignores it."""
+    base, head = commit(repo, {"backend/tests/conftest.py": "import pytest\n"})
+    deploy = run(repo, base, head, mode="deploy")
+    assert json.loads(deploy["domains"]) == []
+    assert deploy["all"] == "false"
+    assert deploy["shared"] == "false"
+
+
+def test_the_domains_conftest_runs_every_domain_shard(repo: Path) -> None:
+    """A conftest at `tests/domains/` sits above every shard, so it runs them all."""
+    base, head = commit(repo, {"backend/tests/domains/conftest.py": "import pytest\n"})
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha", "beta"]
+    assert ci["all"] == "true"
+
+
+def test_a_domain_test_change_stays_scoped_beside_a_root_conftest(repo: Path) -> None:
+    """A shared conftest in the tree does not widen a change inside one domain."""
+    setup_tests(
+        repo,
+        {
+            "backend/tests/conftest.py": "from tests.common import factories\n",
+            "backend/tests/common/factories.py": "def make():\n    return 1\n",
+            "backend/tests/domains/alpha/conftest.py": "import pytest\n",
+        },
+    )
+    base, head = commit(
+        repo,
+        {
+            "backend/tests/domains/alpha/conftest.py": "import pytest\n\nVALUE = 1\n",
+            "backend/tests/domains/alpha/test_alpha.py": "def test_alpha():\n    assert 2\n",
+        },
+    )
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha"]
+    assert ci["all"] == "false"
+    assert ci["shared"] == "false"
+
+
+def test_a_support_module_one_domain_imports_runs_only_that_shard(repo: Path) -> None:
+    """The test import graph narrows a helper to the shards that import it."""
+    setup_tests(
+        repo,
+        {
+            "backend/tests/common/factories.py": "def make():\n    return 1\n",
+            "backend/tests/domains/alpha/test_alpha.py": (
+                "from tests.common.factories import make\n"
+                "\n"
+                "\n"
+                "def test_alpha():\n"
+                "    assert make()\n"
+            ),
+        },
+    )
+    base, head = commit(
+        repo, {"backend/tests/common/factories.py": "def make():\n    return 2\n"}
+    )
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha"]
+    assert ci["shared"] == "true"
+    assert "test-support" in ci["_summary"]
+    assert json.loads(run(repo, base, head, mode="deploy")["domains"]) == []
+
+
+def test_a_support_module_the_root_conftest_imports_runs_every_shard(repo: Path) -> None:
+    """A helper the root conftest imports is loaded by every shard."""
+    setup_tests(
+        repo,
+        {
+            "backend/tests/conftest.py": "from tests.common.factories import make\n",
+            "backend/tests/common/__init__.py": "",
+            "backend/tests/common/factories.py": "def make():\n    return 1\n",
+        },
+    )
+    base, head = commit(
+        repo, {"backend/tests/common/factories.py": "def make():\n    return 2\n"}
+    )
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha", "beta"]
+    assert ci["all"] == "true"
+
+
+def test_a_pytest_plugin_the_root_conftest_lists_runs_every_shard(repo: Path) -> None:
+    """A `pytest_plugins` entry is followed like an import."""
+    setup_tests(
+        repo,
+        {
+            "backend/tests/conftest.py": 'pytest_plugins = ["tests.common.fixtures"]\n',
+            "backend/tests/common/fixtures.py": "import pytest\n",
+        },
+    )
+    base, head = commit(
+        repo, {"backend/tests/common/fixtures.py": "import pytest\n\nVALUE = 1\n"}
+    )
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha", "beta"]
+
+
+def test_a_helper_beside_the_domain_test_trees_follows_its_importers(repo: Path) -> None:
+    """A module directly under `tests/domains/` belongs to the shards importing it."""
+    setup_tests(
+        repo,
+        {
+            "backend/tests/domains/helpers.py": "def headers():\n    return {}\n",
+            "backend/tests/domains/beta/test_beta.py": (
+                "def test_beta():\n"
+                "    from tests.domains.helpers import headers\n"
+                "\n"
+                "    assert headers() == {}\n"
+            ),
+        },
+    )
+    base, head = commit(
+        repo, {"backend/tests/domains/helpers.py": "def headers():\n    return dict()\n"}
+    )
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["beta"]
+    assert ci["shared"] == "true"
+
+
+def test_a_domain_test_module_another_shard_imports_runs_both(repo: Path) -> None:
+    """A per-domain conftest imported across domains runs the importer's shard too."""
+    setup_tests(
+        repo,
+        {
+            "backend/tests/domains/alpha/conftest.py": "TOKEN = 'a'\n",
+            "backend/tests/domains/beta/test_beta.py": (
+                "from tests.domains.alpha.conftest import TOKEN\n"
+                "\n"
+                "\n"
+                "def test_beta():\n"
+                "    assert TOKEN\n"
+            ),
+        },
+    )
+    base, head = commit(repo, {"backend/tests/domains/alpha/conftest.py": "TOKEN = 'b'\n"})
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha", "beta"]
+    assert "test-domain-imported" in ci["_summary"]
+
+
+def test_a_test_data_file_outside_a_domain_runs_every_shard(repo: Path) -> None:
+    """The walk cannot follow a data file, so any shard may read it."""
+    base, head = commit(repo, {"backend/tests/common/snapshot.json": "{}\n"})
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == ["alpha", "beta"]
+    assert ci["all"] == "true"
+    assert json.loads(run(repo, base, head, mode="deploy")["domains"]) == []
+
+
+def test_a_readme_in_the_test_tree_runs_the_shared_shard_only(repo: Path) -> None:
+    """Documentation under `tests/` is no test data."""
+    base, head = commit(repo, {"backend/tests/README.md": "# tests\n"})
+    ci = run(repo, base, head, mode="ci")
+    assert json.loads(ci["domains"]) == []
+    assert ci["shared"] == "true"
+
+
 @pytest.mark.parametrize(
     "path", ["backend/e2e/test_edge.py", "backend/scripts/seed.py", "backend/docs/design.md"]
 )
