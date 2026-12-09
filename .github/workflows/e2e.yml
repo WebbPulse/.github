@@ -691,8 +691,8 @@ jobs:
                   break
                 fi
                 if [ "$CONCLUSION" = "action_required" ]; then
-                  WAITING="${NAME}, whose run is held for confirmation (${TITLE}); confirm or discard it on the plane"
-                  break
+                  echo "::error::The run on ${NAME} at ${TARGET_SHA} is held for confirmation (${TITLE}). Every WebbPulse Terraform workspace auto-applies and the plan on the pull request is the only gate, so a held run means ${NAME} is not set to auto-apply. Set auto-apply on it in WebbPulse-Platform, discard the held run, then re-run this job. The suite did not start."
+                  exit 1
                 fi
                 DONE=$(date -d "$(jq -r '.completed_at' <<<"$STATE")" +%s)
                 if [ "$DONE" -gt "$LATEST_DONE" ]; then

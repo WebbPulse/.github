@@ -94,3 +94,27 @@ exactly as this repository pins every third party action.
 Full detail is in
 [Releasing and what callers pin to](.github/workflows/README.md#releasing-and-what-callers-pin-to)
 and [Pinning and updates](.github/workflows/README.md#pinning-and-updates).
+
+## Delivery pipeline
+
+Every deployable product ships through the same pipeline, built from these workflows.
+
+1. **Pull request into `staging`.** The product's `ci.yml` runs the shared language CI and
+   ends in `all-checks-passed`, and the WebbPulse Terraform App posts a speculative plan for
+   each affected workspace. Read the speculative plan on the PR before merging; it is the
+   only gate.
+2. **Merge to `staging`.** The deploy workflows ship to the staging account, the
+   `<Product>-staging` workspace applies automatically, and `e2e.yml` waits for that apply
+   before it publishes `e2e (staging)` on the commit.
+3. **Release.** A `staging` to `main` pull request, merged as a merge commit once
+   `all-checks-passed` and `e2e (staging)` are green.
+4. **Merge to `main`.** The deploy workflows ship to production, the production workspace
+   applies automatically, and the production smoke test runs after the apply: `e2e.yml`
+   waits for the `webbpulse-terraform/<workspace>` check run to finish before it starts.
+
+Every WebbPulse Terraform workspace auto-applies, production included, and nobody confirms
+an apply by hand. A run held for confirmation therefore means the workspace is
+misconfigured, so the Terraform waits in
+[`e2e.yml`](.github/workflows/README.md#waiting-on-terraform-runs) and
+[`lambda-domains-deploy.yml`](.github/workflows/README.md#functions-the-plane-apply-creates)
+fail on one rather than wait for a person.
