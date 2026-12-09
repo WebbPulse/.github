@@ -1,0 +1,164 @@
+name: Terraform lint
+
+on:
+  workflow_call:
+    inputs:
+      working-directories:
+        description: >-
+          Root module directories or globs, relative to the repository root and
+          separated by whitespace, so a JSON list joined with spaces works. Each gets
+          terraform fmt -check -recursive, tflint, terraform init and terraform validate.
+        type: string
+        required: false
+        default: "terraform"
+      module-directories:
+        description: >-
+          Module directories or globs, separated by whitespace, checked like roots but
+          always initialised without a backend. A directory listed in both is a root.
+        type: string
+        required: false
+        default: ""
+      terraform-version:
+        description: >-
+          Terraform version to install. Empty reads .terraform-version at the repository
+          root, and without one installs the estate's pinned 1.16.4.
+        type: string
+        required: false
+        default: ""
+      tflint-version:
+        description: "TFLint version to install. Change tflint-checksums with it."
+        type: string
+        required: false
+        default: "v0.66.0"
+      tflint-checksums:
+        description: >-
+          SHA-256 checksums, separated by newlines, the downloaded TFLint release
+          archive must match. The defaults are v0.66.0 for linux_amd64 and linux_arm64.
+        type: string
+        required: false
+        default: |
+          22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
+          1105a0a5ddee7cdac7957a3475571a946b839192ea1bc0c722c6c4686001067e
+      tflint-config:
+        description: >-
+          tflint config for every directory, relative to the repository root. Empty uses
+          each directory's own .tflint.hcl, else the org preset in templates/tflint.hcl.
+        type: string
+        required: false
+        default: ""
+      init-backend:
+        description: >-
+          Initialise root directories with their backend. Off by default, so validate
+          runs after init -backend=false and needs no state credentials.
+        type: boolean
+        required: false
+        default: false
+      registry-modules:
+        description: >-
+          How terraform.webbpulse.com module sources are repointed before init, since the
+          registry needs a token: `git` uses the public module repository at the newest
+          tag the version constraint allows, `checkout` uses this checkout (for
+          terraform-aws-platform-modules itself) and `none` leaves them alone.
+        type: string
+        required: false
+        default: "git"
+      mirror-private-providers:
+        description: >-
+          Install terraform.webbpulse.com providers named in a lock file from their public
+          GitHub release, checked against the lock file's zh hashes, so init needs no
+          registry token.
+        type: boolean
+        required: false
+        default: true
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose actions/terraform-lint and tflint preset run.
+          Leave it at the moving major. On WebbPulse/.github itself the commit under
+          test is used instead.
+        type: string
+        required: false
+        default: "v3"
+    outputs:
+      failed-gates:
+        description: "The gates that failed, separated by spaces: any of fmt, validate and tflint."
+        value: ${{ jobs.terraform-lint.outputs.failed-gates }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('terraform-lint-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: true
+
+jobs:
+  terraform-lint:
+    name: Terraform lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      failed-gates: ${{ steps.lint.outputs.failed-gates }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the terraform-lint action and tflint preset
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          path: .terraform-lint-tooling
+          persist-credentials: false
+          sparse-checkout: |
+            actions/terraform-lint
+            templates/tflint.hcl
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve the Terraform version
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.terraform-version }}
+        run: |
+          set -euo pipefail
+          version="$REQUESTED_VERSION"
+          if [ -z "$version" ] && [ -f .terraform-version ]; then
+            version="$(tr -d '[:space:]' < .terraform-version)"
+          fi
+          version="${version:-1.16.4}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Terraform version \"$version\" is not an exact X.Y.Z version."
+            exit 1
+          fi
+          echo "terraform-version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ steps.version.outputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: ${{ inputs.tflint-version }}
+          checksums: ${{ inputs.tflint-checksums }}
+          cache: true
+          tflint_config_path: |
+            **/.tflint.hcl
+            .terraform-lint-tooling/templates/tflint.hcl
+            ${{ inputs.tflint-config }}
+
+      - name: Run terraform fmt, validate and tflint
+        id: lint
+        uses: ./.terraform-lint-tooling/actions/terraform-lint
+        with:
+          working-directories: ${{ inputs.working-directories }}
+          module-directories: ${{ inputs.module-directories }}
+          tflint-config: ${{ inputs.tflint-config }}
+          default-tflint-config: ${{ github.workspace }}/.terraform-lint-tooling/templates/tflint.hcl
+          init-backend: ${{ inputs.init-backend }}
+          registry-modules: ${{ inputs.registry-modules }}
+          mirror-private-providers: ${{ inputs.mirror-private-providers }}

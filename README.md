@@ -76,6 +76,9 @@ One line each, pointing at the section that documents the inputs, secrets and be
 - [`dependency-pins.yml`](.github/workflows/README.md#dependency-pinsyml) is the PR gate
   for the hash-pin standard: hashed lockfiles, frozen installs, image digests,
   three-platform Terraform provider locks and pinned tooling, with expiring exceptions.
+- [`terraform-lint.yml`](.github/workflows/README.md#terraform-lintyml) runs
+  `terraform fmt -check`, `terraform validate` and tflint over every root and module
+  directory, with no registry token needed for init.
 
 ## Pinning
 

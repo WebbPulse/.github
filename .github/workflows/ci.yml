@@ -36,6 +36,58 @@ jobs:
       test-command: ""
       build-command: ""
 
+  terraform-lint-clean:
+    name: Terraform lint on a clean fixture
+    uses: ./.github/workflows/terraform-lint.yml
+    with:
+      working-directories: tests/fixtures/terraform-lint/clean
+
+  terraform-lint-gates:
+    name: Terraform lint fails the ${{ matrix.gate }} gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [fmt, validate, tflint]
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.16.4"
+          terraform_wrapper: false
+
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+          checksums: 22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
+
+      - name: Lint the fixture that breaks only this gate
+        id: lint
+        continue-on-error: true
+        uses: ./actions/terraform-lint
+        with:
+          working-directories: tests/fixtures/terraform-lint/${{ matrix.gate }}
+          default-tflint-config: ${{ github.workspace }}/templates/tflint.hcl
+
+      - name: Require a failure from this gate alone
+        env:
+          OUTCOME: ${{ steps.lint.outcome }}
+          FAILED_GATES: ${{ steps.lint.outputs.failed-gates }}
+          EXPECTED_GATE: ${{ matrix.gate }}
+        run: |
+          set -euo pipefail
+          if [ "$OUTCOME" != "failure" ] || [ "$FAILED_GATES" != "$EXPECTED_GATE" ]; then
+            echo "::error::Expected only the $EXPECTED_GATE gate to fail; outcome was $OUTCOME with failed gates \"$FAILED_GATES\"."
+            exit 1
+          fi
+
   action-tests:
     name: Test composite actions
     runs-on: ubuntu-latest
@@ -68,7 +120,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, typescript-ci-pnpm, action-tests]
+    needs: [workflow-lint, dependency-pins, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, action-tests]
     if: always()
     steps:
       - name: Check out the repository
