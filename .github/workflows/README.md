@@ -2337,6 +2337,63 @@ report it:
 
 ---
 
+## `workflow-lint.yml`
+
+The PR-time gate for the CI standard. One job, `Lint workflows`, checks out the caller
+and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), which:
+
+1. Runs **actionlint 1.7.12**, downloaded from its release and verified against a pinned
+   SHA-256, with shellcheck checking every `run:` script. A runner without shellcheck
+   fails the step rather than silently skipping the scripts.
+2. Runs [`workflow_lint.py`](../../actions/workflow-lint/workflow_lint.py) over every
+   tracked file directly under `.github/workflows/` and every tracked `action.yml` or
+   `action.yaml`, and fails on:
+   - a `uses:` whose ref is not a full 40 character commit SHA, in a job, a step or a
+     composite action step. Local `./` paths pass, a `docker://` image must be pinned by
+     `@sha256:` digest, and repositories owned by a `trusted-owners` entry (`WebbPulse`
+     by default) may use a tag such as `@v3`;
+   - a workflow with no top-level `permissions`, unless every job declares its own, or
+     `workflow_call` is its only trigger (a reusable workflow never gets more than its
+     caller grants, and the caller is checked in its own repository);
+   - a job with `steps:` that declares no `timeout-minutes`. A job that calls a reusable
+     workflow cannot carry one and is not checked.
+
+The second check runs even when actionlint fails, so one run reports everything. Inside
+Actions each finding is an error annotation on its line.
+
+The workflow itself has `permissions: contents: read`, a 10 minute timeout, and a
+`concurrency` group per caller workflow and ref that cancels superseded runs.
+
+### Inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `trusted-owners` | `WebbPulse` | Owners, comma or whitespace separated, whose actions and reusable workflows may be referenced by tag or branch. |
+
+### The caller
+
+```yaml
+jobs:
+  workflow-lint:
+    name: Lint workflows
+    uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
+```
+
+Add `workflow-lint` to the `needs:` of the repository's `all-checks-passed` job so the
+required check covers it. To see what the gate will report before adopting it, run the
+script locally from the repository root:
+
+```bash
+python -m pip install pyyaml==6.0.3
+python path/to/.github/actions/workflow-lint/workflow_lint.py --repo-root .
+```
+
+This repository's own `ci.yml` calls the workflow by its local path, and on
+`WebbPulse/.github` the workflow uses the checked-out `./actions/workflow-lint` rather
+than `@v3`, so a pull request here is linted by the version of the checker it changes.
+
+---
+
 ## Merging: auto-merge on green
 
 Every repository in the organisation has `allow_auto_merge` and `delete_branch_on_merge`

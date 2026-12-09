@@ -121,6 +121,7 @@ jobs:
   discover:
     name: Discover domains
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
     outputs:
       domains: ${{ steps.domains.outputs.domains }}
       has-domains: ${{ steps.domains.outputs.has-domains }}
@@ -238,6 +239,7 @@ jobs:
     name: Lint
     if: inputs.ruff-target != '' || inputs.lint-commands != ''
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -319,6 +321,7 @@ jobs:
     name: Type check
     if: inputs.typecheck-command != ''
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
@@ -382,6 +385,7 @@ jobs:
     name: Security
     if: inputs.security-commands != ''
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -455,6 +459,7 @@ jobs:
     needs: discover
     if: needs.discover.outputs.has-domains == 'true'
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -585,6 +590,7 @@ jobs:
     needs: discover
     if: inputs.run-shared
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -734,6 +740,7 @@ jobs:
   all-checks-passed:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
     needs: [discover, lint, typecheck, security, domain-tests, shared-tests]
     if: always()
     steps:

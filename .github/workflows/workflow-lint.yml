@@ -1,0 +1,42 @@
+name: Workflow lint
+
+on:
+  workflow_call:
+    inputs:
+      trusted-owners:
+        description: >-
+          Repository owners, separated by commas or whitespace, whose actions and
+          reusable workflows may be referenced by tag or branch instead of a commit SHA.
+        type: string
+        required: false
+        default: "WebbPulse"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('workflow-lint-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: true
+
+jobs:
+  workflow-lint:
+    name: Lint workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint with this repository's own copy of the action
+        if: github.repository == 'WebbPulse/.github'
+        uses: ./actions/workflow-lint
+        with:
+          trusted-owners: ${{ inputs.trusted-owners }}
+
+      - name: Lint workflows
+        if: github.repository != 'WebbPulse/.github'
+        uses: WebbPulse/.github/actions/workflow-lint@v3
+        with:
+          trusted-owners: ${{ inputs.trusted-owners }}

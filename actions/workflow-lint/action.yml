@@ -1,0 +1,62 @@
+name: Workflow lint
+description: >-
+  Lints the repository's GitHub Actions workflows with actionlint, with shellcheck
+  checking every `run:` script, then enforces the CI standard actionlint does not
+  cover: every third party `uses:` in a workflow or composite action is pinned to a
+  full commit SHA, every workflow declares top-level `permissions`, and every job
+  that runs steps declares `timeout-minutes`. Run it from the repository root after
+  a checkout.
+
+inputs:
+  trusted-owners:
+    description: >-
+      Repository owners, separated by commas or whitespace, whose actions and
+      reusable workflows may be referenced by tag or branch instead of a commit SHA.
+    required: false
+    default: "WebbPulse"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version: "3.13"
+
+    - name: Install the pin checker's dependencies
+      shell: bash
+      run: python -m pip install --disable-pip-version-check --quiet "pyyaml==6.0.3"
+
+    - name: Install actionlint
+      shell: bash
+      env:
+        ACTIONLINT_VERSION: "1.7.12"
+        ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+      run: |
+        set -euo pipefail
+        archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+        directory="${RUNNER_TEMP}/actionlint"
+        mkdir -p "$directory"
+        curl -fsSL -o "${directory}/${archive}" \
+          "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+        echo "${ACTIONLINT_SHA256}  ${directory}/${archive}" | sha256sum --check --strict
+        tar -xzf "${directory}/${archive}" -C "$directory" actionlint
+        command -v shellcheck >/dev/null || { echo "::error::shellcheck is not on the runner, so actionlint would skip run: scripts."; exit 1; }
+
+    - name: Run actionlint
+      shell: bash
+      run: |
+        set -euo pipefail
+        "${RUNNER_TEMP}/actionlint/actionlint" -color -shellcheck shellcheck
+
+    - name: Check action pins, permissions and job timeouts
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        WORKFLOW_LINT_TRUSTED_OWNERS: ${{ inputs.trusted-owners }}
+        WORKFLOW_LINT_SCRIPT: ${{ github.action_path }}/workflow_lint.py
+      run: |
+        set -euo pipefail
+        python "$WORKFLOW_LINT_SCRIPT" \
+          --repo-root "$GITHUB_WORKSPACE" \
+          --trusted-owners "$WORKFLOW_LINT_TRUSTED_OWNERS"

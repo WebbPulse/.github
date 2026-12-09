@@ -139,6 +139,7 @@ jobs:
   build:
     name: Build and push the image
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
     environment: ${{ inputs.environment }}
     permissions:
       id-token: write

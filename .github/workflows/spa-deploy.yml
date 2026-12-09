@@ -140,6 +140,7 @@ jobs:
   deploy:
     name: Build and deploy the SPA
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
     environment: ${{ inputs.environment }}
     permissions:
       id-token: write

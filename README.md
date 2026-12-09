@@ -11,7 +11,8 @@ names live here. Every one of those values arrives from the calling repository a
 ## What is here
 
 - **`.github/workflows/`** contains the shared `workflow_call` workflows, plus `ci.yml`,
-  which lints this repository's own workflow files with actionlint. Each reusable
+  which lints this repository's own workflow files through `workflow-lint.yml` and runs
+  the composite action test suites. Each reusable
   workflow is documented in
   [`.github/workflows/README.md`](.github/workflows/README.md).
 - **`actions/`** contains composite actions:
@@ -19,10 +20,12 @@ names live here. Every one of those values arrives from the calling repository a
   backend domains a diff affects so CI shards and deploys run only for the domains whose
   code changed;
   [`actions/base-image-cache`](actions/base-image-cache/action.yml), which resolves and
-  caches a Dockerfile's base image so a build matrix pulls it once; and
+  caches a Dockerfile's base image so a build matrix pulls it once;
   [`actions/webbpulse-dependency-stamp`](actions/webbpulse-dependency-stamp/action.yml),
   which resolves the `DEPENDENCY_RESOLUTION` stamp from the newest published webbpulse
-  version, or the run id on a fresh-dependencies run.
+  version, or the run id on a fresh-dependencies run; and
+  [`actions/workflow-lint`](actions/workflow-lint/action.yml), which runs actionlint and
+  enforces SHA-pinned actions, top-level permissions and job timeouts.
 - **`profile/README.md`** is the organisation profile rendered on the WebbPulse GitHub
   organisation page.
 
@@ -53,6 +56,9 @@ One line each, pointing at the section that documents the inputs, secrets and be
   that is already published.
 - [`codeartifact-publish-npm.yml`](.github/workflows/README.md#codeartifact-publish-pythonyml-and-codeartifact-publish-npmyml)
   does the same for an npm package, reading the name and version from `package.json`.
+- [`workflow-lint.yml`](.github/workflows/README.md#workflow-lintyml) is the PR gate for
+  the CI standard: actionlint with shellcheck, SHA-pinned third party actions, top-level
+  `permissions` and a `timeout-minutes` on every job that runs steps.
 
 ## Pinning
 
