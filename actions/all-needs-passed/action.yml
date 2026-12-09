@@ -1,0 +1,27 @@
+name: All needs passed
+description: >-
+  The required CI gate. Fails unless every job in the caller's `needs` succeeded, with
+  one error naming each job that failed or was cancelled. A skipped job passes unless
+  allow-skipped is `false`. The JSON is parsed with jq, so the result is read from the
+  field rather than matched against the JSON's whitespace. The caller's job keeps its
+  own name, `needs:` list, `if: always()` and timeout.
+
+inputs:
+  needs-json:
+    description: "The caller's needs context serialised with the toJSON expression function."
+    required: true
+  allow-skipped:
+    description: "`true` treats a skipped job as passing; `false` fails on it."
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Fail unless every upstream job passed
+      shell: bash
+      env:
+        GATE_NEEDS_JSON: ${{ inputs.needs-json }}
+        GATE_ALLOW_SKIPPED: ${{ inputs.allow-skipped }}
+        GATE_SCRIPT: ${{ github.action_path }}/all_needs_passed.sh
+      run: bash "$GATE_SCRIPT"

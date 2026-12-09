@@ -26,9 +26,11 @@ names live here. Every one of those values arrives from the calling repository a
   which resolves the `DEPENDENCY_RESOLUTION` stamp from the newest published webbpulse
   version, or the run id on a fresh-dependencies run;
   [`actions/workflow-lint`](actions/workflow-lint/action.yml), which runs actionlint and
-  enforces SHA-pinned actions, top-level permissions and job timeouts; and
+  enforces SHA-pinned actions, top-level permissions and job timeouts;
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
-  unhashed lockfiles, floating installs, undigested images and unlocked Terraform.
+  unhashed lockfiles, floating installs, undigested images and unlocked Terraform; and
+  [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every
+  repository's required `all-checks-passed` gate job.
 - **`templates/dependabot.yml`** is the Dependabot baseline every repository copies:
   cooldown on version updates, grouped minor and patch bumps, and every ecosystem that
   keeps a hash or digest pin current. It is documented in
