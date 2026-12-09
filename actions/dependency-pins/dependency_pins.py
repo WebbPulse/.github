@@ -13,11 +13,13 @@ Static checks over every tracked file, each one silent when its ecosystem is abs
 * `node-install`: installs are `npm ci` or `pnpm install --frozen-lockfile`;
   `npm install`, `npm update`, `pnpm add` and `pnpm update` never run in an
   install path.
-* `npx`: `npx`, `npm exec` and `pnpm dlx` run a pinned version or a locally
-  installed bin.
+* `npx`: `npx`, `npm exec` and `pnpm dlx` run a bin the repository's lockfiles
+  install. An exact version is not enough, because the package's own dependencies
+  still resolve from the registry with no lockfile.
 * `image-digest`: every `FROM`, Terraform `image` and `image_uri`, workflow
-  container, service and image input default, and compose `image:` pins an
-  `@sha256:` digest.
+  container, service and image input default, compose `image:`, and image that a
+  script passes to `docker` or `podman` `run`, `create` or `pull` pins an
+  `@sha256:` digest. Images the same file builds or tags are exempt.
 * `terraform-lock`: every Terraform root and tested module commits
   `.terraform.lock.hcl` with an `h1:` hash for linux_amd64, linux_arm64 and
   darwin_arm64.
@@ -161,6 +163,203 @@ NPM_INSTALL = frozenset(
     }
 )
 NPM_UPDATE = frozenset({"update", "up", "upgrade", "udpate"})
+CONTAINER_PROGRAMS = frozenset({"docker", "podman"})
+CONTAINER_IMAGE_COMMANDS = frozenset({"run", "create", "pull"})
+CONTAINER_BUILD_COMMANDS = frozenset({"build", "buildx", "builder"})
+CONTAINER_GLOBAL_VALUE_OPTIONS = frozenset(
+    {
+        "-c",
+        "--context",
+        "--config",
+        "-H",
+        "--host",
+        "-l",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+        "--connection",
+        "--root",
+        "--runroot",
+        "--storage-driver",
+        "--storage-opt",
+        "--cgroup-manager",
+        "--events-backend",
+        "--network-cmd-path",
+        "--runtime",
+        "--tmpdir",
+        "--url",
+        "--identity",
+    }
+)
+CONTAINER_VALUE_OPTIONS = frozenset(
+    {
+        "-a",
+        "--attach",
+        "--add-host",
+        "--annotation",
+        "--arch",
+        "--authfile",
+        "--blkio-weight",
+        "--blkio-weight-device",
+        "-c",
+        "--cpu-shares",
+        "--cap-add",
+        "--cap-drop",
+        "--cert-dir",
+        "--cgroup-conf",
+        "--cgroup-parent",
+        "--cgroupns",
+        "--cgroups",
+        "--chrootdirs",
+        "--cidfile",
+        "--conmon-pidfile",
+        "--cpu-count",
+        "--cpu-percent",
+        "--cpu-period",
+        "--cpu-quota",
+        "--cpu-rt-period",
+        "--cpu-rt-runtime",
+        "--cpus",
+        "--cpuset-cpus",
+        "--cpuset-mems",
+        "--creds",
+        "--decryption-key",
+        "--detach-keys",
+        "--device",
+        "--device-cgroup-rule",
+        "--device-read-bps",
+        "--device-read-iops",
+        "--device-write-bps",
+        "--device-write-iops",
+        "--dns",
+        "--dns-opt",
+        "--dns-option",
+        "--dns-search",
+        "--domainname",
+        "--entrypoint",
+        "-e",
+        "--env",
+        "--env-file",
+        "--env-merge",
+        "--expose",
+        "--gidmap",
+        "--gpus",
+        "--group-add",
+        "--group-entry",
+        "-h",
+        "--hostname",
+        "--health-cmd",
+        "--health-interval",
+        "--health-on-failure",
+        "--health-retries",
+        "--health-start-interval",
+        "--health-start-period",
+        "--health-startup-cmd",
+        "--health-startup-interval",
+        "--health-startup-retries",
+        "--health-startup-success",
+        "--health-startup-timeout",
+        "--health-timeout",
+        "--hostuser",
+        "--hosts-file",
+        "--image-volume",
+        "--init-path",
+        "--io-maxbandwidth",
+        "--io-maxiops",
+        "--ip",
+        "--ip6",
+        "--ipc",
+        "--isolation",
+        "--kernel-memory",
+        "-l",
+        "--label",
+        "--label-file",
+        "--link",
+        "--link-local-ip",
+        "--log-driver",
+        "--log-opt",
+        "--mac-address",
+        "-m",
+        "--memory",
+        "--memory-reservation",
+        "--memory-swap",
+        "--memory-swappiness",
+        "--mount",
+        "--name",
+        "--net",
+        "--net-alias",
+        "--network",
+        "--network-alias",
+        "--oom-score-adj",
+        "--os",
+        "-p",
+        "--publish",
+        "--passwd-entry",
+        "--personality",
+        "--pid",
+        "--pidfile",
+        "--pids-limit",
+        "--platform",
+        "--pod",
+        "--pod-id-file",
+        "--policy",
+        "--preserve-fds",
+        "--pull",
+        "--rdt-class",
+        "--requires",
+        "--restart",
+        "--retry",
+        "--retry-delay",
+        "--runtime",
+        "--sdnotify",
+        "--seccomp-policy",
+        "--secret",
+        "--security-opt",
+        "--shm-size",
+        "--shm-size-systemd",
+        "--signature-policy",
+        "--stop-signal",
+        "--stop-timeout",
+        "--storage-opt",
+        "--subgidname",
+        "--subuidname",
+        "--sysctl",
+        "--timeout",
+        "--tmpfs",
+        "--tz",
+        "-u",
+        "--user",
+        "--uidmap",
+        "--ulimit",
+        "--umask",
+        "--unsetenv",
+        "--userns",
+        "--uts",
+        "-v",
+        "--volume",
+        "--variant",
+        "--volume-driver",
+        "--volumes-from",
+        "-w",
+        "--workdir",
+    }
+)
+CONTAINER_PULL_VALUE_OPTIONS = frozenset(
+    {
+        "--arch",
+        "--authfile",
+        "--cert-dir",
+        "--creds",
+        "--decryption-key",
+        "--os",
+        "--platform",
+        "--policy",
+        "--retry",
+        "--retry-delay",
+        "--variant",
+    }
+)
 PIP_VALUE_OPTIONS = frozenset(
     {
         "-c",
@@ -408,6 +607,41 @@ class Source:
 
         """
         return UV_FROZEN_ENV.search(self.text) is not None
+
+    @cached_property
+    def built_images(self) -> frozenset[str]:
+        """Collect the images the file builds or tags with `docker` or `podman`.
+
+        Returns:
+            Every `-t` or `--tag` value given to a build, and every target of a
+            `tag` command, which a later `run` in the same file uses without a pull.
+
+        """
+        images: set[str] = set()
+        for _, text in logical_lines(self.text, 1):
+            for words in simple_commands(text):
+                start = next(
+                    (
+                        index
+                        for index, word in enumerate(words)
+                        if PurePosixPath(word).name in CONTAINER_PROGRAMS
+                    ),
+                    None,
+                )
+                if start is None:
+                    continue
+                command = container_command(
+                    (PurePosixPath(words[start]).name, *words[start + 1 :])
+                )
+                if command is None:
+                    continue
+                subcommand, arguments = command
+                if subcommand in CONTAINER_BUILD_COMMANDS:
+                    images.update(flag_value(arguments, "-t", "--tag"))
+                elif subcommand == "tag":
+                    targets = [word for word in arguments if not word.startswith("-")]
+                    images.update(targets[1:])
+        return frozenset(images)
 
 
 def load_json(repository: Repository, path: PurePosixPath) -> object:
@@ -818,10 +1052,13 @@ def npx_findings(
         line: The line it sits on.
         label: How to name the command in the message.
         words: The arguments after the command.
-        allow_local: Whether a bare name that the repository installs is acceptable.
+        allow_local: Whether a package the repository installs, or a run that may not
+            download, is acceptable.
 
     Yields:
-        A finding for each package that is neither pinned nor installed locally.
+        A finding for each package the repository's lockfiles do not install. An
+        exact version alone does not pass: the package's own dependencies would still
+        resolve from the registry with no lockfile or integrity hash.
 
     """
     packages = flag_value(words, "-p", "--package")
@@ -833,21 +1070,21 @@ def npx_findings(
         packages = [target]
     for spec in packages:
         name, version = split_npm_spec(spec)
+        if allow_local and (no_install or name in repository.local_node_names):
+            continue
         if version is not None and EXACT_NPM_VERSION.fullmatch(version):
-            continue
-        if (
-            version is None
-            and allow_local
-            and (no_install or name in repository.local_node_names)
-        ):
-            continue
-        yield Finding(
-            path,
-            line,
-            "npx",
-            f"`{label} {spec}` can download an unpinned package; pin it as "
-            f"`{name}@<exact version>` or add it to devDependencies",
-        )
+            message = (
+                f"`{label} {spec}` pins only the top-level version; its dependencies "
+                "resolve from the registry with no lockfile. Add it to "
+                "devDependencies and run it from the lockfile, or install it with "
+                "`npm ci` from a committed lockfile"
+            )
+        else:
+            message = (
+                f"`{label} {spec}` can download an unpinned package; add it to "
+                "devDependencies and run it from the lockfile"
+            )
+        yield Finding(path, line, "npx", message)
 
 
 def command_findings(
@@ -968,6 +1205,8 @@ def command_findings(
         yield from npx_findings(
             repository, path, line, "npx", arguments, allow_local=True
         )
+    elif program in CONTAINER_PROGRAMS:
+        yield from container_findings(source, line, words)
     elif program == "go" and subcommand in ("install", "get"):
         for word in rest:
             if word.startswith("-") or "@" not in word:
@@ -981,6 +1220,67 @@ def command_findings(
                     f"`go {subcommand} {word}` follows a moving ref; pin an exact "
                     "version",
                 )
+
+
+def container_command(words: Sequence[str]) -> tuple[str, list[str]] | None:
+    """Find the subcommand of a `docker` or `podman` command.
+
+    Args:
+        words: The normalised command.
+
+    Returns:
+        The subcommand, with `container`, `image` and `buildx` groups folded into
+        the command they name, and the arguments after it, or None when the command
+        is not `docker` or `podman`.
+
+    """
+    if not words or words[0] not in CONTAINER_PROGRAMS:
+        return None
+    index = 1
+    while index < len(words) and words[index].startswith("-"):
+        index += 2 if words[index] in CONTAINER_GLOBAL_VALUE_OPTIONS else 1
+    if index >= len(words):
+        return None
+    subcommand = words[index]
+    arguments = list(words[index + 1 :])
+    if subcommand in ("container", "image") and arguments:
+        subcommand = arguments.pop(0)
+    return subcommand, arguments
+
+
+def container_findings(
+    source: Source, line: int, words: Sequence[str]
+) -> Iterator[Finding]:
+    """Check the image a `docker` or `podman` `run`, `create` or `pull` uses.
+
+    Args:
+        source: The file the command sits in.
+        line: The line it sits on.
+        words: The normalised command.
+
+    Yields:
+        A finding when the image is a literal reference without a digest that the
+        file does not build itself. References built from shell variables or
+        workflow expressions are supplied elsewhere and are not checked here.
+
+    """
+    command = container_command(words)
+    if command is None:
+        return
+    subcommand, arguments = command
+    if subcommand not in CONTAINER_IMAGE_COMMANDS or "--rootfs" in arguments:
+        return
+    value_options = (
+        CONTAINER_PULL_VALUE_OPTIONS
+        if subcommand == "pull"
+        else CONTAINER_VALUE_OPTIONS
+    )
+    image = first_positional(arguments, value_options)
+    if image is None or "$" in image or image in source.built_images:
+        return
+    problem = image_problem(image)
+    if problem is not None:
+        yield Finding(str(source.path), line, "image-digest", problem)
 
 
 def tool_findings(

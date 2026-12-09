@@ -148,9 +148,12 @@ on:
         description: >-
           floci image started next to DynamoDB Local for the AWS services DynamoDB Local does not
           cover, such as S3 and SES. Empty, the default, skips floci entirely and leaves the
-          stack unchanged. Pin an exact release tag such as `floci/floci:2.2.0`; the workflow
-          refuses a missing tag and any `latest` or `nightly` tag. Point the backend at it
-          through `backend-env-json`, for example `AWS_ENDPOINT_URL_S3`.
+          stack unchanged. Pin it by digest, such as
+          `floci/floci:2.2.0@sha256:e97cd0c1dc2aa14e7697fb5ef5018404c4d6345169dbd276315f0bed2c7b0520`.
+          The workflow refuses a malformed digest, a missing tag and any `latest` or
+          `nightly` tag, and warns on an exact tag without a digest, which a later release
+          will refuse. Point the backend at it through `backend-env-json`, for example
+          `AWS_ENDPOINT_URL_S3`.
         type: string
         required: false
         default: ""
@@ -288,12 +291,18 @@ jobs:
 
           image = os.environ["FLOCI_IMAGE"]
           port = os.environ["FLOCI_PORT"]
+          example = "floci/floci:2.2.0@sha256:e97cd0c1dc2aa14e7697fb5ef5018404c4d6345169dbd276315f0bed2c7b0520"
           reference = image.rsplit("/", 1)[-1]
-          if "@" not in reference:
+          if "@" in reference:
+              if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", reference):
+                  print(f"::error::floci-image must pin a sha256 digest such as {example}, got {image}.")
+                  sys.exit(1)
+          else:
               tag = reference.split(":", 1)[1] if ":" in reference else ""
               if not tag or tag.startswith(("latest", "nightly")):
-                  print(f"::error::floci-image must pin an exact release tag such as floci/floci:2.2.0, got {image}.")
+                  print(f"::error::floci-image must pin a digest such as {example}, got {image}.")
                   sys.exit(1)
+              print(f"::warning::floci-image {image} has no digest, so the registry can change what it runs; pin it as {example}. A later release refuses tag-only images.")
           try:
               services = json.loads(os.environ["FLOCI_SERVICES_JSON"] or "{}")
           except json.JSONDecodeError as error:

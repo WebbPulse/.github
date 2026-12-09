@@ -249,7 +249,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `test-command` | string | `npm test -- --run --coverage` | Empty skips the step. |
 | `build-command` | string | `npm run build` | Empty skips the step. |
 | `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
-| `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `npx madge@8.0.0 --circular --extensions ts,tsx`. Empty skips the check. |
+| `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `madge --circular --extensions ts,tsx`. madge 8.0.0 and its whole dependency tree are installed with `npm ci` from the hashed lockfile in [`tools/madge`](../../tools/madge/package-lock.json) of this repository at `tooling-ref`, outside the caller's tree. Empty skips the check. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
@@ -257,6 +257,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-latest` | |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
+| `tooling-ref` | string | `v3` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -1679,7 +1680,7 @@ commit nobody is looking at.
 | `table-bootstrap-command` | string | `""` | For example `uv run python scripts/create_dynamo_tables.py`. Empty skips the step. |
 | `dynamodb-image` | string | `amazon/dynamodb-local:3.3.2@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86` | The image's default command is already `-inMemory -sharedDb`. |
 | `dynamodb-port` | number | `8001` | Host port. `backend-env-json` must point at it. |
-| `floci-image` | string | `""` | Empty skips floci. Pin an exact release tag such as `floci/floci:2.2.0`; a missing tag and `latest` or `nightly` tags are refused. Point the backend at it through `backend-env-json`, for example `AWS_ENDPOINT_URL_S3=http://127.0.0.1:4566`. |
+| `floci-image` | string | `""` | Empty skips floci. Pin it by digest, such as `floci/floci:2.2.0@sha256:e97cd0c1dc2aa14e7697fb5ef5018404c4d6345169dbd276315f0bed2c7b0520`. A malformed digest, a missing tag and `latest` or `nightly` tags are refused. An exact tag without a digest still runs but warns since 3.36.0, and a later release will refuse it. Point the backend at it through `backend-env-json`, for example `AWS_ENDPOINT_URL_S3=http://127.0.0.1:4566`. |
 | `floci-port` | number | `4566` | Host port on 127.0.0.1. `FLOCI_BASE_URL` is set to match, so presigned URLs point at it. |
 | `floci-services` | string | `{}` | JSON object of `FLOCI_SERVICES_*` variables passed to the container, for example `{"FLOCI_SERVICES_SQS_ENABLED": "false"}`. Other keys are refused. |
 | `browser` | string | `chromium` | |
@@ -2452,8 +2453,8 @@ and runs [`actions/dependency-pins`](../../actions/dependency-pins/action.yml), 
    | `python-install` | `uv sync` without `--locked` or `--frozen` (or `UV_FROZEN`/`UV_LOCKED` set in the file), `uv lock --upgrade`/`--upgrade-package`, `uv add`, and `pip install` or `uv pip install` of anything but a hashed requirements file (`--require-hashes`, or a tracked `-r` file carrying `--hash=`); a local project installed by pip must add `--no-deps` |
    | `node-lock` | a `package.json` with dependencies and no committed lockfile, a `package-lock.json` entry without `integrity`, lockfile version 1, or a `pnpm-lock.yaml` resolution without `integrity` |
    | `node-install` | `npm install`, `npm update`, `pnpm install` without `--frozen-lockfile`, `pnpm add`, `pnpm update` |
-   | `npx` | `npx`, `npm exec` or `pnpm dlx` of a package that is neither pinned to an exact version nor a bin of the repository's own lockfile; `npx --no` always passes |
-   | `image-digest` | a Dockerfile `FROM`, compose `image:`, job `container` or `services` image, string `*-image` input default, or Terraform `image`/`image_uri` literal without `@sha256:`; `scratch`, earlier stages and whole `${...}` interpolations pass |
+   | `npx` | `npx`, `npm exec` or `pnpm dlx` of a package that is not a dependency or bin of the repository's own lockfile; an exact version such as `npx madge@8.0.0` still fails, because the package's own dependencies resolve with no lockfile. `npx --no` always passes, and `pnpm dlx` never does |
+   | `image-digest` | a Dockerfile `FROM`, compose `image:`, job `container` or `services` image, string `*-image` input default, Terraform `image`/`image_uri` literal, or image passed to `docker` or `podman` `run`, `create` or `pull` (including `docker container run` and `docker image pull`) in a script, without `@sha256:`; `scratch`, earlier stages, whole `${...}` interpolations, images given by a shell variable, and images the same file builds with `-t`/`--tag` or names with `docker tag` pass. Option values such as `-e X=Y`, `-p`, `--name` and `-v` are skipped to find the image |
    | `terraform-lock` | a Terraform root (a directory configuring a provider, backend or `cloud` block) or a tested module without `.terraform.lock.hcl`, or a provider in it with fewer than three `h1:` hashes or no `zh:` hash |
    | `terraform-module` | a git module source without `?ref=` set to a version tag or 40 character SHA, a registry module without an exact `version`, or an archive URL |
    | `go-sum`, `go-readonly` | a `go.mod` with requirements and no `go.sum`, or no workflow or action setting `GOFLAGS` to `-mod=readonly` |
