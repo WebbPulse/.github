@@ -31,6 +31,7 @@ jobs:
       package-manager: pnpm
       audit-level: moderate
       lint-command: pnpm run check
+      circular-imports-path: src/
       typecheck-command: ""
       test-command: ""
       build-command: ""

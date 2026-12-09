@@ -212,7 +212,13 @@ def test_empty_repository_passes(
         "pnpm install --frozen-lockfile",
         "npx --no eslint .",
         "npx eslint .",
-        "npx --yes madge@8.0.0 --circular src",
+        "npx eslint@9.0.0 .",
+        "npx --no madge@8.0.0 --circular src",
+        f"docker run -d --rm -p 8080:8080 node:22@{DIGEST} start",
+        f"docker pull node:22@{DIGEST}",
+        "docker run --rm -v $PWD:/src $IMAGE",
+        "docker build -t web:test . && docker run --rm web:test",
+        "docker ps --filter name=web",
         "uvx ruff==0.8.0 check",
         "uvx pytest@8.3.4",
         "pipx run black==24.1.0 .",
@@ -255,6 +261,15 @@ def test_pinned_install_passes(
         ("pnpm update", "node-install"),
         ("npx madge --circular src", "npx"),
         ("npx --yes create-thing", "npx"),
+        ("npx --yes madge@8.0.0 --circular src", "npx"),
+        ("npm exec -- madge@8.0.0 src", "npx"),
+        ("pnpm dlx eslint@9.0.0 .", "npx"),
+        ("docker run -d quay.io/keycloak/keycloak:26.0.7 start-dev", "image-digest"),
+        ("docker pull node:22", "image-digest"),
+        ("podman create --name db postgres:17", "image-digest"),
+        ("docker container run --rm alpine:3.21 true", "image-digest"),
+        ("docker --context ci run alpine", "image-digest"),
+        ("sudo docker image pull alpine:3.21", "image-digest"),
         ("uvx pytest", "tooling"),
         ("pipx run black .", "tooling"),
         ("go install golang.org/x/tools/cmd/goimports@latest", "tooling"),
@@ -278,6 +293,77 @@ def test_floating_install_fails(
     status, lines = run(root, capsys)
     assert status == 1
     assert rules(lines) == {(".github/workflows/ci.yml", 8, rule)}
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "-e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin",
+        "-p 127.0.0.1:8080:8080 --name keycloak",
+        "--name=keycloak --network host -v /tmp/realm:/opt/realm:ro",
+        "-d --rm -w /work -u 1000 --env-file .env --entrypoint /bin/sh",
+        "-it --mount type=bind,src=.,dst=/src -l team=plat --pull always",
+    ],
+)
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [
+        ("quay.io/keycloak/keycloak:26.0.7", 1),
+        (f"quay.io/keycloak/keycloak:26.0.7@{DIGEST}", 0),
+    ],
+)
+def test_docker_run_options_are_skipped_to_find_the_image(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    options: str,
+    image: str,
+    expected: int,
+) -> None:
+    """Option values are not taken for the image, in workflows and shell scripts."""
+    command = f"docker run {options} {image} start-dev"
+    root = make_repo(
+        tmp_path,
+        {
+            ".github/workflows/ci.yml": workflow(command),
+            "scripts/keycloak.sh": f"#!/usr/bin/env bash\nset -e\n{command}\n",
+        },
+    )
+    status, lines = run(root, capsys)
+    assert status == expected
+    assert rules(lines) == (
+        {
+            (".github/workflows/ci.yml", 8, "image-digest"),
+            ("scripts/keycloak.sh", 3, "image-digest"),
+        }
+        if expected
+        else set()
+    )
+    assert all(image in line for line in lines)
+
+
+def test_image_built_in_another_step_of_the_workflow_is_exempt(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A run of an image the same workflow builds or tags pulls nothing."""
+    text = """\
+name: CI
+on:
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: docker buildx build --load --tag api:ci .
+      - run: |
+          docker tag api:ci api:smoke
+          docker run --rm api:ci pytest
+          docker run --rm api:smoke
+          docker run --rm redis:7
+"""
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    status, lines = run(root, capsys)
+    assert status == 1
+    assert rules(lines) == {(".github/workflows/ci.yml", 13, "image-digest")}
 
 
 def test_uv_frozen_environment_covers_uv_sync(

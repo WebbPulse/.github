@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
 import yaml
 
-WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOWS = ROOT / ".github" / "workflows"
+FLOCI_DIGEST = "sha256:e97cd0c1dc2aa14e7697fb5ef5018404c4d6345169dbd276315f0bed2c7b0520"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pnpm-caller"
 
 
@@ -172,3 +179,106 @@ def test_typescript_ci_audits_pnpm_callers_with_pnpm() -> None:
     run = audit["run"]
     assert isinstance(run, str)
     assert "pnpm audit --audit-level" in run
+
+
+def typescript_ci_steps() -> list[dict[str, object]]:
+    """Return the steps of typescript-ci.yml's main job.
+
+    Returns:
+        The job's step mappings in order.
+    """
+    workflow = parse((WORKFLOWS / "typescript-ci.yml").read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    job = jobs["typescript-ci"]
+    assert isinstance(job, dict)
+    return load_steps(job)
+
+
+def test_typescript_ci_installs_madge_from_a_hashed_lockfile() -> None:
+    """The madge dependency tree comes from the tools/madge lockfile, not npx."""
+    runs = [str(step.get("run", "")) for step in typescript_ci_steps()]
+    assert not any("npx" in run and "madge" in run for run in runs)
+    assert any('npm ci --prefix "$RUNNER_TEMP/madge"' in run for run in runs)
+    lock = json.loads(
+        (ROOT / "tools" / "madge" / "package-lock.json").read_text(encoding="utf-8")
+    )
+    packages = lock["packages"]
+    assert packages["node_modules/madge"]["version"] == "8.0.0"
+    assert all(
+        entry.get("integrity", "").startswith("sha512-")
+        for name, entry in packages.items()
+        if name
+    )
+
+
+def test_ci_runs_the_circular_imports_check_on_the_fixture() -> None:
+    """CI exercises the madge install on the pnpm caller fixture."""
+    jobs = parse((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    assert isinstance(jobs, dict)
+    job = jobs["typescript-ci-pnpm"]
+    assert isinstance(job, dict)
+    inputs = job["with"]
+    assert isinstance(inputs, dict)
+    assert inputs["circular-imports-path"] == "src/"
+    assert any((FIXTURE / "src").glob("*.ts"))
+
+
+def start_floci_script() -> str:
+    """Return the Python program e2e-local.yml's Start floci step runs.
+
+    Returns:
+        The heredoc body, dedented.
+    """
+    workflow = parse((WORKFLOWS / "e2e-local.yml").read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    for job in jobs.values():
+        if not isinstance(job, dict):
+            continue
+        for step in load_steps(job):
+            if step.get("name") == "Start floci":
+                run = str(step["run"])
+                body = run.split("<<'PY'\n", 1)[1].rsplit("PY", 1)[0]
+                return textwrap.dedent(body)
+    message = "e2e-local.yml has no Start floci step"
+    raise AssertionError(message)
+
+
+@pytest.mark.parametrize(
+    ("image", "status", "annotation"),
+    [
+        (f"floci/floci:2.2.0@{FLOCI_DIGEST}", 0, None),
+        (f"floci/floci@{FLOCI_DIGEST}", 0, None),
+        ("floci/floci:2.2.0", 0, "::warning::"),
+        ("floci/floci:2.2.0@sha256:abc", 1, "::error::"),
+        ("floci/floci:latest", 1, "::error::"),
+        ("floci/floci", 1, "::error::"),
+    ],
+)
+def test_floci_image_wants_a_digest_and_warns_on_a_bare_tag(
+    tmp_path: Path, image: str, status: int, annotation: str | None
+) -> None:
+    """Digests run quietly, exact tags still run with a warning, the rest fail."""
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    docker.chmod(0o755)
+    environment = {
+        **os.environ,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "FLOCI_IMAGE": image,
+        "FLOCI_PORT": "4566",
+        "FLOCI_SERVICES_JSON": "{}",
+    }
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", start_floci_script()],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == status
+    if annotation is None:
+        assert "::" not in result.stdout
+    else:
+        assert annotation in result.stdout

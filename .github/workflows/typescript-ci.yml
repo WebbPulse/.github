@@ -117,6 +117,15 @@ on:
         type: string
         required: false
         default: "{}"
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/madge lockfile the circular-imports check
+          installs madge from, and whose actions/all-needs-passed gates the
+          all-checks-passed job. Leave it at the moving major. On WebbPulse/.github
+          itself the commit under test is used instead.
+        type: string
+        required: false
+        default: "v3"
     secrets:
       role-to-assume:
         description: "IAM role ARN assumed via OIDC to read from CodeArtifact."
@@ -265,11 +274,30 @@ jobs:
           done
           echo "::warning::Dependency audit skipped: the registry audit endpoint was unavailable after $attempts attempts."
 
+      - name: Check out the madge lockfile
+        if: inputs.circular-imports-path != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          path: .typescript-ci-tooling
+          sparse-checkout: tools/madge
+          persist-credentials: false
+
+      - name: Install madge from its lockfile
+        if: inputs.circular-imports-path != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .typescript-ci-tooling/tools/madge "$RUNNER_TEMP/madge"
+          rm -rf .typescript-ci-tooling
+          npm ci --prefix "$RUNNER_TEMP/madge" --ignore-scripts --no-audit --no-fund
+
       - name: Check circular imports
         if: inputs.circular-imports-path != ''
         env:
           CIRCULAR_IMPORTS_PATH: ${{ inputs.circular-imports-path }}
-        run: npx --yes madge@8.0.0 --circular --extensions ts,tsx "$CIRCULAR_IMPORTS_PATH"
+        run: '"$RUNNER_TEMP/madge/node_modules/.bin/madge" --circular --extensions ts,tsx "$CIRCULAR_IMPORTS_PATH"'
 
       - name: Lint
         if: inputs.lint-command != ''
@@ -374,14 +402,16 @@ jobs:
     needs: [typescript-ci, playwright]
     if: always()
     steps:
-      - name: Fail unless every upstream job succeeded or was skipped
-        env:
-          RESULTS: ${{ toJSON(needs) }}
-        run: |
-          set -euo pipefail
-          echo "$RESULTS"
-          if echo "$RESULTS" | grep -Eq '"result": *"(failure|cancelled)"'; then
-            echo "::error::at least one upstream job failed or was cancelled"
-            exit 1
-          fi
-          echo "Every upstream job succeeded or was skipped."
+      - name: Check out the all-needs-passed action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          path: .typescript-ci-tooling
+          sparse-checkout: actions/all-needs-passed
+          persist-credentials: false
+
+      - name: Fail unless every upstream job passed
+        uses: ./.typescript-ci-tooling/actions/all-needs-passed
+        with:
+          needs-json: ${{ toJSON(needs) }}
