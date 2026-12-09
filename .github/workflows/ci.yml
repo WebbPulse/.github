@@ -16,6 +16,10 @@ jobs:
     name: Lint workflows
     uses: ./.github/workflows/workflow-lint.yml
 
+  dependency-pins:
+    name: Dependency pins
+    uses: ./.github/workflows/dependency-pins.yml
+
   action-tests:
     name: Test composite actions
     runs-on: ubuntu-latest
@@ -32,7 +36,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install pytest and PyYAML
-        run: pip install --disable-pip-version-check "pytest==8.3.4" "pyyaml==6.0.3"
+        run: pip install --disable-pip-version-check --require-hashes -r requirements-ci.txt
 
       - name: Configure git for the fixture repositories
         run: |
@@ -48,7 +52,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, action-tests]
+    needs: [workflow-lint, dependency-pins, action-tests]
     if: always()
     steps:
       - name: Fail unless every upstream job succeeded or was skipped

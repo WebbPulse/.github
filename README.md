@@ -11,8 +11,9 @@ names live here. Every one of those values arrives from the calling repository a
 ## What is here
 
 - **`.github/workflows/`** contains the shared `workflow_call` workflows, plus `ci.yml`,
-  which lints this repository's own workflow files through `workflow-lint.yml` and runs
-  the composite action test suites. Each reusable
+  which lints this repository's own workflow files through `workflow-lint.yml`, checks
+  its dependency pins through `dependency-pins.yml`, and runs the composite action test
+  suites. Each reusable
   workflow is documented in
   [`.github/workflows/README.md`](.github/workflows/README.md).
 - **`actions/`** contains composite actions:
@@ -23,9 +24,11 @@ names live here. Every one of those values arrives from the calling repository a
   caches a Dockerfile's base image so a build matrix pulls it once;
   [`actions/webbpulse-dependency-stamp`](actions/webbpulse-dependency-stamp/action.yml),
   which resolves the `DEPENDENCY_RESOLUTION` stamp from the newest published webbpulse
-  version, or the run id on a fresh-dependencies run; and
+  version, or the run id on a fresh-dependencies run;
   [`actions/workflow-lint`](actions/workflow-lint/action.yml), which runs actionlint and
-  enforces SHA-pinned actions, top-level permissions and job timeouts.
+  enforces SHA-pinned actions, top-level permissions and job timeouts; and
+  [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
+  unhashed lockfiles, floating installs, undigested images and unlocked Terraform.
 - **`profile/README.md`** is the organisation profile rendered on the WebbPulse GitHub
   organisation page.
 
@@ -59,6 +62,9 @@ One line each, pointing at the section that documents the inputs, secrets and be
 - [`workflow-lint.yml`](.github/workflows/README.md#workflow-lintyml) is the PR gate for
   the CI standard: actionlint with shellcheck, SHA-pinned third party actions, top-level
   `permissions` and a `timeout-minutes` on every job that runs steps.
+- [`dependency-pins.yml`](.github/workflows/README.md#dependency-pinsyml) is the PR gate
+  for the hash-pin standard: hashed lockfiles, frozen installs, image digests,
+  three-platform Terraform provider locks and pinned tooling, with expiring exceptions.
 
 ## Pinning
 

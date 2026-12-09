@@ -265,7 +265,7 @@ jobs:
         if: inputs.circular-imports-path != ''
         env:
           CIRCULAR_IMPORTS_PATH: ${{ inputs.circular-imports-path }}
-        run: npx --yes madge --circular --extensions ts,tsx "$CIRCULAR_IMPORTS_PATH"
+        run: npx --yes madge@8.0.0 --circular --extensions ts,tsx "$CIRCULAR_IMPORTS_PATH"
 
       - name: Lint
         if: inputs.lint-command != ''
@@ -345,7 +345,7 @@ jobs:
           fi
 
       - name: Install Playwright browsers
-        run: npx playwright install --with-deps ${{ inputs.playwright-browsers }}
+        run: npx --no playwright install --with-deps ${{ inputs.playwright-browsers }}
 
       - name: Run Playwright tests
         run: ${{ inputs.playwright-command }}

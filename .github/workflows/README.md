@@ -249,7 +249,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `test-command` | string | `npm test -- --run --coverage` | Empty skips the step. |
 | `build-command` | string | `npm run build` | Empty skips the step. |
 | `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
-| `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `npx madge --circular --extensions ts,tsx`. Empty skips the check. |
+| `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `npx madge@8.0.0 --circular --extensions ts,tsx`. Empty skips the check. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
@@ -1677,7 +1677,7 @@ commit nobody is looking at.
 | `api-base-url` | string | `http://127.0.0.1:8000` | Must match `backend-start-command`. Becomes `E2E_API_BASE_URL`. |
 | `health-path` | string | `/health` | Polled until 200, capped at 60 seconds. |
 | `table-bootstrap-command` | string | `""` | For example `uv run python scripts/create_dynamo_tables.py`. Empty skips the step. |
-| `dynamodb-image` | string | `amazon/dynamodb-local:latest` | The image's default command is already `-inMemory -sharedDb`. |
+| `dynamodb-image` | string | `amazon/dynamodb-local:3.3.2@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86` | The image's default command is already `-inMemory -sharedDb`. |
 | `dynamodb-port` | number | `8001` | Host port. `backend-env-json` must point at it. |
 | `floci-image` | string | `""` | Empty skips floci. Pin an exact release tag such as `floci/floci:2.2.0`; a missing tag and `latest` or `nightly` tags are refused. Point the backend at it through `backend-env-json`, for example `AWS_ENDPOINT_URL_S3=http://127.0.0.1:4566`. |
 | `floci-port` | number | `4566` | Host port on 127.0.0.1. `FLOCI_BASE_URL` is set to match, so presigned URLs point at it. |
@@ -2394,6 +2394,96 @@ any `if:` is read, so a checkout is the only way to switch the version. On
 `WebbPulse/.github` itself the checkout takes the commit under test, so a pull request
 here is linted by the checker it changes. This repository's own `ci.yml` calls the
 workflow by its local path.
+
+## `dependency-pins.yml`
+
+The PR-time gate for the hash-pin standard (PLAT-277): every dependency is installed from
+a lockfile with hashes, every image is pinned by digest, and nothing floats to whatever
+a registry serves on the day CI runs. One job, `Dependency pins`, checks out the caller
+and runs [`actions/dependency-pins`](../../actions/dependency-pins/action.yml), which:
+
+1. Runs [`dependency_pins.py`](../../actions/dependency-pins/dependency_pins.py) over
+   every tracked file. Each rule is silent when its ecosystem is absent, so one caller
+   snippet fits every repository. The rules are:
+
+   | Rule | Fails on |
+   | --- | --- |
+   | `python-lock` | a `pyproject.toml` with dependencies and no `uv.lock` in its directory or above, or a registry package in `uv.lock` without a hash |
+   | `python-install` | `uv sync` without `--locked` or `--frozen` (or `UV_FROZEN`/`UV_LOCKED` set in the file), `uv lock --upgrade`/`--upgrade-package`, `uv add`, and `pip install` or `uv pip install` of anything but a hashed requirements file (`--require-hashes`, or a tracked `-r` file carrying `--hash=`); a local project installed by pip must add `--no-deps` |
+   | `node-lock` | a `package.json` with dependencies and no committed lockfile, a `package-lock.json` entry without `integrity`, lockfile version 1, or a `pnpm-lock.yaml` resolution without `integrity` |
+   | `node-install` | `npm install`, `npm update`, `pnpm install` without `--frozen-lockfile`, `pnpm add`, `pnpm update` |
+   | `npx` | `npx`, `npm exec` or `pnpm dlx` of a package that is neither pinned to an exact version nor a bin of the repository's own lockfile; `npx --no` always passes |
+   | `image-digest` | a Dockerfile `FROM`, compose `image:`, job `container` or `services` image, string `*-image` input default, or Terraform `image`/`image_uri` literal without `@sha256:`; `scratch`, earlier stages and whole `${...}` interpolations pass |
+   | `terraform-lock` | a Terraform root (a directory configuring a provider, backend or `cloud` block) or a tested module without `.terraform.lock.hcl`, or a provider in it with fewer than three `h1:` hashes or no `zh:` hash |
+   | `terraform-module` | a git module source without `?ref=` set to a version tag or 40 character SHA, a registry module without an exact `version`, or an archive URL |
+   | `go-sum`, `go-readonly` | a `go.mod` with requirements and no `go.sum`, or no workflow or action setting `GOFLAGS` to `-mod=readonly` |
+   | `tooling` | `curl` or `wget` piped into a shell or interpreter that runs it, `go install`/`go get` of `@latest` or a branch, `uvx`, `uv tool` or `pipx` without an exact version, and any global `npm install -g` |
+   | `allowlist` | an exception that is malformed, names no ticket, or has expired |
+
+   Install commands are read from workflow and composite action `run:` steps, `*-command`
+   inputs and defaults on `with:`, Dockerfile `RUN` instructions and tracked shell
+   scripts, with continuations joined and heredoc bodies skipped. The `command` input
+   defaults of a `workflow_call` workflow in this repository run against the caller's
+   own lockfile, so they are checked where they run, in the caller.
+2. When the repository tracks a `uv.lock`, runs `uv lock --check --offline` in each
+   directory holding one, which fails when the lock no longer matches its
+   `pyproject.toml`. It reads only the lock, so it needs no CodeArtifact token.
+3. When the repository tracks a `go.mod`, runs `go mod verify` with
+   `GOFLAGS=-mod=readonly` in each module directory.
+
+The later steps run even when the first fails, so one run reports everything. Inside
+Actions each finding is an error annotation on its line, and the step summary lists every
+finding and every exception that allowed one.
+
+The workflow has `permissions: contents: read`, a 15 minute timeout, and a `concurrency`
+group per caller workflow and ref that cancels superseded runs. Action pins are enforced
+by [`workflow-lint.yml`](#workflow-lintyml), not here.
+
+### Inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `allowlist` | `.github/dependency-pins.toml` | Path of the TOML file of exceptions. A missing file means no exceptions. |
+| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/dependency-pins` runs. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+
+### The caller
+
+```yaml
+jobs:
+  dependency-pins:
+    name: Dependency pins
+    uses: WebbPulse/.github/.github/workflows/dependency-pins.yml@v3
+```
+
+Add `dependency-pins` to the `needs:` of the repository's `all-checks-passed` job, so the
+required check covers it without a new required status context.
+
+### Exceptions
+
+A finding that cannot be fixed yet is allowed by an entry in
+`.github/dependency-pins.toml`. Every entry names the ticket that removes it and a date
+after which it stops allowing anything and becomes a finding itself:
+
+```toml
+[[allow]]
+rule = "terraform-module"
+path = "terraform/*.tf"
+contains = "terraform-aws-modules/vpc/aws"
+ticket = "STUP-512"
+expires = 2027-01-31
+```
+
+`rule` is one of the rule names above. `path` is a glob matched against the
+repository-relative path; `contains`, when set, must appear in the finding's message, so
+one entry can allow one module or one image rather than a whole file. An entry that
+allows nothing is reported as a warning so it can be deleted.
+
+### Running it locally
+
+```bash
+python -m pip install pyyaml==6.0.3
+python path/to/.github/actions/dependency-pins/dependency_pins.py --repo-root .
+```
 
 ---
 

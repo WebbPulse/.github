@@ -25,7 +25,9 @@ runs:
 
     - name: Install the pin checker's dependencies
       shell: bash
-      run: python -m pip install --disable-pip-version-check --quiet "pyyaml==6.0.3"
+      env:
+        REQUIREMENTS: ${{ github.action_path }}/requirements.txt
+      run: python -m pip install --disable-pip-version-check --quiet --require-hashes -r "$REQUIREMENTS"
 
     - name: Install actionlint
       shell: bash
