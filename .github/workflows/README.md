@@ -2523,6 +2523,35 @@ use, and point each `directory` at the right place (`directories:` with a glob s
 Every Dependabot PR runs the repository's CI, so `dependency-pins.yml` checks that the
 update kept its pins and hashes before it can merge.
 
+### Terraform is opt-in, and off until PLAT-182 ships
+
+The baseline has no `terraform` entry. Dependabot cannot run it yet, for two reasons:
+
+- The private module registry at `terraform.webbpulse.com` answers Dependabot with 403,
+  because the baseline has no registry credential for it.
+- Dependabot runs Terraform 1.17.2, newer than the `required_version` cap our
+  repositories set, so its updater refuses to start.
+
+Until PLAT-182 resolves both, bump module and provider versions by hand when a release
+is announced, and do not add the entry. Once PLAT-182 ships, this is the entry to add:
+
+```yaml
+  - package-ecosystem: "terraform"
+    directory: "/terraform"
+    target-branch: "staging"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 5
+    groups:
+      minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+```
+
 ---
 
 ## Merging: auto-merge on green
