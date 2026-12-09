@@ -24,11 +24,14 @@ on:
           Backend, Frontend Deploy". Every name with a run on the deployed commit is waited
           for. Once all are green, the deploy whose successful run finished last owns the
           suite and the others yield, so a deploy re-run to green still gets its suite. List
-          order breaks a tie. On a push trigger, the infra-only stanza a caller adds for
-          terraform/** on staging and main, a run of any listed name on github.sha makes the
-          push run yield to the deploy-triggered run, checked again after the
-          terraform-workspaces wait; with none, the push run owns the suite. Empty disables the
-          sibling wait and every workflow_run or push trigger owns its own suite.
+          order breaks a tie. On a push to staging or main, a run of any listed name on
+          github.sha makes the push run yield to the deploy-triggered run. With none yet, the
+          gate evaluates each listed workflow's push filters at that commit against the pushed
+          diff: a match waits for that deploy to start and yields to it, and no match means
+          nothing deploys the commit, so the push run owns the suite and verifies what is
+          already deployed. A deploy is checked for again after the terraform-workspaces
+          wait. Empty disables the sibling wait and every workflow_run or push trigger owns
+          its own suite.
         type: string
         required: false
         default: ""
@@ -254,12 +257,28 @@ jobs:
       environment: ${{ steps.decide.outputs.environment }}
       read-only: ${{ steps.decide.outputs.read-only }}
     steps:
+      - name: Check out the pushed commit's workflow definitions
+        if: github.event_name == 'push' && inputs.deploy-workflows != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha != '' && inputs.sha || github.sha }}
+          path: .e2e-gate
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+
       - name: Decide whether this run owns the suite
         id: decide
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          WORKFLOWS_DIR: ${{ github.workspace }}/.e2e-gate/.github/workflows
+          START_POLL_SECONDS: "15"
+          START_ATTEMPTS: "20"
+          GRACE_SECONDS: "30"
+          SETTLE_POLL_SECONDS: "30"
+          SETTLE_ATTEMPTS: "40"
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
@@ -315,6 +334,13 @@ jobs:
           if [ -z "$DEPLOY_WORKFLOWS" ] || { [ "$EVENT_NAME" != "workflow_run" ] && [ "$EVENT_NAME" != "push" ]; }; then
             SHA="${INPUT_SHA:-$GITHUB_SHA}"
             ENVIRONMENT=$(derive_environment "$FALLBACK_BRANCH")
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              MESSAGE="A dispatched run publishes its check run into the oldest GitHub Actions check suite on ${SHA}. A branch ruleset only counts it when that suite came from a push or pull_request event, so when ${SHA} has no such suite this result may not satisfy the ruleset, and a release pull request can stay BLOCKED with every check green. Re-run the push run of this workflow on ${SHA} with gh run rerun instead, and report a BLOCKED release pull request to the hub; never merge it by API."
+              echo "::warning::${MESSAGE}"
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                printf '### Dispatched e2e run\n\n%s\n' "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            fi
             echo "No sibling gating applies for a ${EVENT_NAME} event; this run owns the suite."
             emit true "$SHA" "$ENVIRONMENT"
             exit 0
@@ -330,16 +356,147 @@ jobs:
           if [ "$EVENT_NAME" = "push" ]; then
             SHA="${INPUT_SHA:-$GITHUB_SHA}"
             ENVIRONMENT=$(derive_environment "$FALLBACK_BRANCH")
+            NAMES_JSON=$(printf '%s\n' "${NAMES[@]}" | jq -R . | jq -sc .)
             echo "Verifying ${ENVIRONMENT} at ${SHA} for a push."
-            for NAME in "${NAMES[@]}"; do
-              COUNT=$(runs_for "$NAME" | jq 'length')
-              if [ "$COUNT" -gt 0 ]; then
-                echo "::notice::${NAME} has a run on ${SHA}, so the e2e run it triggers owns the suite and this push run yields."
-                emit false "$SHA" "$ENVIRONMENT"
-                exit 0
+
+            deploy_on_commit() {
+              gh api "repos/${REPOSITORY}/actions/runs?head_sha=${SHA}&per_page=100" \
+                | jq -r --argjson names "$NAMES_JSON" \
+                  '[.workflow_runs[] | select(.name as $name | $names | index($name))] | first | .name // empty'
+            }
+
+            yield_to() {
+              echo "::notice::$1 has a run on ${SHA}, so the e2e run it triggers owns the suite and this push run yields."
+              emit false "$SHA" "$ENVIRONMENT"
+              exit 0
+            }
+
+            changed_files() {
+              if [ -z "$BEFORE_SHA" ] || [[ "$BEFORE_SHA" =~ ^0+$ ]]; then
+                echo null
+                return
               fi
+              gh api "repos/${REPOSITORY}/compare/${BEFORE_SHA}...${SHA}" \
+                | jq -c 'if (.files // [] | length) >= 300 then null else [(.files // [])[] | .filename, (.previous_filename // empty)] end' \
+                || echo null
+            }
+
+            PREDICT=$(cat <<'JQ'
+              def globre:
+                gsub("(?<c>[.^$(){}|\\\\])"; "\\\(.c)")
+                | gsub("\\*\\*/"; "\u0001") | gsub("\\*\\*"; "\u0002") | gsub("\\*"; "[^/]*")
+                | gsub("\u0001"; "(?:.*/)?") | gsub("\u0002"; ".*")
+                | "^" + . + "$";
+              def aslist: if . == null then null elif type == "string" then [.] else . end;
+              def selected($patterns):
+                . as $value
+                | reduce $patterns[] as $pattern (false;
+                    if ($pattern | startswith("!")) then
+                      (if ($value | test($pattern[1:] | globre)) then false else . end)
+                    else
+                      (if ($value | test($pattern | globre)) then true else . end)
+                    end);
+              (.on | if type == "string" then {(.): null}
+                     elif type == "array" then (map({(.): null}) | add)
+                     elif type == "object" then .
+                     else {} end) as $triggers
+              | if ($triggers | has("push") | not) then
+                  (if ($triggers | has("workflow_run")) then "unknown" else "no" end)
+                else
+                  ($triggers.push // {}) as $push
+                  | ($push.branches | aslist) as $branches
+                  | ($push["branches-ignore"] | aslist) as $ignoredbranches
+                  | ($push.paths | aslist) as $paths
+                  | ($push["paths-ignore"] | aslist) as $ignoredpaths
+                  | if $branches != null and ($branch | selected($branches) | not) then "no"
+                    elif $ignoredbranches != null and ($branch | selected($ignoredbranches)) then "no"
+                    elif $branches == null and $ignoredbranches == null and ($push.tags != null or $push["tags-ignore"] != null) then "no"
+                    elif $paths == null and $ignoredpaths == null then "yes"
+                    elif $files == null then "unknown"
+                    elif $paths != null then (if any($files[]; selected($paths)) then "yes" else "no" end)
+                    elif any($files[]; selected($ignoredpaths) | not) then "yes"
+                    else "no" end
+                end
+          JQ
+            )
+
+            predict() {
+              local DEFINITION FILE FOUND NAME VERDICT
+              local -A DEFINITIONS=()
+              if command -v yq >/dev/null 2>&1 && [ -d "$WORKFLOWS_DIR" ]; then
+                for FILE in "$WORKFLOWS_DIR"/*.yml "$WORKFLOWS_DIR"/*.yaml; do
+                  [ -f "$FILE" ] || continue
+                  DEFINITION=$(yq -o=json '.' "$FILE" 2>/dev/null) || continue
+                  FOUND=$(jq -r '.name // empty' <<<"$DEFINITION" 2>/dev/null) || continue
+                  if [ -n "$FOUND" ] && [ -z "${DEFINITIONS[$FOUND]:-}" ]; then
+                    DEFINITIONS[$FOUND]="$DEFINITION"
+                  fi
+                done
+              fi
+              for NAME in "${NAMES[@]}"; do
+                VERDICT=unknown
+                if [ -n "${DEFINITIONS[$NAME]:-}" ]; then
+                  VERDICT=$(jq -r --arg branch "$FALLBACK_BRANCH" --argjson files "$1" "$PREDICT" <<<"${DEFINITIONS[$NAME]}" 2>/dev/null) || VERDICT=unknown
+                fi
+                printf '%s\t%s\n' "$NAME" "$VERDICT"
+              done
+            }
+
+            FOUND=$(deploy_on_commit)
+            if [ -n "$FOUND" ]; then
+              yield_to "$FOUND"
+            fi
+
+            FILES=$(changed_files)
+            EXPECTED=()
+            while IFS=$'\t' read -r NAME VERDICT; do
+              case "$VERDICT" in
+                yes) echo "${NAME}: its push filters match this commit, so a run is expected." ;;
+                no) echo "${NAME}: its push filters do not match this commit, so no run is expected." ;;
+                *) echo "${NAME}: its push filters could not be evaluated, so a run is treated as expected." ;;
+              esac
+              if [ "$VERDICT" != "no" ]; then
+                EXPECTED+=("$NAME")
+              fi
+            done < <(predict "$FILES")
+
+            if [ "${#EXPECTED[@]}" -gt 0 ]; then
+              echo "Waiting for ${EXPECTED[*]} to start on ${SHA}."
+              for ATTEMPT in $(seq 1 "$START_ATTEMPTS"); do
+                sleep "$START_POLL_SECONDS"
+                FOUND=$(deploy_on_commit)
+                if [ -n "$FOUND" ]; then
+                  yield_to "$FOUND"
+                fi
+                echo "No listed deploy has started on ${SHA} yet (attempt ${ATTEMPT}/${START_ATTEMPTS})."
+              done
+              echo "::warning::No run of ${EXPECTED[*]} started on ${SHA} within $(( START_ATTEMPTS * START_POLL_SECONDS )) seconds, so this push run owns the suite and verifies what is already deployed."
+            else
+              sleep "$GRACE_SECONDS"
+              FOUND=$(deploy_on_commit)
+              if [ -n "$FOUND" ]; then
+                yield_to "$FOUND"
+              fi
+              echo "No listed deploy's push filters match ${SHA} and none started within ${GRACE_SECONDS} seconds, so nothing deploys this commit and this push run owns the suite against what is already deployed."
+            fi
+
+            ACTIVE=""
+            for ATTEMPT in $(seq 1 "$SETTLE_ATTEMPTS"); do
+              if ! ACTIVE=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${FALLBACK_BRANCH}&per_page=100" \
+                | jq -r --argjson names "$NAMES_JSON" --arg sha "$SHA" \
+                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
+                ACTIVE="the runs list, which the GitHub API refused"
+              fi
+              if [ -z "$ACTIVE" ]; then
+                break
+              fi
+              echo "Waiting for ${ACTIVE} to finish, so the suite verifies a settled ${ENVIRONMENT} (attempt ${ATTEMPT}/${SETTLE_ATTEMPTS})."
+              sleep "$SETTLE_POLL_SECONDS"
             done
-            echo "No listed deploy workflow has a run on ${SHA}; this push run owns the suite."
+            if [ -n "$ACTIVE" ]; then
+              echo "::warning::Still waiting on ${ACTIVE} after $(( SETTLE_ATTEMPTS * SETTLE_POLL_SECONDS )) seconds; the suite runs against whatever is deployed now."
+            fi
+
             emit true "$SHA" "$ENVIRONMENT"
             exit 0
           fi

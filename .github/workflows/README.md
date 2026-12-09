@@ -1380,7 +1380,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | --- | --- | --- | --- |
 | `environment` | string | `""` | `staging` or `production`. Empty derives it from the deployed branch. |
 | `sha` | string | `""` | Commit the check run lands on. Empty lets the gate resolve it. |
-| `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. On a `push` run, any of them having a run on the commit makes the push run yield. Empty disables the sibling wait. |
+| `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. On a `push` run, any of them having a run on the commit, or having push filters that match the pushed diff, makes the push run yield; with neither, the push run owns the suite and verifies what is already deployed. Empty disables the sibling wait. |
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
 | `api-base-url` | string | `""` | Empty reads `vars.E2E_API_BASE_URL`. |
@@ -1427,7 +1427,8 @@ The caller must grant `actions: read` so the gate can poll sibling deploy runs.
 ### The caller
 
 The workflow carries the gate, the environment resolution and the value lookup, so a caller
-is a trigger block and a `uses:`. This is the standard shape for every product:
+is a trigger block and a `uses:`. This is the standard shape for every product, kept as
+[`templates/e2e.yml`](../../templates/e2e.yml) to copy:
 
 ```yaml
 name: E2E
@@ -1439,7 +1440,6 @@ on:
     branches: [main, staging]
   push:
     branches: [staging, main]
-    paths: ["terraform/**"]
   workflow_dispatch:
 
 permissions:
@@ -1448,8 +1448,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: e2e-${{ github.event.workflow_run.head_branch || github.ref_name }}
-  cancel-in-progress: false
+  group: e2e-${{ github.event.workflow_run.head_branch || github.ref_name }}-${{ github.event.workflow_run.head_sha || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   e2e:
@@ -1461,6 +1461,7 @@ jobs:
     uses: WebbPulse/.github/.github/workflows/e2e.yml@v3
     with:
       deploy-workflows: "Deploy Backend, Frontend Deploy"
+      terraform-workspaces: ${{ (github.event.workflow_run.head_branch || github.ref_name) == 'main' && 'Example' || 'Example-staging' }}
       working-directory: backend
       install-command: uv sync --locked --group e2e
       pytest-args: "--no-cov"
@@ -1468,21 +1469,27 @@ jobs:
       E2E_USER_PASSWORD: ${{ secrets.E2E_USER_PASSWORD }}
 ```
 
-The `push` stanza is what verifies a merge that only changes `terraform/`. Every deploy
-workflow is path filtered to application code, so such a merge starts no deploy and therefore
-no `workflow_run` e2e, and the release check would otherwise read an older commit's result.
-Point `paths` at the directory the product's plane workspaces watch, and pass
-`terraform-workspaces` so the suite runs after the apply. A commit that touches both
-application code and `terraform/` fires the push run and a deploy, and the push run yields to
-the deploy-triggered run, so the commit still gets exactly one suite.
+The `push` stanza is what gives every `staging` and `main` commit a check run. Every deploy
+workflow is path filtered to application code, so a merge that only changes `terraform/`,
+docs, CI or anything else outside those paths starts no deploy and therefore no
+`workflow_run` e2e. Without the stanza no `e2e (staging)` is ever published on that commit,
+and the release pull request waits on a required check that cannot arrive. Leave `paths` off:
+the gate, not the trigger, decides whether the push run or a deploy-triggered run owns the
+suite, so a commit that touches both application code and anything else still gets exactly
+one suite. Pass `terraform-workspaces` so the suite runs after the plane's apply.
 
 `deploy-workflows` must list the same workflow names as the `workflow_run` trigger. List
 order only breaks a tie between deploys that finished in the same second. `actions: read` is what lets the gate poll sibling runs, and `checks: write`
 must be granted on the calling job, not only inside this workflow, because a reusable workflow
 can never hold a permission its caller did not.
 
-`cancel-in-progress: false` is deliberate. A staging and a production run can be in flight at
-once, and cancelling the earlier one would leave its check run unpublished.
+The concurrency group is one per verified commit, and `cancel-in-progress: true` lets only a
+newer run for the **same** commit cancel an older one: a second deploy's e2e run replaces the
+first one's while its gate is still waiting on the sibling, and a re-run of a deploy replaces
+the run it supersedes. Runs for different commits never share a group. A group per branch
+would let an older commit's late `workflow_run` run displace a newer commit's pending push
+run, which leaves the branch head with no check run, and a staging and a production run would
+cancel each other.
 
 Two GitHub rules shape the caller. A `workflow_run` or `workflow_dispatch` workflow only exists
 once its file is on the default branch, so a caller merged to `staging` alone never fires; land
@@ -1511,10 +1518,32 @@ environment it targets.
   `github.ref_name`.
 - On `push` with `deploy-workflows` set, the commit is the `sha` input or `github.sha` and the
   environment is derived from the pushed branch the same way. The gate looks up runs of every
-  listed name on that commit. If any exists, whatever its state, the commit also changed
-  application code, so the run that deploy triggers owns the suite: the push run yields with
-  a notice and publishes no check run. If none exists, the push run owns the suite.
-- A deploy can be queued a moment after the push run's gate looked. The suite job therefore
+  listed name on that commit. If any exists, whatever its state, the run that deploy triggers
+  owns the suite: the push run yields with a notice and publishes no check run.
+- With no run yet, the gate has to tell "no deploy will run for this commit" apart from "a
+  deploy has not been queued yet". Neither the absence of a run nor a timeout settles that on
+  its own, so it asks what GitHub asked: it checks out `.github/workflows` at the pushed
+  commit (sparse, without credentials), and evaluates each listed workflow's `on.push`
+  `branches`, `branches-ignore`, `tags`, `paths` and `paths-ignore` filters against the
+  pushed diff, which it reads from the compare API between `github.event.before` and the
+  commit. Patterns follow GitHub's filter syntax: `*`, `**`, `?`, `+`, character classes and
+  ordered `!` negations.
+- When a listed workflow's filters match, its run is expected, so the gate polls for it every
+  15 seconds for up to 5 minutes and yields as soon as it appears. When no listed workflow's
+  filters match, nothing deploys this commit: the gate waits 30 seconds, looks once more for a
+  run in case a deploy has a trigger it could not see, and otherwise owns the suite, which
+  verifies what is already deployed. A green no-op is never published, because the deployed
+  state is what `main` will receive.
+- An answer the gate cannot compute counts as expected: a new branch with no `before`, a
+  refused compare, a diff of 300 or more files (where GitHub runs every filtered workflow), no
+  `yq` on the runner, a listed name with no workflow file, a file that does not parse, or a
+  workflow with a `workflow_run` trigger. An expected deploy that never starts leaves a
+  warning, and the push run owns the suite, so the commit still gets its check run.
+- Before owning the suite the gate waits, every 30 seconds for up to 20 minutes, until no
+  listed deploy is still queued or running on the branch for another commit, so the suite
+  verifies a settled environment rather than one an earlier merge is half way through
+  deploying. If one is still running after that, a warning says so and the suite runs anyway.
+- A deploy can still be queued after the push run's gate decided. The suite job therefore
   looks again once the `terraform-workspaces` wait has finished, and if a listed deploy now
   has a run on the commit it yields the same way, skipping the suite and the check run.
 - On `workflow_run` the triggering deploy must have concluded `success`, otherwise the suite
@@ -1640,6 +1669,32 @@ on `main` in the product's ruleset. The staging deploy publishes that check on t
 deployed, and the release pull request from `staging` to `main` carries the same commit, so a
 red staging run blocks promotion. The production run is a read-only smoke that reports only:
 it publishes `e2e (production)` after the fact and is never a required check.
+
+**Which check suite the check lands in.** The suite job publishes `e2e (<environment>)` through
+the Checks API with the job's `github.token`, and GitHub files that check run into the oldest
+GitHub Actions check suite already on the commit. A ruleset counts a required check only when
+it sits in a suite created by a `push` or `pull_request` event. The `push` trigger in the
+caller is what guarantees every `staging` and `main` commit has such a suite before any check
+is published on it. A `workflow_dispatch` run on a commit with no push or pull_request suite
+publishes into its own dispatch suite, the ruleset reports the check as "expected", and the
+release pull request shows BLOCKED with every check green. A dispatched run therefore writes a
+warning to its job summary.
+
+**Manual fallback.** When a staging head has no `e2e (staging)`, or a red one to retry, re-run
+the push run of the caller on that commit instead of dispatching a new one, so the check lands
+in the push suite:
+
+```bash
+gh run list --workflow e2e.yml --event push --commit <sha> --json databaseId --jq '.[0].databaseId'
+gh run rerun <push E2E run id>
+```
+
+Do not use `gh workflow run e2e.yml --ref staging` for this; its check may not count.
+
+**Release step.** Merge a release pull request only when `gh pr view <n> --json mergeStateStatus`
+reports `CLEAN`. If it shows `BLOCKED` while every listed check is green, the ruleset is not
+counting a check: report it to the hub with the pull request and the commit, and wait. Never
+merge it by API, with an admin bypass, or by any other route.
 
 ---
 
