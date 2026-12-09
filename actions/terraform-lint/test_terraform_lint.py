@@ -1,0 +1,479 @@
+"""The terraform-lint script, run against stub terraform and tflint binaries."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+SCRIPT = HERE / "terraform_lint.py"
+PRESET = HERE.parent.parent / "templates" / "tflint.hcl"
+
+sys.path.insert(0, str(HERE))
+
+from terraform_lint import newest_satisfying  # noqa: E402
+
+TERRAFORM_STUB = """\
+#!/usr/bin/env bash
+set -euo pipefail
+echo "terraform $* (in $PWD) TF_CLI_CONFIG_FILE=${TF_CLI_CONFIG_FILE:-}" >> "$STUB_LOG"
+case "$1" in
+  version) echo '{"platform":"linux_amd64"}' ;;
+  fmt) if [ -e FAIL_FMT ]; then echo main.tf; exit 3; fi ;;
+  init) if [ -e FAIL_INIT ]; then echo "Error: init broke"; exit 1; fi
+        cat ./*.tf > "$STUB_LOG.init.$(basename "$PWD")" ;;
+  validate) if [ -e FAIL_VALIDATE ]; then echo "Error: bad argument"; exit 1; fi ;;
+esac
+"""
+
+TFLINT_STUB = """\
+#!/usr/bin/env bash
+set -euo pipefail
+echo "tflint $*" >> "$STUB_LOG"
+for argument in "$@"; do
+  case "$argument" in
+    --chdir=*) directory="${argument#--chdir=}" ;;
+  esac
+done
+if [ -n "${directory:-}" ] && [ -e "$directory/FAIL_TFLINT" ]; then
+  echo "$directory/main.tf:1:1: Warning - no type (terraform_typed_variables)"
+  exit 2
+fi
+"""
+
+
+@pytest.fixture
+def stubs(tmp_path: Path) -> dict[str, str]:
+    """Put stub terraform and tflint binaries first on PATH.
+
+    Args:
+        tmp_path: pytest's per-test directory.
+
+    Returns:
+        The environment to run the script with.
+    """
+    bin_directory = tmp_path / "bin"
+    bin_directory.mkdir()
+    for name, body in {"terraform": TERRAFORM_STUB, "tflint": TFLINT_STUB}.items():
+        stub = bin_directory / name
+        stub.write_text(body, encoding="utf-8")
+        stub.chmod(0o755)
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    return {
+        "PATH": f"{bin_directory}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(tmp_path),
+        "STUB_LOG": str(tmp_path / "stub.log"),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+    }
+
+
+def write(path: Path, text: str) -> Path:
+    """Write a file, creating its parents.
+
+    Args:
+        path: The file.
+        text: Its contents, dedented.
+
+    Returns:
+        The path.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(text), encoding="utf-8")
+    return path
+
+
+def run(
+    repo: Path, environment: dict[str, str], *arguments: str
+) -> subprocess.CompletedProcess[str]:
+    """Run the script against a repository with the stubs on PATH.
+
+    Args:
+        repo: The repository root.
+        environment: The stub environment.
+        arguments: Extra command line arguments.
+
+    Returns:
+        The completed process.
+    """
+    return subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--repo-root",
+            str(repo),
+            "--default-tflint-config",
+            str(PRESET),
+            *arguments,
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def failed_gates(environment: dict[str, str]) -> str:
+    """Read the failed-gates output the script wrote.
+
+    Args:
+        environment: The stub environment.
+
+    Returns:
+        The output's value.
+    """
+    lines = Path(environment["GITHUB_OUTPUT"]).read_text(encoding="utf-8").splitlines()
+    return next(line for line in lines if line.startswith("failed-gates=")).split(
+        "=", 1
+    )[1]
+
+
+def log(environment: dict[str, str]) -> str:
+    """Read every command the stubs saw.
+
+    Args:
+        environment: The stub environment.
+
+    Returns:
+        The log.
+    """
+    return Path(environment["STUB_LOG"]).read_text(encoding="utf-8")
+
+
+def test_clean_directory_passes_every_gate(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A directory no stub objects to passes, with init run without a backend."""
+    write(tmp_path / "repo" / "terraform" / "main.tf", "")
+    result = run(tmp_path / "repo", stubs)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert failed_gates(stubs) == ""
+    assert "init -input=false -no-color -backend=false" in log(stubs)
+    assert f"tflint --init --config={PRESET}" in log(stubs)
+
+
+@pytest.mark.parametrize(
+    ("marker", "gate"),
+    [
+        ("FAIL_FMT", "fmt"),
+        ("FAIL_VALIDATE", "validate"),
+        ("FAIL_INIT", "validate"),
+        ("FAIL_TFLINT", "tflint"),
+    ],
+)
+def test_each_gate_fails_alone(
+    tmp_path: Path, stubs: dict[str, str], marker: str, gate: str
+) -> None:
+    """A failure in one gate fails the run and names that gate only."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / marker, "")
+    result = run(repo, stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == gate
+    assert f"error: {gate}: terraform:" in result.stdout
+
+
+def test_every_directory_is_checked_after_a_failure(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A failure in the first directory does not stop the second being checked."""
+    repo = tmp_path / "repo"
+    write(repo / "a" / "main.tf", "")
+    write(repo / "a" / "FAIL_FMT", "")
+    write(repo / "b" / "main.tf", "")
+    write(repo / "b" / "FAIL_TFLINT", "")
+    result = run(repo, stubs, "--working-directories", "a b")
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "fmt tflint"
+
+
+def test_globs_skip_dot_directories_and_directories_without_terraform(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A glob keeps directories holding .tf files outside dot directories."""
+    repo = tmp_path / "repo"
+    write(repo / "modules" / "one" / "main.tf", "")
+    write(repo / "modules" / "two" / "README", "")
+    write(repo / ".claude" / "worktrees" / "x" / "modules" / "three" / "main.tf", "")
+    result = run(
+        repo, stubs, "--working-directories", "", "--module-directories", "**/modules/*"
+    )
+    assert result.returncode == 0, result.stdout
+    assert "Checked 1 directories (modules/one)" in result.stdout
+
+
+def test_module_directories_never_init_a_backend(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """init-backend applies to roots; modules still pass -backend=false."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "modules" / "x" / "main.tf", "")
+    result = run(
+        repo, stubs, "--init-backend", "true", "--module-directories", "modules/x"
+    )
+    assert result.returncode == 0, result.stdout
+    lines = [line for line in log(stubs).splitlines() if " init " in f" {line} "]
+    root_line = next(line for line in lines if "/terraform)" in line)
+    module_line = next(line for line in lines if "/modules/x)" in line)
+    assert "-backend=false" not in root_line
+    assert "-backend=false" in module_line
+
+
+def test_lock_file_makes_init_readonly(tmp_path: Path, stubs: dict[str, str]) -> None:
+    """A directory with a lock file is initialised with -lockfile=readonly."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / ".terraform.lock.hcl", "")
+    assert run(repo, stubs).returncode == 0
+    assert "-lockfile=readonly" in log(stubs)
+
+
+def test_directory_tflint_config_wins_over_the_preset(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A directory's own .tflint.hcl is used when no tflint-config is given."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    own = write(repo / "terraform" / ".tflint.hcl", "")
+    assert run(repo, stubs).returncode == 0
+    assert f"--config={own.resolve()}" in log(stubs)
+    assert f"--config={PRESET}" not in log(stubs)
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--working-directories", "missing"], "missing is not a directory"),
+        (["--working-directories", "nothing/*"], "matched no directory"),
+        (["--working-directories", ""], "no directories to check"),
+        (["--init-backend", "yes"], 'init-backend must be "true" or "false"'),
+        (["--registry-modules", "s3"], "registry-modules must be"),
+        (["--tflint-config", "absent.hcl"], "tflint-config absent.hcl does not exist"),
+    ],
+)
+def test_usage_errors_exit_2(
+    tmp_path: Path, stubs: dict[str, str], arguments: list[str], message: str
+) -> None:
+    """Bad inputs fail before any gate runs."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    result = run(repo, stubs, *arguments)
+    assert result.returncode == 2
+    assert message in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("constraint", "expected"),
+    [
+        ("~> 2.45", "v2.54.0"),
+        ("~> 2.45.0", "v2.45.1"),
+        ("2.52.0", "v2.52.0"),
+        ("= 2.52.0", "v2.52.0"),
+        (">= 1.0, < 2.0", "v1.9.0"),
+        ("~> 1", "v1.9.0"),
+        ("!= 2.54.0, ~> 2.0", "v2.52.0"),
+        ("~> 3.0", None),
+        ("3.0.0-rc.1", "v3.0.0-rc.1"),
+    ],
+)
+def test_newest_satisfying_tag(constraint: str, expected: str | None) -> None:
+    """Constraints resolve like Terraform's; prereleases only when named exactly."""
+    tags = ["v1.9.0", "v2.45.0", "v2.45.1", "v2.52.0", "v2.54.0", "v3.0.0-rc.1", "x"]
+    assert newest_satisfying(tags, constraint) == expected
+
+
+MODULE_CALL = """\
+module "queue" {
+  source  = "terraform.webbpulse.com/WebbPulse/platform-modules/aws//modules/sqs"
+  version = "~> 2.45"
+
+  name = "jobs"
+}
+"""
+
+
+def tagged_module_repository(base: Path, tags: list[str]) -> None:
+    """Create a bare module repository at `<base>/WebbPulse/...` carrying the tags.
+
+    Args:
+        base: The directory standing in for https://github.com.
+        tags: The tags to create.
+    """
+    work = base / "work"
+    work.mkdir(parents=True)
+    git = ["git", "-C", str(work)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run(
+        [
+            *git,
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ],
+        check=True,
+    )
+    for tag in tags:
+        subprocess.run([*git, "tag", tag], check=True)
+    bare = base / "WebbPulse" / "terraform-aws-platform-modules.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(work), str(bare)], check=True)
+
+
+def test_registry_modules_point_at_the_newest_allowed_tag_during_init(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """Init sees a git source at the resolved tag, and the file is restored after."""
+    repo = tmp_path / "repo"
+    main = write(repo / "terraform" / "main.tf", MODULE_CALL)
+    tagged_module_repository(tmp_path / "github", ["v2.44.0", "v2.46.1", "v3.0.0"])
+    environment = stubs | {"TERRAFORM_LINT_GIT_BASE": (tmp_path / "github").as_uri()}
+    result = run(repo, environment)
+    assert result.returncode == 0, result.stdout
+    seen = Path(f"{stubs['STUB_LOG']}.init.terraform").read_text(encoding="utf-8")
+    repository = (tmp_path / "github").as_uri()
+    assert (
+        f'source  = "git::{repository}/WebbPulse/terraform-aws-platform-modules.git'
+        '//modules/sqs?ref=v2.46.1"'
+    ) in seen
+    assert "version" not in seen
+    assert 'name = "jobs"' in seen
+    assert main.read_text(encoding="utf-8") == MODULE_CALL
+
+
+def test_unresolvable_constraint_fails_validate(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """No tag meeting the constraint fails validate without running init."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", MODULE_CALL)
+    tagged_module_repository(tmp_path / "github", ["v3.0.0"])
+    environment = stubs | {"TERRAFORM_LINT_GIT_BASE": (tmp_path / "github").as_uri()}
+    result = run(repo, environment)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "validate"
+    assert 'satisfies "~> 2.45"' in result.stdout
+    assert " init " not in log(stubs)
+
+
+def test_checkout_mode_points_at_this_repository(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """The checkout mode repoints a source at the module directory in this checkout."""
+    repo = tmp_path / "repo"
+    write(repo / "modules" / "sqs" / "main.tf", "")
+    write(repo / "examples" / "queue" / "main.tf", MODULE_CALL)
+    result = run(
+        repo,
+        stubs,
+        "--working-directories",
+        "examples/queue",
+        "--registry-modules",
+        "checkout",
+    )
+    assert result.returncode == 0, result.stdout
+    seen = Path(f"{stubs['STUB_LOG']}.init.queue").read_text(encoding="utf-8")
+    assert 'source  = "../../modules/sqs"' in seen
+    assert "version" not in seen
+
+
+def provider_release(base: Path, version: str, payload: bytes) -> str:
+    """Publish a fake provider archive where the release download URL points.
+
+    Args:
+        base: The directory standing in for https://github.com.
+        version: The provider version.
+        payload: The archive's bytes.
+
+    Returns:
+        The archive's sha256.
+    """
+    archive = f"terraform-provider-webbpulse_{version}_linux_amd64.zip"
+    path = (
+        (base / "webbpulse" / "terraform-provider-webbpulse" / "releases" / "download")
+        / f"v{version}"
+        / archive
+    )
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def lock_file(digest: str) -> str:
+    """Render a lock file naming the private provider with one zh hash.
+
+    Args:
+        digest: The archive's sha256.
+
+    Returns:
+        The lock file's contents.
+    """
+    return (
+        'provider "terraform.webbpulse.com/webbpulse/webbpulse" {\n'
+        '  version     = "0.2.0"\n'
+        "  hashes = [\n"
+        f'    "zh:{digest}",\n'
+        "  ]\n"
+        "}\n"
+    )
+
+
+def test_private_provider_is_mirrored_from_its_release(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A provider in the lock file is downloaded, checked and served from a mirror."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    digest = provider_release(tmp_path / "github", "0.2.0", b"provider")
+    write(repo / "terraform" / ".terraform.lock.hcl", lock_file(digest))
+    environment = stubs | {
+        "TERRAFORM_LINT_RELEASE_BASE": (tmp_path / "github").as_uri()
+    }
+    result = run(repo, environment)
+    assert result.returncode == 0, result.stdout
+    mirrored = (
+        Path(stubs["RUNNER_TEMP"])
+        / "terraform-lint"
+        / "provider-mirror"
+        / "terraform.webbpulse.com"
+        / "webbpulse"
+        / "webbpulse"
+        / "terraform-provider-webbpulse_0.2.0_linux_amd64.zip"
+    )
+    assert mirrored.read_bytes() == b"provider"
+    config = Path(stubs["RUNNER_TEMP"]) / "terraform-lint" / "terraformrc"
+    assert 'include = ["terraform.webbpulse.com/*/*"]' in config.read_text(
+        encoding="utf-8"
+    )
+    init_line = next(line for line in log(stubs).splitlines() if " init " in line)
+    assert f"TF_CLI_CONFIG_FILE={config}" in init_line
+
+
+def test_private_provider_with_an_unlisted_hash_is_refused(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """An archive whose sha256 the lock file does not list fails validate."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    provider_release(tmp_path / "github", "0.2.0", b"tampered")
+    write(repo / "terraform" / ".terraform.lock.hcl", lock_file("0" * 64))
+    environment = stubs | {
+        "TERRAFORM_LINT_RELEASE_BASE": (tmp_path / "github").as_uri()
+    }
+    result = run(repo, environment)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "validate"
+    assert "which the lock file does not list" in result.stdout

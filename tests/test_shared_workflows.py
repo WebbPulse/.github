@@ -359,7 +359,9 @@ def test_codeartifact_credentials_default_to_the_domain_region(name: str) -> Non
     checked = 0
     for job in workflow_jobs(name).values():
         for step in load_steps(job):
-            if not str(step.get("uses", "")).startswith("aws-actions/configure-aws-credentials@"):
+            if not str(step.get("uses", "")).startswith(
+                "aws-actions/configure-aws-credentials@"
+            ):
                 continue
             inputs = step["with"]
             assert isinstance(inputs, dict)
@@ -499,3 +501,103 @@ def run_resolve_role(
         if line
     )
     return result, exported
+
+
+TERRAFORM_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "terraform-lint"
+TFLINT_PRESET = WORKFLOWS.parent.parent / "templates" / "tflint.hcl"
+
+
+def terraform_lint_job() -> dict[str, object]:
+    """Return the single job of terraform-lint.yml.
+
+    Returns:
+        The job mapping.
+    """
+    workflow = parse((WORKFLOWS / "terraform-lint.yml").read_text(encoding="utf-8"))
+    jobs = workflow["jobs"]
+    assert isinstance(jobs, dict)
+    job = jobs["terraform-lint"]
+    assert isinstance(job, dict)
+    return job
+
+
+def test_terraform_lint_is_reusable_with_the_estate_inputs() -> None:
+    """The workflow is callable and takes roots, modules, versions, config and backend."""
+    workflow = parse((WORKFLOWS / "terraform-lint.yml").read_text(encoding="utf-8"))
+    triggers = workflow[True] if True in workflow else workflow["on"]
+    assert isinstance(triggers, dict)
+    call = triggers["workflow_call"]
+    assert isinstance(call, dict)
+    inputs = call["inputs"]
+    assert isinstance(inputs, dict)
+    assert {
+        "working-directories",
+        "module-directories",
+        "terraform-version",
+        "tflint-version",
+        "tflint-checksums",
+        "tflint-config",
+        "init-backend",
+        "registry-modules",
+        "mirror-private-providers",
+    } <= set(inputs)
+    init_backend = inputs["init-backend"]
+    assert isinstance(init_backend, dict)
+    assert init_backend["type"] == "boolean"
+    assert init_backend["default"] is False
+
+
+def test_terraform_lint_is_least_privilege_and_bounded() -> None:
+    """Read-only contents at both levels and a job timeout."""
+    workflow = parse((WORKFLOWS / "terraform-lint.yml").read_text(encoding="utf-8"))
+    job = terraform_lint_job()
+    assert workflow["permissions"] == {"contents": "read"}
+    assert job["permissions"] == {"contents": "read"}
+    assert isinstance(job["timeout-minutes"], int)
+
+
+def test_terraform_lint_installs_pinned_and_verified_tools() -> None:
+    """Setup actions are SHA pinned and the tflint archive is checksum verified."""
+    steps = load_steps(terraform_lint_job())
+    uses = {
+        str(step["uses"]).split("@", 1)[0]: step
+        for step in steps
+        if isinstance(step.get("uses"), str) and "@" in str(step["uses"])
+    }
+    for action in ("hashicorp/setup-terraform", "terraform-linters/setup-tflint"):
+        reference = str(uses[action]["uses"]).split("@", 1)[1].split()[0]
+        assert len(reference) == 40
+        assert all(character in "0123456789abcdef" for character in reference)
+    tflint = uses["terraform-linters/setup-tflint"]["with"]
+    assert isinstance(tflint, dict)
+    assert tflint["checksums"] == "${{ inputs.tflint-checksums }}"
+
+
+def test_tflint_preset_pins_its_plugin_version() -> None:
+    """The org preset names an exact aws ruleset version."""
+    text = TFLINT_PRESET.read_text(encoding="utf-8")
+    assert 'source  = "github.com/terraform-linters/tflint-ruleset-aws"' in text
+    assert 'version = "0.50.0"' in text
+    assert 'preset  = "recommended"' in text
+
+
+def test_ci_proves_terraform_lint_passes_clean_and_fails_each_gate() -> None:
+    """CI runs the workflow on a clean fixture and the action on one fixture per gate."""
+    jobs = parse((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    assert isinstance(jobs, dict)
+    clean = jobs["terraform-lint-clean"]
+    assert isinstance(clean, dict)
+    assert clean["uses"] == "./.github/workflows/terraform-lint.yml"
+    assert clean["with"] == {
+        "working-directories": "tests/fixtures/terraform-lint/clean"
+    }
+    gates = jobs["terraform-lint-gates"]
+    assert isinstance(gates, dict)
+    strategy = gates["strategy"]
+    assert isinstance(strategy, dict)
+    assert strategy["matrix"] == {"gate": ["fmt", "validate", "tflint"]}
+    for name in ("clean", "fmt", "validate", "tflint"):
+        assert any((TERRAFORM_FIXTURES / name).glob("*.tf"))
+    gate = jobs["all-checks-passed"]
+    assert isinstance(gate, dict)
+    assert {"terraform-lint-clean", "terraform-lint-gates"} <= set(gate["needs"])

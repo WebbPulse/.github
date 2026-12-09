@@ -2661,6 +2661,95 @@ python -m pip install pyyaml==6.0.3
 python path/to/.github/actions/dependency-pins/dependency_pins.py --repo-root .
 ```
 
+## `terraform-lint.yml`
+
+The Terraform lint gate (PLAT-167): `terraform fmt -check`, `terraform validate` and
+`tflint` over every root and module directory, in one job named `Terraform lint`. It
+replaces the inline `terraform fmt`/`terraform validate` jobs each Terraform repository
+carries today, and adds tflint with an org preset.
+
+The job checks out the caller, installs Terraform with `hashicorp/setup-terraform` and
+tflint with `terraform-linters/setup-tflint` (both SHA pinned; the tflint archive is
+verified against `tflint-checksums`), then runs
+[`actions/terraform-lint`](../../actions/terraform-lint/action.yml). For each directory,
+in this order:
+
+1. **fmt.** `terraform fmt -check -recursive -diff`.
+2. **tflint.** `tflint --init` once per config, then `tflint --chdir=<dir>`. The config
+   is `tflint-config` when set, else the directory's own `.tflint.hcl`, else the org
+   preset [`templates/tflint.hcl`](../../templates/tflint.hcl): the terraform ruleset's
+   `recommended` preset plus documented and typed variables and outputs, and the aws
+   ruleset pinned to an exact version.
+3. **validate.** `terraform init -input=false`, with `-backend=false` unless the directory
+   is a root and `init-backend` is true, and `-lockfile=readonly` when a
+   `.terraform.lock.hcl` is committed; then `terraform validate`.
+
+Every gate runs over every directory even after a failure, so one run reports
+everything. Failures are error annotations, the step summary has a table per directory,
+and the `failed-gates` output lists the gates that failed.
+
+`terraform init` needs no registry token:
+
+- **Registry modules.** A `terraform.webbpulse.com/<namespace>/<name>/<provider>` module
+  is installed from `github.com/<namespace>/terraform-<provider>-<name>` at the newest tag
+  satisfying its `version` constraint, read with `git ls-remote`. With
+  `registry-modules: checkout` (for `terraform-aws-platform-modules` itself) the source
+  points at the module's directory in the checkout instead. The `.tf` files are restored
+  after init.
+- **Private providers.** With `mirror-private-providers`, every `terraform.webbpulse.com`
+  provider in a lock file is downloaded from its GitHub release, checked against the lock
+  file's `zh:` hashes, and served from a filesystem mirror; everything else comes from
+  the public registry.
+
+The workflow has `permissions: contents: read`, a 20 minute timeout, and a `concurrency`
+group per caller workflow and ref that cancels superseded runs.
+
+### Inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `working-directories` | `terraform` | Space or newline separated root directories or globs. Globs skip dot directories and directories without `.tf` files. |
+| `module-directories` | empty | Module directories or globs, such as `modules/*`. Always initialised with `-backend=false`. |
+| `terraform-version` | `.terraform-version`, else `1.16.4` | Terraform version to install. |
+| `tflint-version` | `v0.66.0` | tflint release to install. |
+| `tflint-checksums` | the v0.66.0 linux amd64 and arm64 archive SHA-256s | Newline separated checksums the tflint archive must match. Change with `tflint-version`. |
+| `tflint-config` | empty | Path of a `.tflint.hcl` used for every directory. |
+| `init-backend` | `false` | Initialise roots with their backend. Needs credentials the workflow does not have; leave off unless the caller provides them. |
+| `registry-modules` | `git` | `git`, `checkout` or `none`: how registry module sources are installed. |
+| `mirror-private-providers` | `true` | Mirror `terraform.webbpulse.com` providers from their GitHub releases. |
+| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+
+### The caller
+
+```yaml
+jobs:
+  terraform-lint:
+    name: Terraform lint
+    uses: WebbPulse/.github/.github/workflows/terraform-lint.yml@v3
+    with:
+      working-directories: terraform
+```
+
+A module repository:
+
+```yaml
+    with:
+      working-directories: examples/*
+      module-directories: modules/*
+      registry-modules: checkout
+```
+
+Add `terraform-lint` to the `needs:` of the repository's `all-checks-passed` job, and
+delete the inline `terraform fmt` and `terraform validate` jobs it replaces.
+
+### Running it locally
+
+```bash
+python path/to/.github/actions/terraform-lint/terraform_lint.py \
+  --working-directories terraform \
+  --default-tflint-config path/to/.github/templates/tflint.hcl
+```
+
 ## Dependabot baseline
 
 Dependabot configuration cannot be shared across repositories, so the baseline is a file

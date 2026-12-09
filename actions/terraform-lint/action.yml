@@ -1,0 +1,90 @@
+name: Terraform lint
+description: >-
+  Runs terraform fmt -check, terraform init and validate, and tflint over the listed
+  Terraform directories, reporting every failure before failing. Private registry
+  module sources are repointed at their public git repository, or at this checkout,
+  and private providers are installed from their public GitHub release after a check
+  against the lock file, so init needs no registry token. Expects terraform, tflint and
+  git on PATH and runs from the repository root after a checkout.
+
+inputs:
+  working-directories:
+    description: >-
+      Root module directories or globs, relative to the repository root and separated
+      by whitespace. Each is checked with fmt, tflint, init and validate.
+    required: false
+    default: "terraform"
+  module-directories:
+    description: >-
+      Module directories or globs, separated by whitespace. Checked like roots, but
+      always initialised without a backend.
+    required: false
+    default: ""
+  tflint-config:
+    description: >-
+      tflint config for every directory, relative to the repository root. Empty uses
+      each directory's own .tflint.hcl, else default-tflint-config.
+    required: false
+    default: ""
+  default-tflint-config:
+    description: "Absolute path of the tflint config used when nothing else applies."
+    required: true
+  init-backend:
+    description: "`true` initialises root directories with their backend; `false` passes -backend=false."
+    required: false
+    default: "false"
+  registry-modules:
+    description: >-
+      How terraform.webbpulse.com module sources are repointed before init: `git` (the
+      public repository at the newest tag the constraint allows), `checkout` (this
+      checkout, for the module repository itself) or `none`.
+    required: false
+    default: "git"
+  mirror-private-providers:
+    description: >-
+      `true` installs terraform.webbpulse.com providers named in a lock file from their
+      public GitHub release, checked against the lock file's zh hashes.
+    required: false
+    default: "true"
+  github-token:
+    description: "Token tflint --init uses to download plugins without hitting the anonymous rate limit."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  failed-gates:
+    description: "The gates that failed, separated by spaces: any of fmt, validate and tflint."
+    value: ${{ steps.lint.outputs.failed-gates }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.13"
+
+    - name: Run terraform fmt, validate and tflint
+      id: lint
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        TERRAFORM_LINT_SCRIPT: ${{ github.action_path }}/terraform_lint.py
+        TERRAFORM_LINT_WORKING_DIRECTORIES: ${{ inputs.working-directories }}
+        TERRAFORM_LINT_MODULE_DIRECTORIES: ${{ inputs.module-directories }}
+        TERRAFORM_LINT_TFLINT_CONFIG: ${{ inputs.tflint-config }}
+        TERRAFORM_LINT_DEFAULT_TFLINT_CONFIG: ${{ inputs.default-tflint-config }}
+        TERRAFORM_LINT_INIT_BACKEND: ${{ inputs.init-backend }}
+        TERRAFORM_LINT_REGISTRY_MODULES: ${{ inputs.registry-modules }}
+        TERRAFORM_LINT_MIRROR_PRIVATE_PROVIDERS: ${{ inputs.mirror-private-providers }}
+      run: |
+        set -euo pipefail
+        python "$TERRAFORM_LINT_SCRIPT" \
+          --repo-root "$GITHUB_WORKSPACE" \
+          --working-directories "$TERRAFORM_LINT_WORKING_DIRECTORIES" \
+          --module-directories "$TERRAFORM_LINT_MODULE_DIRECTORIES" \
+          --tflint-config "$TERRAFORM_LINT_TFLINT_CONFIG" \
+          --default-tflint-config "$TERRAFORM_LINT_DEFAULT_TFLINT_CONFIG" \
+          --init-backend "$TERRAFORM_LINT_INIT_BACKEND" \
+          --registry-modules "$TERRAFORM_LINT_REGISTRY_MODULES" \
+          --mirror-private-providers "$TERRAFORM_LINT_MIRROR_PRIVATE_PROVIDERS"
