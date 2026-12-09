@@ -919,8 +919,12 @@ App whose slug is also `<plane-check-name>`, and then the newest
 - No aggregate check run yet means the plane has not reported, so it keeps waiting.
 - An aggregate but no workspace check run means the workspace did not run on this commit,
   so it stops waiting and creates nothing.
-- An unfinished run, and a run that concluded `action_required` (held for confirmation),
-  both count as still waiting. Any other conclusion ends the wait, failed applies included.
+- An unfinished run counts as still waiting. That includes an auto-apply run between its
+  plan and its apply, which the plane shows in progress as "Planned, auto-applying".
+- A run that concluded `action_required` is held for confirmation. Every WebbPulse
+  Terraform workspace auto-applies and nobody confirms an apply by hand, so this fails the
+  job at once with an error saying the workspace should be set to auto-apply. Any other
+  conclusion ends the wait, failed applies included.
 
 It then probes the missing functions again and `deploy-new-functions` points the ones that
 now exist at this commit's image through `lambda-image-deploy.yml`, with the same
@@ -1597,13 +1601,18 @@ those check runs on the deployed commit with the job's own `github.token`, which
 `checks: write` the caller already grants covers, so nothing long lived is minted or stored.
 
 - Until the aggregate exists the plane has not picked the push up yet, so the step waits.
-- For each named workspace it takes the newest check run of that name from the plane's App.
-  A held run completes as `action_required`, and once it is confirmed a newer check run of
-  the same name carries the apply, so only the newest one counts.
+- For each named workspace it takes the newest check run of that name from the plane's App,
+  so only the newest one counts.
 - A workspace with no check run on the commit did not run for it and is skipped.
-- A run that is queued, planning, applying or auto-applying is waited for. A run held for
-  confirmation is waited for too, since its apply has not happened: confirm or discard it
-  with `wp-tf` and the wait moves on.
+- A run that is queued, planning, applying or auto-applying is waited for. Between its plan
+  and its apply an auto-apply run shows in progress as "Planned, auto-applying", so the
+  wait lasts until the apply finishes. On production that means the read-only smoke always
+  runs after the production apply.
+- A run held for confirmation completes as `action_required` and fails the job at once.
+  Every WebbPulse Terraform workspace auto-applies, production included, and the
+  speculative plan on the pull request is the only gate, so a held run means the workspace
+  is not set to auto-apply. The error names it; set auto-apply on it in
+  WebbPulse-Platform, discard the held run, and re-run the job.
 - A run that finished counts as done whatever its conclusion. A failed or cancelled run
   adds a warning, and the suite still runs.
 - Once nothing is active the step waits until `terraform-settle-seconds` have passed since

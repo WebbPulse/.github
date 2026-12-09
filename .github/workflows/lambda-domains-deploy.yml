@@ -1054,9 +1054,9 @@ jobs:
   # The plane apply on this commit creates a new domain or consumer function seeded from the
   # newest image in its repository, which can predate this commit. Without this job such a
   # function stays on that seed image until the next deploy. The job waits for the plane's
-  # check run for the environment's workspace, treating a run held for confirmation as still
-  # running and stopping early when the workspace did not run on this commit, then re-probes
-  # the missing functions and hands the ones that now exist to deploy-new-functions.
+  # check run for the environment's workspace through its auto-apply, failing on a run held
+  # for confirmation and stopping early when the workspace did not run on this commit, then
+  # re-probes the missing functions and hands the ones that now exist to deploy-new-functions.
   new-functions:
     name: Wait for the plane to create the missing functions
     needs: [resolve-env, existing-functions, deploy-images]
@@ -1134,7 +1134,8 @@ jobs:
               if [ "$STATUS" != "completed" ]; then
                 WAITING="${WORKSPACE}, whose run is ${STATUS} (${TITLE})"
               elif [ "$CONCLUSION" = "action_required" ]; then
-                WAITING="${WORKSPACE}, whose run is held for confirmation (${TITLE})"
+                echo "::error::The ${WORKSPACE} run at ${GITHUB_SHA} is held for confirmation (${TITLE}). Every WebbPulse Terraform workspace auto-applies and the plan on the pull request is the only gate, so a held run means ${WORKSPACE} is not set to auto-apply. Set auto-apply on it in WebbPulse-Platform, discard the held run, then re-run this job. Functions the apply creates keep their seed image until then."
+                exit 1
               else
                 echo "${WORKSPACE}: ${CONCLUSION} (${TITLE})."
                 break
