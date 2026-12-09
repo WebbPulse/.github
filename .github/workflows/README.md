@@ -2485,6 +2485,44 @@ python -m pip install pyyaml==6.0.3
 python path/to/.github/actions/dependency-pins/dependency_pins.py --repo-root .
 ```
 
+## Dependabot baseline
+
+Dependabot configuration cannot be shared across repositories, so the baseline is a file
+each repository copies: [`templates/dependabot.yml`](../../templates/dependabot.yml). Copy
+it to `.github/dependabot.yml`, delete the entries for ecosystems the repository does not
+use, and point each `directory` at the right place (`directories:` with a glob such as
+`/actions/*` covers several). Keep the rest as it is:
+
+- **Cooldown on every entry.** `default-days: 5`, plus `semver-major-days: 14` where
+  the ecosystem supports semver cooldowns (uv, pip, npm, gomod). docker, docker-compose,
+  terraform and github-actions support only `default-days`, per GitHub's cooldown
+  reference. A version is not proposed until it has been public for that long, so
+  a hijacked release is usually caught and yanked upstream before it reaches us.
+  Cooldown applies to version updates only: **security updates ignore it** and open as
+  soon as an advisory is published.
+- **One `minor-patch` group per entry**, `applies-to: version-updates`, so a week of
+  bumps arrives as one PR per ecosystem and directory, and majors stay separate PRs.
+- **`target-branch: "staging"`** for products. Libraries and infrastructure-only
+  repositories that PR into `main` drop it.
+- **CodeArtifact registries** for the `uv` and `npm` entries whose lockfiles hold
+  `webbpulse` or `@webbpulse/*`. Dependabot assumes the shared
+  `artifacts-shared-dependabot-reader` role, so internal packages are bumped by PR like
+  everything else instead of floating in CI.
+
+### What each ecosystem keeps pinned
+
+| Ecosystem | What a Dependabot PR updates |
+| --- | --- |
+| `uv` | `uv.lock`, with hashes. Also hashed `requirements.txt` files compiled by `uv pip compile --generate-hashes` from a committed `requirements.in`; Dependabot reruns the command in the file's header, so keep the `.in` file next to it. Use `uv`, not `pip`, for both. |
+| `npm` | `package-lock.json` or `pnpm-lock.yaml`, with `integrity` on every entry. |
+| `docker`, `docker-compose` | A `name:tag@sha256:<digest>` reference gets both the tag and the digest bumped together. Always pin tag and digest. A tag with no digest is left without one, which `dependency-pins` fails. |
+| `github-actions` | The commit SHA and its `# vX.Y.Z` comment together. Keep the comment: Dependabot reads it to know the version. |
+| `terraform` | Provider versions in `.terraform.lock.hcl`. Dependabot re-locks for exactly the platforms whose `h1:` hashes the lock already holds, so a lock created with `-platform=linux_amd64 -platform=linux_arm64 -platform=darwin_arm64` stays three-platform. A lock with no matching hashes falls back to `linux_amd64` alone, which `dependency-pins` fails. |
+| `gomod` | `go.mod` and `go.sum`. |
+
+Every Dependabot PR runs the repository's CI, so `dependency-pins.yml` checks that the
+update kept its pins and hashes before it can merge.
+
 ---
 
 ## Merging: auto-merge on green

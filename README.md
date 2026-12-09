@@ -29,6 +29,10 @@ names live here. Every one of those values arrives from the calling repository a
   enforces SHA-pinned actions, top-level permissions and job timeouts; and
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
   unhashed lockfiles, floating installs, undigested images and unlocked Terraform.
+- **`templates/dependabot.yml`** is the Dependabot baseline every repository copies:
+  cooldown on version updates, grouped minor and patch bumps, and every ecosystem that
+  keeps a hash or digest pin current. It is documented in
+  [`.github/workflows/README.md`](.github/workflows/README.md#dependabot-baseline).
 - **`profile/README.md`** is the organisation profile rendered on the WebbPulse GitHub
   organisation page.
 
