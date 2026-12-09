@@ -82,7 +82,7 @@ runs:
   steps:
     - name: Configure AWS credentials via OIDC
       if: inputs.skip-login != 'true' && inputs.role-to-assume != ''
-      uses: aws-actions/configure-aws-credentials@cbe3b392738ccf3f987d68400dafcf4b0624a56c # v6.2.4
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
       with:
         role-to-assume: ${{ inputs.role-to-assume }}
         aws-region: ${{ inputs.aws-region }}
@@ -117,7 +117,7 @@ runs:
 
     - name: Log in to Amazon ECR
       if: inputs.skip-login != 'true'
-      uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+      uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
       with:
         registries: ${{ steps.registries.outputs.registries }}
 
