@@ -240,7 +240,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | --- | --- | --- | --- |
 | `node-version` | string | `22` | |
 | `working-directory` | string | `frontend` | |
-| `package-manager` | string | `npm` | `npm` or `pnpm`. Picks the cache and lockfile. |
+| `package-manager` | string | `npm` | `npm` or `pnpm`. Picks the cache and lockfile. `pnpm` runs `corepack enable` before setup-node, so the caller's `package.json` must pin pnpm in `packageManager` with its `+sha512.` hash. |
 | `cache-dependency-path` | string | `""` | Lockfile path for the setup-node cache, from the repository root. Empty derives `<working-directory>/package-lock.json`. See [Workspaces monorepos](#workspaces-monorepos). |
 | `install-command` | string | `""` | Empty means `npm ci` or `pnpm install --frozen-lockfile`. |
 | `lint-command` | string | `npm run lint` | Empty skips the step. |
@@ -1215,7 +1215,7 @@ and the role is assumed after the build, exactly as before.
 | --- | --- | --- | --- |
 | `node-version` | string | `22` | |
 | `working-directory` | string | `frontend` | |
-| `package-manager` | string | `npm` | `npm` or `pnpm`. |
+| `package-manager` | string | `npm` | `npm` or `pnpm`. `pnpm` runs `corepack enable` before setup-node, so the caller's `package.json` must pin pnpm in `packageManager` with its `+sha512.` hash. |
 | `cache-dependency-path` | string | `""` | Lockfile path for the setup-node cache, from the repository root. Empty derives `<working-directory>/package-lock.json`. See [Workspaces monorepos](#workspaces-monorepos). |
 | `install-command` | string | `""` | Empty means `npm ci` or `pnpm install --frozen-lockfile`. |
 | `build-command` | string | `npm run build` | |
@@ -1667,7 +1667,7 @@ commit nobody is looking at.
 | `aws-region` | string | `us-west-2` | For the CodeArtifact token. The stack calls no AWS API. |
 | `node-version` | string | `22` | |
 | `frontend-directory` | string | `frontend` | Holds `package.json` and `package-lock.json`. |
-| `frontend-install-command` | string | `""` | Run in `frontend-directory`. Empty means `pnpm install --frozen-lockfile` when a `pnpm-lock.yaml` is present, otherwise `npm ci`. The install is frozen to the lockfile; internal `@webbpulse/*` packages are bumped in a PR. |
+| `frontend-install-command` | string | `""` | Run in `frontend-directory`. Empty means `pnpm install --frozen-lockfile` when a `pnpm-lock.yaml` is present, otherwise `npm ci`. A `pnpm-lock.yaml` also switches the setup-node cache to pnpm and runs `corepack enable` first, so pin pnpm in `packageManager` with its hash. The install is frozen to the lockfile; internal `@webbpulse/*` packages are bumped in a PR. |
 | `frontend-build-command` | string | `npm run build` | Run in `frontend-directory`. |
 | `frontend-build-env-json` | string | `{}` | Exported before the build, for the Vite variable carrying the local API base URL. |
 | `preview-command` | string | `npx vite preview --host 127.0.0.1 --port 4173` | Backgrounded in `frontend-directory`. |
@@ -1783,7 +1783,7 @@ uv builds against. Inputs, secrets and outputs are unchanged from v2.
 | Input | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `node-version` | string | `22` | |
-| `package-manager` | string | `npm` | `npm` or `pnpm`. Picks the cache and lockfile. |
+| `package-manager` | string | `npm` | `npm` or `pnpm`. Picks the cache and lockfile. `pnpm` runs `corepack enable` before setup-node, so the caller's `package.json` must pin pnpm in `packageManager` with its `+sha512.` hash. |
 | `cache-dependency-path` | string | `""` | Lockfile path for the setup-node cache, from the repository root. Empty derives `<working-directory>/package-lock.json`, or `pnpm-lock.yaml` for pnpm. See [Workspaces monorepos](#workspaces-monorepos). |
 | `install-command` | string | `""` | Install command, run from `working-directory`. Empty means `npm ci` or `pnpm install --frozen-lockfile`. See [Workspaces monorepos](#workspaces-monorepos). |
 | `build-command` | string | `npm run build` | Empty skips the build. |

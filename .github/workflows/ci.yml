@@ -20,6 +20,21 @@ jobs:
     name: Dependency pins
     uses: ./.github/workflows/dependency-pins.yml
 
+  typescript-ci-pnpm:
+    name: TypeScript CI with a pnpm caller
+    uses: ./.github/workflows/typescript-ci.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      working-directory: tests/fixtures/pnpm-caller
+      package-manager: pnpm
+      audit-level: moderate
+      lint-command: pnpm run check
+      typecheck-command: ""
+      test-command: ""
+      build-command: ""
+
   action-tests:
     name: Test composite actions
     runs-on: ubuntu-latest
@@ -45,14 +60,14 @@ jobs:
           git config --global user.email "ci@webbpulse.invalid"
           git config --global user.name "CI"
 
-      - name: Run the action test suites
-        run: python -m pytest actions -q
+      - name: Run the action and workflow test suites
+        run: python -m pytest actions tests -q
 
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, action-tests]
+    needs: [workflow-lint, dependency-pins, typescript-ci-pnpm, action-tests]
     if: always()
     steps:
       - name: Fail unless every upstream job succeeded or was skipped
