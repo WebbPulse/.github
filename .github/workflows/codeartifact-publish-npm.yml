@@ -88,6 +88,7 @@ jobs:
   publish:
     name: Publish to CodeArtifact
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
     environment: ${{ inputs.environment }}
     permissions:
       id-token: write

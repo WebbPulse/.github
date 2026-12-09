@@ -311,6 +311,7 @@ jobs:
   resolve-env:
     name: Resolve deploy environment
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
     environment: ${{ github.ref_name == inputs.production-branch && inputs.production-environment || inputs.staging-environment }}
     permissions:
       contents: read
@@ -469,6 +470,7 @@ jobs:
     needs: resolve-env
     if: needs.resolve-env.outputs.enabled == 'true'
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
@@ -693,6 +695,7 @@ jobs:
     needs: [resolve-env, affected, build-images]
     if: always() && needs.affected.outputs.any == 'true' && needs.build-images.result != 'skipped'
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -816,6 +819,7 @@ jobs:
       && needs.image-map.outputs.function-image-map != ''
       && needs.image-map.outputs.function-image-map != '{}'
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
     environment: ${{ needs.resolve-env.outputs.name }}
     permissions:
       contents: read
@@ -937,6 +941,7 @@ jobs:
     needs: [resolve-env, existing-functions, deploy-images]
     if: needs.deploy-images.result == 'success' && inputs.run-smoke
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
     environment: ${{ needs.resolve-env.outputs.name }}
     permissions:
       contents: read
@@ -1065,6 +1070,7 @@ jobs:
       && needs.deploy-images.result != 'failure'
       && needs.deploy-images.result != 'cancelled'
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 75
     environment: ${{ needs.resolve-env.outputs.name }}
     outputs:
       function-image-map: ${{ steps.filter.outputs.function-image-map }}

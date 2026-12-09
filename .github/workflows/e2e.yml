@@ -244,6 +244,7 @@ jobs:
   gate:
     name: gate
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 40
     permissions:
       contents: read
       actions: read

@@ -70,6 +70,7 @@ jobs:
   gate:
     name: Gate on check runs
     runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 60
     permissions:
       checks: read
       contents: read
