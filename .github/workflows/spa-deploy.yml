@@ -43,14 +43,30 @@ on:
         required: false
         default: "dist"
       build-env-json:
-        description: "JSON object of build time environment variables, for example Vite VITE_ values."
+        description: >-
+          JSON object of build time environment variables, for example Vite VITE_ values.
+          A key here overrides the same key from build-env-from-vars.
+        type: string
+        required: false
+        default: "{}"
+      build-env-from-vars:
+        description: >-
+          JSON object mapping a build time environment variable to the GitHub variable it
+          is read from on the bound environment. A value is either the variable name, or an
+          object with "variable" and an optional "suffix" appended to its value, for example
+          {"VITE_API_BASE_URL": {"variable": "API_BASE_URL", "suffix": "/api/v1"}}. A variable
+          that is unset leaves its key out of the build.
         type: string
         required: false
         default: "{}"
       s3-bucket:
-        description: "Destination S3 bucket name."
+        description: >-
+          Destination S3 bucket name. Empty resolves the environment from the branch and
+          reads the bucket and the distribution from bucket-variable and
+          distribution-variable on it.
         type: string
-        required: true
+        required: false
+        default: ""
       s3-prefix:
         description: "Optional key prefix inside the bucket."
         type: string
@@ -87,10 +103,65 @@ on:
         type: string
         required: true
       environment:
-        description: "GitHub Environment providing deploy scoped variables and approvals."
+        description: >-
+          GitHub Environment providing deploy scoped variables and approvals. Empty with
+          s3-bucket empty resolves it from the branch; empty with s3-bucket set binds none.
         type: string
         required: false
         default: ""
+      production-branch:
+        description: "Branch whose pushes deploy production. Every other branch resolves to the staging environment."
+        type: string
+        required: false
+        default: "main"
+      production-environment:
+        description: "GitHub Environment name used on production-branch."
+        type: string
+        required: false
+        default: "production"
+      staging-environment:
+        description: "GitHub Environment name used on every other branch."
+        type: string
+        required: false
+        default: "staging"
+      bucket-variable:
+        description: "Environment variable holding the bucket name. Read only when s3-bucket is empty."
+        type: string
+        required: false
+        default: "FRONTEND_S3_BUCKET"
+      distribution-variable:
+        description: >-
+          Environment variable holding the CloudFront distribution id. Read only when
+          s3-bucket is empty; an unset variable skips the invalidation.
+        type: string
+        required: false
+        default: "CLOUDFRONT_DISTRIBUTION_ID"
+      role-arn-variable:
+        description: "Environment variable holding the deploy role ARN. Read only when the role-to-assume secret is empty."
+        type: string
+        required: false
+        default: "AWS_DEPLOY_ROLE_ARN"
+      codeartifact-domain-owner-variable:
+        description: >-
+          Environment variable holding the CodeArtifact domain owner account id. Read only
+          when the codeartifact-domain-owner secret is empty.
+        type: string
+        required: false
+        default: "CODEARTIFACT_DOMAIN_OWNER"
+      staging-enabled-variable:
+        description: >-
+          Name of an environment variable that must equal 'true' before a non production
+          branch deploys. Empty leaves staging ungated. Production is never gated by it.
+        type: string
+        required: false
+        default: ""
+      skip-unconfigured:
+        description: >-
+          When the bucket or the role resolves empty, skip the deploy with a warning instead
+          of failing, for an environment whose infrastructure is not applied yet.
+        type: boolean
+        required: false
+        default: false
       concurrency-group:
         description: "Concurrency group so two deploys never overlap for the same target."
         type: string
@@ -123,10 +194,14 @@ on:
         default: "@webbpulse"
     secrets:
       role-to-assume:
-        description: "IAM role ARN assumed via OIDC, allowed to write the bucket and invalidate the distribution."
-        required: true
+        description: >-
+          IAM role ARN assumed via OIDC, allowed to write the bucket and invalidate the
+          distribution. Empty reads role-arn-variable on the bound environment.
+        required: false
       codeartifact-domain-owner:
-        description: "AWS account id that owns the CodeArtifact domain. Required when codeartifact-domain is set."
+        description: >-
+          AWS account id that owns the CodeArtifact domain. Empty reads
+          codeartifact-domain-owner-variable on the bound environment.
         required: false
 
 permissions:
@@ -141,21 +216,140 @@ jobs:
     name: Build and deploy the SPA
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.environment != '' && inputs.environment || inputs.s3-bucket == '' && (github.ref_name == inputs.production-branch && inputs.production-environment || inputs.staging-environment) || '' }}
     permissions:
       id-token: write
       contents: read
     steps:
+      - name: Resolve the deploy target
+        id: resolve
+        env:
+          ENVIRONMENT: ${{ inputs.environment != '' && inputs.environment || inputs.s3-bucket == '' && (github.ref_name == inputs.production-branch && inputs.production-environment || inputs.staging-environment) || '' }}
+          IS_PRODUCTION: ${{ github.ref_name == inputs.production-branch }}
+          S3_BUCKET_INPUT: ${{ inputs.s3-bucket }}
+          DISTRIBUTION_INPUT: ${{ inputs.cloudfront-distribution-id }}
+          HAS_ROLE_SECRET: ${{ secrets.role-to-assume != '' }}
+          HAS_DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner != '' }}
+          BUCKET_VARIABLE: ${{ inputs.bucket-variable }}
+          DISTRIBUTION_VARIABLE: ${{ inputs.distribution-variable }}
+          ROLE_ARN_VARIABLE: ${{ inputs.role-arn-variable }}
+          DOMAIN_OWNER_VARIABLE: ${{ inputs.codeartifact-domain-owner-variable }}
+          STAGING_ENABLED_VARIABLE: ${{ inputs.staging-enabled-variable }}
+          SKIP_UNCONFIGURED: ${{ inputs.skip-unconfigured }}
+          BUILD_ENV_JSON: ${{ inputs.build-env-json }}
+          BUILD_ENV_FROM_VARS: ${{ inputs.build-env-from-vars }}
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import uuid
+
+          variables = json.loads(os.environ["VARS_JSON"] or "{}")
+          environment = os.environ["ENVIRONMENT"] or "the repository"
+
+
+          def read(name: str) -> str:
+              """Return a variable on the bound environment, or empty when it is unset."""
+              value = variables.get(name, "") if name else ""
+              return value if isinstance(value, str) else ""
+
+
+          def fail(message: str) -> None:
+              """Report an error annotation and stop the step."""
+              print(f"::error::{message}")
+              sys.exit(1)
+
+
+          explicit_target = os.environ["S3_BUCKET_INPUT"] != ""
+          bucket_variable = os.environ["BUCKET_VARIABLE"]
+          if explicit_target:
+              bucket = os.environ["S3_BUCKET_INPUT"]
+              distribution = os.environ["DISTRIBUTION_INPUT"]
+          else:
+              bucket = read(bucket_variable)
+              distribution = os.environ["DISTRIBUTION_INPUT"] or read(os.environ["DISTRIBUTION_VARIABLE"])
+
+          has_role_secret = os.environ["HAS_ROLE_SECRET"] == "true"
+          role_variable = os.environ["ROLE_ARN_VARIABLE"]
+          role_arn = "" if has_role_secret else read(role_variable)
+          has_owner_secret = os.environ["HAS_DOMAIN_OWNER_SECRET"] == "true"
+          domain_owner = "" if has_owner_secret else read(os.environ["DOMAIN_OWNER_VARIABLE"])
+
+          enabled = True
+          staging_variable = os.environ["STAGING_ENABLED_VARIABLE"]
+          if os.environ["IS_PRODUCTION"] != "true" and staging_variable and read(staging_variable) != "true":
+              print(f"vars.{staging_variable} is not 'true', so this non production branch is not deployed.")
+              enabled = False
+
+          problems = []
+          if enabled and not bucket:
+              problems.append(f"vars.{bucket_variable} is not set on {environment}, and s3-bucket is empty.")
+          if enabled and not has_role_secret and not role_arn:
+              problems.append(f"vars.{role_variable} is not set on {environment}, and the role-to-assume secret is empty.")
+          if problems and os.environ["SKIP_UNCONFIGURED"] == "true":
+              for problem in problems:
+                  print(f"::warning::{problem} Nothing is deployed.")
+              enabled = False
+          elif problems:
+              fail(" ".join(problems))
+
+          try:
+              mapping = json.loads(os.environ["BUILD_ENV_FROM_VARS"] or "{}")
+              explicit_env = json.loads(os.environ["BUILD_ENV_JSON"] or "{}")
+          except json.JSONDecodeError as error:
+              fail(f"build-env-from-vars and build-env-json must be JSON: {error}")
+          if not isinstance(mapping, dict) or not isinstance(explicit_env, dict):
+              fail("build-env-from-vars and build-env-json must each be a JSON object.")
+
+          build_env = {}
+          for key, spec in mapping.items():
+              if isinstance(spec, str):
+                  spec = {"variable": spec}
+              valid = (
+                  isinstance(spec, dict)
+                  and set(spec) <= {"variable", "suffix"}
+                  and isinstance(spec.get("variable"), str)
+                  and spec["variable"] != ""
+                  and isinstance(spec.get("suffix", ""), str)
+              )
+              if not valid:
+                  fail(f"build-env-from-vars.{key} must be a variable name or an object with variable and an optional suffix.")
+              value = read(spec["variable"])
+              if value:
+                  build_env[key] = value + spec.get("suffix", "")
+              else:
+                  print(f"vars.{spec['variable']} is not set on {environment}, so {key} is left out of the build.")
+          build_env.update(explicit_env)
+
+          print(f"Environment: {environment}. Deploying: {'yes' if enabled else 'no'}.")
+          outputs = {
+              "enabled": "true" if enabled else "false",
+              "s3-bucket": bucket,
+              "cloudfront-distribution-id": distribution,
+              "role-arn": role_arn,
+              "domain-owner": domain_owner,
+              "build-env-json": json.dumps(build_env),
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              for name, value in outputs.items():
+                  delimiter = f"ghadelim_{uuid.uuid4().hex}"
+                  handle.write(f"{name}<<{delimiter}\n{value}\n{delimiter}\n")
+          PY
+
       - name: Check out the repository
+        if: steps.resolve.outputs.enabled == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Enable corepack for pnpm
-        if: inputs.package-manager == 'pnpm'
+        if: steps.resolve.outputs.enabled == 'true' && inputs.package-manager == 'pnpm'
         run: corepack enable
 
       - name: Set up Node.js
+        if: steps.resolve.outputs.enabled == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ inputs.node-version }}
@@ -163,10 +357,10 @@ jobs:
           cache-dependency-path: ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || format('{0}/{1}', inputs.working-directory, inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json') }}
 
       - name: Validate the CodeArtifact inputs
-        if: inputs.codeartifact-domain != ''
+        if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain != ''
         env:
           CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
-          CODEARTIFACT_DOMAIN_OWNER: ${{ secrets.codeartifact-domain-owner }}
+          CODEARTIFACT_DOMAIN_OWNER: ${{ secrets.codeartifact-domain-owner || steps.resolve.outputs.domain-owner }}
           CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
         run: |
           set -euo pipefail
@@ -190,17 +384,17 @@ jobs:
           esac
 
       - name: Configure AWS credentials via OIDC for CodeArtifact
-        if: inputs.codeartifact-domain != ''
+        if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain != ''
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          role-to-assume: ${{ secrets.role-to-assume }}
+          role-to-assume: ${{ secrets.role-to-assume || steps.resolve.outputs.role-arn }}
           aws-region: ${{ inputs.aws-region }}
 
       - name: Log in to CodeArtifact for npm
-        if: inputs.codeartifact-domain != ''
+        if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain != ''
         env:
           CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_DOMAIN_OWNER: ${{ secrets.codeartifact-domain-owner }}
+          CODEARTIFACT_DOMAIN_OWNER: ${{ secrets.codeartifact-domain-owner || steps.resolve.outputs.domain-owner }}
           CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
           CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
         run: |
@@ -213,6 +407,7 @@ jobs:
             --namespace "$CODEARTIFACT_NAMESPACE"
 
       - name: Install dependencies
+        if: steps.resolve.outputs.enabled == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           NPM_CONFIG_AUDIT: "false"
@@ -230,8 +425,9 @@ jobs:
           fi
 
       - name: Apply the build environment
+        if: steps.resolve.outputs.enabled == 'true'
         env:
-          BUILD_ENV_JSON: ${{ inputs.build-env-json }}
+          BUILD_ENV_JSON: ${{ steps.resolve.outputs.build-env-json }}
         run: |
           python3 - <<'PY'
           import json
@@ -247,20 +443,22 @@ jobs:
           PY
 
       - name: Build
+        if: steps.resolve.outputs.enabled == 'true'
         working-directory: ${{ inputs.working-directory }}
         run: ${{ inputs.build-command }}
 
       - name: Configure AWS credentials via OIDC
-        if: inputs.codeartifact-domain == ''
+        if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain == ''
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
-          role-to-assume: ${{ secrets.role-to-assume }}
+          role-to-assume: ${{ secrets.role-to-assume || steps.resolve.outputs.role-arn }}
           aws-region: ${{ inputs.aws-region }}
 
       - name: Sync the hashed assets
+        if: steps.resolve.outputs.enabled == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
-          S3_BUCKET: ${{ inputs.s3-bucket }}
+          S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
           S3_PREFIX: ${{ inputs.s3-prefix }}
           OUTPUT_DIR: ${{ inputs.build-output-directory }}
           IMMUTABLE_GLOBS: ${{ inputs.immutable-asset-globs }}
@@ -283,9 +481,10 @@ jobs:
             --cache-control "public, max-age=31536000, immutable"
 
       - name: Sync the entry files
+        if: steps.resolve.outputs.enabled == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
-          S3_BUCKET: ${{ inputs.s3-bucket }}
+          S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
           S3_PREFIX: ${{ inputs.s3-prefix }}
           OUTPUT_DIR: ${{ inputs.build-output-directory }}
           IMMUTABLE_GLOBS: ${{ inputs.immutable-asset-globs }}
@@ -308,9 +507,10 @@ jobs:
             --cache-control "no-cache, no-store, must-revalidate"
 
       - name: Upload the apple-app-site-association file as JSON
+        if: steps.resolve.outputs.enabled == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
-          S3_BUCKET: ${{ inputs.s3-bucket }}
+          S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
           S3_PREFIX: ${{ inputs.s3-prefix }}
           OUTPUT_DIR: ${{ inputs.build-output-directory }}
         run: |
@@ -332,9 +532,10 @@ jobs:
             --cache-control "no-cache, no-store, must-revalidate"
 
       - name: Prune objects from earlier builds
+        if: steps.resolve.outputs.enabled == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
-          S3_BUCKET: ${{ inputs.s3-bucket }}
+          S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
           S3_PREFIX: ${{ inputs.s3-prefix }}
           OUTPUT_DIR: ${{ inputs.build-output-directory }}
         run: |
@@ -350,9 +551,9 @@ jobs:
             --delete
 
       - name: Invalidate CloudFront
-        if: inputs.cloudfront-distribution-id != '' && inputs.invalidate-cloudfront
+        if: steps.resolve.outputs.enabled == 'true' && steps.resolve.outputs.cloudfront-distribution-id != '' && inputs.invalidate-cloudfront
         env:
-          DISTRIBUTION_ID: ${{ inputs.cloudfront-distribution-id }}
+          DISTRIBUTION_ID: ${{ steps.resolve.outputs.cloudfront-distribution-id }}
           INVALIDATION_PATHS: ${{ inputs.invalidation-paths }}
         run: |
           set -euo pipefail

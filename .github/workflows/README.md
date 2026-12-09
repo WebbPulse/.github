@@ -1159,7 +1159,40 @@ requires.
 ## `spa-deploy.yml`
 
 Builds the frontend, syncs to S3 in three passes, and invalidates CloudFront. An
-optional CodeArtifact npm login runs before the install.
+optional CodeArtifact npm login runs before the install. Left without a bucket, it
+resolves the deploy environment from the branch and reads its target from that
+environment's variables, as `lambda-domains-deploy.yml` does, so a product's frontend
+deploy is one `uses:` call with no `resolve-env` job of its own.
+
+### Resolving the environment
+
+A job that `uses:` a reusable workflow can neither declare `environment:` nor read
+environment scoped `vars`, which is why every product used to carry a `resolve-env` job
+that bound the environment and republished its variables as outputs. The deploy job
+does that binding itself now. Which environment it binds to:
+
+1. `environment` set: that one, exactly as before.
+2. `environment` and `s3-bucket` both empty: `production-environment` on a push to
+   `production-branch`, `staging-environment` on every other branch.
+3. `environment` empty and `s3-bucket` set: none, exactly as before.
+
+The first step of the job then resolves the target on the bound environment. An explicit
+`s3-bucket` keeps the caller's `s3-bucket` and `cloudfront-distribution-id`. An empty
+one reads `vars[bucket-variable]` and, unless `cloudfront-distribution-id` is set,
+`vars[distribution-variable]`. The `role-to-assume` and `codeartifact-domain-owner`
+secrets win when passed; empty, they fall back to `vars[role-arn-variable]` and
+`vars[codeartifact-domain-owner-variable]`. An empty bucket or role fails the job and
+names the variable, or, with `skip-unconfigured: true`, warns and deploys nothing.
+
+`staging-enabled-variable` names a variable that must be `'true'` before a branch other
+than `production-branch` deploys. It is read on the bound environment, so it sees the
+environment's value over the repository's. A gated run binds the environment and then
+skips every later step, so it shows green with the reason in the step log.
+
+`build-env-from-vars` maps a build variable to the environment variable it comes from,
+either by name or as `{"variable": ..., "suffix": ...}`. An unset variable leaves its key
+out of the build rather than setting it empty. `build-env-json` is merged on top, so a
+literal that differs by branch is passed there with an expression on `github.ref_name`.
 
 Three passes, in this order, so a deploy is never briefly broken:
 
@@ -1221,15 +1254,25 @@ and the role is assumed after the build, exactly as before.
 | `install-command` | string | `""` | Empty means `npm ci` or `pnpm install --frozen-lockfile`. |
 | `build-command` | string | `npm run build` | |
 | `build-output-directory` | string | `dist` | Relative to `working-directory`. |
-| `build-env-json` | string | `{}` | JSON object of build variables. |
-| `s3-bucket` | string | required | |
+| `build-env-json` | string | `{}` | JSON object of build variables. Overrides `build-env-from-vars` key by key. |
+| `build-env-from-vars` | string | `{}` | JSON object mapping a build variable to a variable name, or to `{"variable": ..., "suffix": ...}`. Unset variables are left out. |
+| `s3-bucket` | string | `""` | Empty resolves the target from the environment. See [Resolving the environment](#resolving-the-environment). |
 | `s3-prefix` | string | `""` | Optional key prefix. |
 | `cloudfront-distribution-id` | string | `""` | Empty skips the invalidation. |
 | `invalidate-cloudfront` | boolean | `true` | `false` skips the invalidation even when a distribution id is set. The right value for a distribution whose entry files carry `no-cache` under a minimum TTL of a second or less. |
 | `invalidation-paths` | string | `""` | Space separated **extra** paths. `/index.html` and `/` are always invalidated. Ignored when `invalidate-cloudfront` is `false`. |
 | `immutable-asset-globs` | string | `assets/*` | Files treated as content hashed. |
 | `aws-region` | string | required | |
-| `environment` | string | `""` | GitHub Environment. |
+| `environment` | string | `""` | GitHub Environment. Empty with `s3-bucket` empty resolves it from the branch. |
+| `production-branch` | string | `main` | Branch that resolves to `production-environment`. |
+| `production-environment` | string | `production` | |
+| `staging-environment` | string | `staging` | Every branch other than `production-branch`. |
+| `bucket-variable` | string | `FRONTEND_S3_BUCKET` | Read when `s3-bucket` is empty. |
+| `distribution-variable` | string | `CLOUDFRONT_DISTRIBUTION_ID` | Read when `s3-bucket` and `cloudfront-distribution-id` are empty. Unset skips the invalidation. |
+| `role-arn-variable` | string | `AWS_DEPLOY_ROLE_ARN` | Read when the `role-to-assume` secret is empty. |
+| `codeartifact-domain-owner-variable` | string | `CODEARTIFACT_DOMAIN_OWNER` | Read when the `codeartifact-domain-owner` secret is empty. |
+| `staging-enabled-variable` | string | `""` | Variable that must be `'true'` before a non production branch deploys. Empty leaves staging ungated. |
+| `skip-unconfigured` | boolean | `false` | Warn and deploy nothing, instead of failing, when the bucket or the role resolves empty. |
 | `concurrency-group` | string | `""` | Defaults to workflow plus ref. |
 | `runs-on` | string | `ubuntu-latest` | |
 | `codeartifact-domain` | string | `""` | Non empty enables the npm login before the install. |
@@ -1238,12 +1281,24 @@ and the role is assumed after the build, exactly as before.
 
 | Secret | Required | Notes |
 | --- | --- | --- |
-| `role-to-assume` | yes | Writes the bucket and invalidates the distribution. |
-| `codeartifact-domain-owner` | no | Account id owning the domain. Required with `codeartifact-domain`. |
+| `role-to-assume` | no | Writes the bucket and invalidates the distribution. Empty reads `role-arn-variable`. |
+| `codeartifact-domain-owner` | no | Account id owning the domain. Empty reads `codeartifact-domain-owner-variable`; one of the two is required with `codeartifact-domain`. |
 
 Outputs: none.
 
+A caller that resolves from the branch, with the `FRONTEND_S3_BUCKET`,
+`CLOUDFRONT_DISTRIBUTION_ID`, `AWS_DEPLOY_ROLE_ARN` and `API_BASE_URL` variables on its
+`staging` and `production` environments and `CODEARTIFACT_DOMAIN_OWNER` on the
+repository:
+
 ```yaml
+on:
+  push:
+    branches: [main, staging]
+
+permissions:
+  contents: read
+
 jobs:
   deploy-frontend:
     permissions:
@@ -1251,19 +1306,18 @@ jobs:
       id-token: write
     uses: WebbPulse/.github/.github/workflows/spa-deploy.yml@v3
     with:
-      environment: production
-      s3-bucket: ${{ vars.FRONTEND_S3_BUCKET }}
-      cloudfront-distribution-id: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
       invalidate-cloudfront: false
-      aws-region: ${{ vars.AWS_REGION }}
-      codeartifact-domain: ${{ vars.CODEARTIFACT_DOMAIN }}
-      codeartifact-repository: ${{ vars.CODEARTIFACT_REPOSITORY }}
-      build-env-json: >-
-        {"VITE_API_BASE_URL": "${{ vars.API_BASE_URL }}"}
-    secrets:
-      role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-      codeartifact-domain-owner: ${{ secrets.CODEARTIFACT_DOMAIN_OWNER }}
+      aws-region: us-west-2
+      codeartifact-domain: webbpulse
+      codeartifact-repository: npm
+      concurrency-group: frontend-deploy-${{ github.ref_name }}
+      staging-enabled-variable: STAGING_DEPLOY_ENABLED
+      build-env-from-vars: >-
+        {"VITE_API_BASE_URL": {"variable": "API_BASE_URL", "suffix": "/api/v1"}}
 ```
+
+A caller that passes `environment`, `s3-bucket` and the `role-to-assume` secret itself
+keeps working unchanged.
 
 ---
 

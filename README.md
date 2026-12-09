@@ -57,7 +57,8 @@ One line each, pointing at the section that documents the inputs, secrets and be
   Lambda function per domain, composing the three workflows above.
 - [`spa-deploy.yml`](.github/workflows/README.md#spa-deployyml) builds a frontend, syncs
   it to S3 in three ordered passes so the site is never briefly broken, and invalidates
-  CloudFront.
+  CloudFront. It resolves the deploy environment from the branch and reads its target
+  from that environment's variables, so a caller needs no `resolve-env` job.
 - [`e2e.yml`](.github/workflows/README.md#e2eyml) verifies a deployed environment through
   the real edge and publishes a check run on the deployed commit.
 - [`codeartifact-publish-python.yml`](.github/workflows/README.md#codeartifact-publish-pythonyml-and-codeartifact-publish-npmyml)
