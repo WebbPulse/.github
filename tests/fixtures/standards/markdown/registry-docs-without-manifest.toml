@@ -1,0 +1,14 @@
+description = "Registry-shaped docs are banned markdown in a repository without a registry manifest."
+expect = [
+  "docs/data-sources/workspace.md:1: markdown",
+  "docs/guides/getting-started.md:1: markdown",
+  "docs/index.md:1: markdown",
+  "docs/resources/workspace.md:1: markdown",
+]
+
+[head]
+"docs/index.md" = "provider\n"
+"docs/resources/workspace.md" = "resource\n"
+"docs/data-sources/workspace.md" = "data source\n"
+"docs/guides/getting-started.md" = "guide\n"
+"examples/resources/webbpulse_workspace/README.md" = "example\n"
