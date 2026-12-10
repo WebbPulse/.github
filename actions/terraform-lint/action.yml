@@ -55,6 +55,13 @@ inputs:
       missing file means no exceptions.
     required: false
     default: ".github/terraform-lint.toml"
+  run-tests:
+    description: >-
+      `true` runs terraform test after init and a passing validate in each directory
+      holding a *.tftest.hcl or *.tftest.json file or a tests/ directory, as the test
+      gate. Tests get no credentials, so they must use mock providers or command = plan.
+    required: false
+    default: "false"
   github-token:
     description: "Token tflint --init uses to download plugins without hitting the anonymous rate limit."
     required: false
@@ -62,7 +69,7 @@ inputs:
 
 outputs:
   failed-gates:
-    description: "The gates that failed, separated by spaces: any of fmt, validate, tflint and tflint-disables."
+    description: "The gates that failed, separated by spaces: any of fmt, validate, test, tflint and tflint-disables."
     value: ${{ steps.lint.outputs.failed-gates }}
 
 runs:
@@ -87,6 +94,7 @@ runs:
         TERRAFORM_LINT_REGISTRY_MODULES: ${{ inputs.registry-modules }}
         TERRAFORM_LINT_MIRROR_PRIVATE_PROVIDERS: ${{ inputs.mirror-private-providers }}
         TERRAFORM_LINT_ALLOWLIST: ${{ inputs.allowlist }}
+        TERRAFORM_LINT_RUN_TESTS: ${{ inputs.run-tests }}
       run: |
         set -euo pipefail
         python "$TERRAFORM_LINT_SCRIPT" \
@@ -98,4 +106,5 @@ runs:
           --init-backend "$TERRAFORM_LINT_INIT_BACKEND" \
           --registry-modules "$TERRAFORM_LINT_REGISTRY_MODULES" \
           --mirror-private-providers "$TERRAFORM_LINT_MIRROR_PRIVATE_PROVIDERS" \
-          --allowlist "$TERRAFORM_LINT_ALLOWLIST"
+          --allowlist "$TERRAFORM_LINT_ALLOWLIST" \
+          --run-tests "$TERRAFORM_LINT_RUN_TESTS"

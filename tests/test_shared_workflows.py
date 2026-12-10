@@ -709,6 +709,7 @@ def test_terraform_lint_is_reusable_with_the_estate_inputs() -> None:
         "registry-modules",
         "mirror-private-providers",
         "allowlist",
+        "run-tests",
     } <= set(inputs)
     allowlist = inputs["allowlist"]
     assert isinstance(allowlist, dict)
@@ -717,6 +718,10 @@ def test_terraform_lint_is_reusable_with_the_estate_inputs() -> None:
     assert isinstance(init_backend, dict)
     assert init_backend["type"] == "boolean"
     assert init_backend["default"] is False
+    run_tests = inputs["run-tests"]
+    assert isinstance(run_tests, dict)
+    assert run_tests["type"] == "boolean"
+    assert run_tests["default"] is False
 
 
 def test_terraform_lint_is_least_privilege_and_bounded() -> None:
@@ -829,17 +834,20 @@ def test_ci_proves_terraform_lint_passes_clean_and_fails_each_gate() -> None:
     assert isinstance(clean, dict)
     assert clean["uses"] == "./.github/workflows/terraform-lint.yml"
     assert clean["with"] == {
-        "working-directories": "tests/fixtures/terraform-lint/clean"
+        "working-directories": "tests/fixtures/terraform-lint/clean",
+        "run-tests": True,
     }
+    assert any((TERRAFORM_FIXTURES / "clean" / "tests").glob("*.tftest.hcl"))
     gates = jobs["terraform-lint-gates"]
     assert isinstance(gates, dict)
     strategy = gates["strategy"]
     assert isinstance(strategy, dict)
     assert strategy["matrix"] == {
-        "gate": ["fmt", "validate", "tflint", "tflint-disables"]
+        "gate": ["fmt", "validate", "test", "tflint", "tflint-disables"]
     }
-    for name in ("clean", "fmt", "validate", "tflint", "tflint-disables"):
+    for name in ("clean", "fmt", "validate", "test", "tflint", "tflint-disables"):
         assert any((TERRAFORM_FIXTURES / name).glob("*.tf"))
+    assert any((TERRAFORM_FIXTURES / "test").glob("*.tftest.hcl"))
     gate = jobs["all-checks-passed"]
     assert isinstance(gate, dict)
     assert {"terraform-lint-clean", "terraform-lint-gates"} <= set(gate["needs"])

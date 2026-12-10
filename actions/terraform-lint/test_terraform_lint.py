@@ -47,6 +47,13 @@ case "$1" in
         fi
         cat ./*.tf > "$STUB_LOG.init.$(basename "$PWD")" ;;
   validate) if [ -e FAIL_VALIDATE ]; then echo "Error: bad argument"; exit 1; fi ;;
+  test) if [ -e FAIL_TEST ]; then
+          echo 'run "echo"... fail'
+          echo "Error: Test assertion failed"
+          echo "Failure! 0 passed, 1 failed."
+          exit 1
+        fi
+        echo "Success! 1 passed, 0 failed." ;;
 esac
 """
 
@@ -537,7 +544,7 @@ def test_unallowlisted_annotation_fails_tflint_disables(
         ".github/terraform-lint.toml"
     )
     assert f"error: tflint-disables: terraform: {message}" in result.stdout
-    assert "| `terraform` | pass | pass | pass | fail |" in summary
+    assert "| `terraform` | pass | pass | skip | pass | fail |" in summary
     assert f"- tflint-disables: terraform: {message}" in summary
 
 
@@ -728,6 +735,100 @@ def test_allowlisted_config_disable_reaches_the_preset_run(
     assert "plugin:aws" not in preset_line
 
 
+def terraform_test_runs(environment: dict[str, str]) -> list[str]:
+    """List the terraform test commands the stub saw.
+
+    Args:
+        environment: The stub environment.
+
+    Returns:
+        Each `terraform test` log line.
+    """
+    return [
+        line
+        for line in log(environment).splitlines()
+        if "terraform test -no-color" in line
+    ]
+
+
+@pytest.mark.parametrize(
+    "test_file", ["main.tftest.hcl", "main.tftest.json", "tests/echo.tftest.hcl"]
+)
+def test_passing_tests_pass_the_test_gate(
+    tmp_path: Path, stubs: dict[str, str], test_file: str
+) -> None:
+    """A directory holding tests runs terraform test after validate and passes."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / test_file, "")
+    result, summary = run_with_summary(repo, stubs, "--run-tests", "true")
+    assert result.returncode == 0, result.stdout
+    assert failed_gates(stubs) == ""
+    lines = log(stubs).splitlines()
+    validate = next(i for i, line in enumerate(lines) if "terraform validate" in line)
+    test = next(i for i, line in enumerate(lines) if "terraform test -no-color" in line)
+    assert validate < test
+    assert "| `terraform` | pass | pass | pass | pass | pass |" in summary
+
+
+def test_failing_tests_fail_the_test_gate_alone(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A failing terraform test fails the run, names only the test gate, and says why."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / "main.tftest.hcl", "")
+    write(repo / "terraform" / "FAIL_TEST", "")
+    result, summary = run_with_summary(repo, stubs, "--run-tests", "true")
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "test"
+    assert "error: test: terraform: Error: Test assertion failed" in result.stdout
+    assert "| `terraform` | pass | pass | fail | pass | pass |" in summary
+
+
+def test_directories_without_tests_are_skipped(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """Only directories holding tests run terraform test; the rest show as skipped."""
+    repo = tmp_path / "repo"
+    write(repo / "tested" / "main.tf", "")
+    write(repo / "tested" / "main.tftest.hcl", "")
+    write(repo / "untested" / "main.tf", "")
+    result, summary = run_with_summary(
+        repo, stubs, "--working-directories", "tested untested", "--run-tests", "true"
+    )
+    assert result.returncode == 0, result.stdout
+    runs = terraform_test_runs(stubs)
+    assert len(runs) == 1
+    assert f"(in {repo / 'tested'})" in runs[0]
+    assert "| `untested` | pass | pass | skip | pass | pass |" in summary
+
+
+def test_tests_do_not_run_unless_asked(tmp_path: Path, stubs: dict[str, str]) -> None:
+    """Without run-tests, a failing test is never run, so existing callers are unchanged."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / "main.tftest.hcl", "")
+    write(repo / "terraform" / "FAIL_TEST", "")
+    result = run(repo, stubs)
+    assert result.returncode == 0, result.stdout
+    assert terraform_test_runs(stubs) == []
+
+
+def test_tests_do_not_run_after_a_failed_validate(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """An invalid configuration fails validate only; its tests are not run."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / "main.tftest.hcl", "")
+    write(repo / "terraform" / "FAIL_VALIDATE", "")
+    result = run(repo, stubs, "--run-tests", "true")
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "validate"
+    assert terraform_test_runs(stubs) == []
+
+
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
@@ -735,6 +836,7 @@ def test_allowlisted_config_disable_reaches_the_preset_run(
         (["--working-directories", "nothing/*"], "matched no directory"),
         (["--working-directories", ""], "no directories to check"),
         (["--init-backend", "yes"], 'init-backend must be "true" or "false"'),
+        (["--run-tests", "1"], 'run-tests must be "true" or "false"'),
         (["--registry-modules", "s3"], "registry-modules must be"),
         (["--tflint-config", "absent.hcl"], "tflint-config absent.hcl does not exist"),
         (

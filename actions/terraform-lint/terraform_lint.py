@@ -1,7 +1,7 @@
-"""Run terraform fmt, terraform validate and tflint over a repository's Terraform.
+"""Run terraform fmt, validate, test and tflint over a repository's Terraform.
 
-Four gates run over every listed directory, each to completion so one run reports
-every finding:
+Four gates run over every listed directory, and a fifth when the caller opts in, each
+to completion so one run reports every finding:
 
 * `terraform fmt -check -recursive -diff`.
 * `tflint`, with the caller's config, the directory's own `.tflint.hcl`, or the org
@@ -20,6 +20,10 @@ every finding:
   `.terraform.lock.hcl` exists. Providers go through `TF_PLUGIN_CACHE_DIR`, and an init
   that fails on a registry or network error is retried after 10 then 30 seconds, so
   three attempts in all. An init that fails for any other reason is not retried.
+* `test`, only with `--run-tests true`: `terraform test` after init and a passing
+  validate, in each directory holding a `*.tftest.hcl` or `*.tftest.json` file or a
+  `tests/` directory. Other directories are skipped. Init never has backend
+  credentials for it, so tests must use mock providers or `command = plan`.
 
 Terraform asks the registry for a provider's versions even when the locked version is
 already in the plugin cache, so a locked public provider whose cached copy matches one
@@ -62,10 +66,10 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
-Gate = Literal["fmt", "validate", "tflint", "tflint-disables"]
+Gate = Literal["fmt", "validate", "test", "tflint", "tflint-disables"]
 RegistryMode = Literal["git", "checkout", "none"]
 
-GATES: tuple[Gate, ...] = ("fmt", "validate", "tflint", "tflint-disables")
+GATES: tuple[Gate, ...] = ("fmt", "validate", "test", "tflint", "tflint-disables")
 DEFAULT_ALLOWLIST = ".github/terraform-lint.toml"
 MODULE_STRUCTURE_RULE = "terraform_standard_module_structure"
 PRESET_RULE_PREFIXES: tuple[str, ...] = ("terraform_", "aws_")
@@ -271,11 +275,13 @@ class Report:
         annotate: Print GitHub Actions annotations instead of plain lines.
         failures: Each failed gate with the directory it failed in, in order.
         messages: Each failure as `gate: directory: message`, in order.
+        tested: The directories `terraform test` ran in, relative to the root.
     """
 
     annotate: bool
     failures: list[tuple[Gate, str]] = field(default_factory=list)
     messages: list[str] = field(default_factory=list)
+    tested: set[str] = field(default_factory=set)
 
     def fail(self, gate: Gate, directory: str, message: str) -> None:
         """Record and print one failed gate.
@@ -320,6 +326,7 @@ class Settings:
             registry or network error; one more attempt than there are delays.
         allowlist: The tflint disable allowlist, relative to the repository root.
         today: The date allowlist expiry is judged against.
+        run_tests: Run `terraform test` in directories that hold tests.
     """
 
     root: Path
@@ -336,6 +343,7 @@ class Settings:
     today: datetime.date = field(
         default_factory=lambda: datetime.datetime.now(tz=datetime.UTC).date()
     )
+    run_tests: bool = False
 
 
 def relative(root: Path, directory: Path) -> str:
@@ -374,6 +382,23 @@ def has_terraform(directory: Path) -> bool:
         True when it holds at least one `.tf` file.
     """
     return any(directory.glob("*.tf"))
+
+
+def has_tests(directory: Path) -> bool:
+    """Say whether `terraform test` has anything to run in a directory.
+
+    Args:
+        directory: The directory to look in.
+
+    Returns:
+        True when it holds a `*.tftest.hcl` or `*.tftest.json` file or a `tests/`
+        directory.
+    """
+    return (
+        any(directory.glob("*.tftest.hcl"))
+        or any(directory.glob("*.tftest.json"))
+        or (directory / "tests").is_dir()
+    )
 
 
 def expand_directories(patterns: str, root: Path) -> list[Path]:
@@ -1339,12 +1364,15 @@ def run_validate(
     settings: Settings,
     report: Report,
 ) -> None:
-    """Initialise and validate every directory, repointing private sources first.
+    """Initialise, validate and optionally test every directory.
+
+    Private sources are repointed first and restored afterwards. `terraform test` runs
+    only when the settings ask for it, validate passed and the directory holds tests.
 
     Args:
         roots: Root module directories, which may be initialised with their backend.
         modules: Module directories, always initialised without a backend.
-        settings: How to init and repoint, and the environment.
+        settings: How to init, repoint and test, and the environment.
         report: Where failures are recorded.
     """
     tag_cache: dict[str, list[str]] = {}
@@ -1406,6 +1434,14 @@ def run_validate(
             )
             if status != 0:
                 report.fail("validate", name, last_line(output))
+                continue
+            if settings.run_tests and has_tests(directory):
+                report.tested.add(name)
+                status, output = run(
+                    ["terraform", "test", "-no-color"], directory, environment
+                )
+                if status != 0:
+                    report.fail("test", name, last_line(output))
         finally:
             restore(originals)
 
@@ -1430,15 +1466,31 @@ def write_outputs(report: Report, directories: Sequence[Path], root: Path) -> No
         ]
         for directory in directories:
             name = relative(root, directory)
-            marks = [
-                "fail" if (gate, name) in report.failures else "pass" for gate in GATES
-            ]
+            marks = [mark(report, gate, name) for gate in GATES]
             rows.append(f"| `{name}` | {' | '.join(marks)} |")
         if report.messages:
             rows.extend(["", "### Failures", ""])
             rows.extend(f"- {message}" for message in report.messages)
         with Path(summary_path).open("a", encoding="utf-8") as handle:
             handle.write("## terraform-lint\n\n" + "\n".join(rows) + "\n")
+
+
+def mark(report: Report, gate: Gate, name: str) -> str:
+    """Say how one gate went in one directory, for the step summary.
+
+    Args:
+        report: The finished report.
+        gate: The gate.
+        name: The directory, relative to the repository root.
+
+    Returns:
+        `fail`, `skip` for a test gate that did not run there, or `pass`.
+    """
+    if (gate, name) in report.failures:
+        return "fail"
+    if gate == "test" and name not in report.tested:
+        return "skip"
+    return "pass"
 
 
 def parse_flag(value: str, name: str) -> bool:
@@ -1566,6 +1618,7 @@ def build_settings(arguments: argparse.Namespace) -> Settings:
         ),
         allowlist=arguments.allowlist,
         today=parse_today(arguments.today),
+        run_tests=parse_flag(arguments.run_tests, "run-tests"),
     )
 
 
@@ -1599,7 +1652,7 @@ def resolve_directories(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the four gates over the listed directories.
+    """Run the gates over the listed directories.
 
     Args:
         argv: Command line arguments; defaults to `sys.argv[1:]`.
@@ -1608,7 +1661,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         0 when every gate passed, 1 when any failed, 2 for a usage error.
     """
     parser = argparse.ArgumentParser(
-        description="Run terraform fmt, validate and tflint."
+        description="Run terraform fmt, validate, test and tflint."
     )
     parser.add_argument(
         "--repo-root", default=os.environ.get("GITHUB_WORKSPACE") or str(Path.cwd())
@@ -1622,6 +1675,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--mirror-private-providers", default="true")
     parser.add_argument("--allowlist", default=DEFAULT_ALLOWLIST)
     parser.add_argument("--today", default="")
+    parser.add_argument("--run-tests", default="false")
     arguments = parser.parse_args(argv)
     report = Report(annotate=os.environ.get("GITHUB_ACTIONS") == "true")
     try:

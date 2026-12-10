@@ -2902,6 +2902,7 @@ group per caller workflow and ref that cancels superseded runs.
 | `tflint-checksums` | the v0.66.0 linux amd64 and arm64 archive SHA-256s | Newline separated checksums the tflint archive must match. Change with `tflint-version`. |
 | `tflint-config` | empty | Path of a `.tflint.hcl` used for every directory. |
 | `init-backend` | `false` | Initialise roots with their backend. Needs credentials the workflow does not have; leave off unless the caller provides them. |
+| `run-tests` | `false` | Run `terraform test` as the `test` gate, after init and a passing validate, in each directory holding a `*.tftest.hcl` or `*.tftest.json` file or a `tests/` directory; others show `skip`. Tests get no credentials, so use mock providers or `command = plan`. Since 3.57.0. |
 | `registry-modules` | `git` | `git`, `checkout` or `none`: how registry module sources are installed. |
 | `mirror-private-providers` | `true` | Mirror `terraform.webbpulse.com` providers from their GitHub releases. |
 | `allowlist` | `.github/terraform-lint.toml` | TOML allowlist of tflint disables. A missing file means none. Since 3.49.0. |
