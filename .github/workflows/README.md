@@ -1816,7 +1816,7 @@ commit nobody is looking at.
 | `floci-services` | string | `{}` | JSON object of `FLOCI_SERVICES_*` variables passed to the container, for example `{"FLOCI_SERVICES_SQS_ENABLED": "false"}`. Other keys are refused. |
 | `browser` | string | `chromium` | |
 | `headless` | boolean | `true` | |
-| `read-only` | boolean | `false` | True sets `E2E_READ_ONLY=true`, so the plugin skips every signed-in and mutating test and needs no `E2E_USER_EMAIL` or `E2E_USER_PASSWORD`. For products with no sign-in. Since 3.46.0. |
+| `read-only` | boolean | `false` | True sets `E2E_READ_ONLY=true`, so the plugin skips every signed-in and mutating test and needs no `E2E_USER_EMAIL` or `E2E_USER_PASSWORD`. For products with no sign-in. Since 3.44.0. |
 | `check-name` | string | `e2e (local)` | |
 | `fail-on-suite-failure` | boolean | `false` | True fails the job when the suite did not succeed. See [Non required by default, blocking on opt in](#non-required-by-default-blocking-on-opt-in). |
 | `timeout-minutes` | number | `30` | |
