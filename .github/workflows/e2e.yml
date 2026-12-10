@@ -164,6 +164,17 @@ on:
         type: string
         required: false
         default: ""
+      identity-route-keys:
+        description: >-
+          Route keys on which the staging access gate enforces an identity token, the list the
+          product passes to the gate module as identity_jwt_route_keys: a JSON array such as
+          ["GET /v1/me","POST /v1/alerts"], or a comma or newline separated list of METHOD /path
+          keys. Sets E2E_IDENTITY_ROUTE_KEYS on staging runs only, so the suite checks each
+          route's authorizer against the operation instead of skipping. Empty reads the
+          environment variable E2E_IDENTITY_ROUTE_KEYS.
+        type: string
+        required: false
+        default: ""
       mint-enabled:
         description: "Allow the suite to mint test tokens with KMS. Staging only, refused in production."
         type: boolean
@@ -652,6 +663,7 @@ jobs:
       E2E_AUDIENCE: ${{ inputs.audience != '' && inputs.audience || vars.E2E_AUDIENCE }}
       E2E_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
       E2E_LEGACY_ROUTE_NAMES: ${{ inputs.legacy-route-names != '' && inputs.legacy-route-names || vars.E2E_LEGACY_ROUTE_NAMES }}
+      E2E_IDENTITY_ROUTE_KEYS: ${{ needs.gate.outputs.environment == 'staging' && (inputs.identity-route-keys != '' && inputs.identity-route-keys || vars.E2E_IDENTITY_ROUTE_KEYS) || '' }}
       AWS_REGION: ${{ inputs.aws-region }}
       ROLE_TO_ASSUME: ${{ secrets.role-to-assume != '' && secrets.role-to-assume || vars.AWS_DEPLOY_ROLE_ARN }}
       TARGET_SHA: ${{ needs.gate.outputs.sha }}
@@ -812,12 +824,18 @@ jobs:
           import os
           import uuid
 
+          staging_only = {"E2E_IDENTITY_ROUTE_KEYS"}
+          staging = os.environ["E2E_ENVIRONMENT"] == "staging"
           values = json.loads(os.environ["VARS_JSON"] or "{}")
           forwarded = []
           skipped = []
+          withheld = []
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
               for key in sorted(values):
                   if not key.startswith("E2E_"):
+                      continue
+                  if key in staging_only and not staging:
+                      withheld.append(key)
                       continue
                   if os.environ.get(key):
                       skipped.append(key)
@@ -827,6 +845,7 @@ jobs:
                   forwarded.append(key)
           print("Forwarded: " + (", ".join(forwarded) or "(none)"))
           print("Already resolved by the workflow, left alone: " + (", ".join(skipped) or "(none)"))
+          print("Staging only, withheld from this environment: " + (", ".join(withheld) or "(none)"))
           PY
 
       - name: Check every required value resolved
@@ -946,6 +965,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest "$E2E_DIRECTORY" \
+            -rs \
             --junitxml=e2e-results.xml \
             ${{ inputs.pytest-args }}
 

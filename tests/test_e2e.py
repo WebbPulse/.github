@@ -652,6 +652,124 @@ def test_gate_publishes_the_failed_deploy_on_the_deployed_commit() -> None:
     assert "head_sha: process.env.TARGET_SHA" in script
 
 
+def suite_job() -> dict[str, object]:
+    """Return the job that runs the suite.
+
+    Returns:
+        The e2e job mapping.
+    """
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    job = jobs["e2e"]
+    assert isinstance(job, dict)
+    return job
+
+
+def suite_step(name: str) -> dict[str, object]:
+    """Return one step of the suite job by name.
+
+    Args:
+        name: The step's name.
+
+    Returns:
+        The step mapping.
+    """
+    steps = suite_job()["steps"]
+    assert isinstance(steps, list)
+    return next(step for step in steps if isinstance(step, dict) and step.get("name") == name)
+
+
+def forward_variables(tmp_path: Path, environment: str, variables: dict[str, str]) -> dict[str, str]:
+    """Run the step that forwards the Environment's E2E_ variables.
+
+    Args:
+        tmp_path: Scratch directory for the GITHUB_ENV file.
+        environment: The resolved target environment.
+        variables: The Environment's variables, as ``toJSON(vars)`` renders them.
+
+    Returns:
+        The variables the step wrote to GITHUB_ENV.
+    """
+    github_env = tmp_path / "github_env"
+    github_env.write_text("", encoding="utf-8")
+    script = suite_step("Forward the Environment's E2E_ variables")["run"]
+    assert isinstance(script, str)
+    bash = shutil.which("bash")
+    assert bash is not None
+    process = subprocess.run(  # noqa: S603
+        [bash, "-c", script],
+        env={
+            "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
+            "VARS_JSON": json.dumps(variables),
+            "GITHUB_ENV": str(github_env),
+            "E2E_ENVIRONMENT": environment,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert process.returncode == 0, process.stderr
+    written: dict[str, str] = {}
+    lines = iter(github_env.read_text(encoding="utf-8").splitlines())
+    for line in lines:
+        key, delimiter = line.split("<<", 1)
+        written[key] = next(lines)
+        assert next(lines) == delimiter
+    return written
+
+
+def test_identity_route_keys_input_is_declared() -> None:
+    """Callers can pass the gate's enforced keys as an optional string input."""
+    triggers = load_workflow()[True]
+    assert isinstance(triggers, dict)
+    declared = triggers["workflow_call"]["inputs"]
+    assert isinstance(declared, dict)
+    assert declared["identity-route-keys"] == {
+        "description": declared["identity-route-keys"]["description"],
+        "type": "string",
+        "required": False,
+        "default": "",
+    }
+    assert "E2E_IDENTITY_ROUTE_KEYS" in declared["identity-route-keys"]["description"]
+
+
+def test_identity_route_keys_resolve_on_staging_only() -> None:
+    """The input wins over the Environment variable, and only a staging run resolves either."""
+    env = suite_job()["env"]
+    assert isinstance(env, dict)
+    assert env["E2E_IDENTITY_ROUTE_KEYS"] == (
+        "${{ needs.gate.outputs.environment == 'staging' && "
+        "(inputs.identity-route-keys != '' && inputs.identity-route-keys || vars.E2E_IDENTITY_ROUTE_KEYS) || '' }}"
+    )
+
+
+def test_staging_forwards_the_identity_route_keys_variable(tmp_path: Path) -> None:
+    """A staging run forwards an Environment's identity route keys to the suite."""
+    keys = '["GET /v1/me","POST /v1/alerts"]'
+    written = forward_variables(tmp_path, "staging", {"E2E_IDENTITY_ROUTE_KEYS": keys, "E2E_ISSUER": "issuer"})
+    assert written == {"E2E_IDENTITY_ROUTE_KEYS": keys, "E2E_ISSUER": "issuer"}
+
+
+@pytest.mark.parametrize("environment", ["production", "preview"])
+def test_other_environments_withhold_the_identity_route_keys_variable(tmp_path: Path, environment: str) -> None:
+    """Outside staging the keys never reach the suite, even when the Environment defines them."""
+    written = forward_variables(
+        tmp_path,
+        environment,
+        {"E2E_IDENTITY_ROUTE_KEYS": "GET /v1/me", "E2E_ISSUER": "issuer"},
+    )
+    assert written == {"E2E_ISSUER": "issuer"}
+
+
+def test_suite_reports_skip_reasons() -> None:
+    """Pytest runs with -rs, so every skip and its reason is in the log."""
+    script = suite_step("Run the suite")["run"]
+    assert isinstance(script, str)
+    invocation = script[script.index("python -m pytest") :]
+    assert re.search(r"^\s+-rs \\$", invocation, re.MULTILINE)
+
+
 def load_template() -> dict[object, object]:
     """Parse the product caller template.
 
