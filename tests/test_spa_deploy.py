@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -441,3 +442,94 @@ def test_unconfigured_environment_skips_when_asked(tmp_path: Path) -> None:
     assert process.returncode == 0, process.stdout + process.stderr
     assert outputs["enabled"] == "false"
     assert "::warning::vars.FRONTEND_S3_BUCKET" in process.stdout
+
+
+def named_step(name: str) -> dict[str, object]:
+    """Return the deploy step with a given name.
+
+    Args:
+        name: The step's name.
+
+    Returns:
+        The step mapping.
+    """
+    return next(step for step in deploy_steps() if step.get("name") == name)
+
+
+PRUNE_STEP = "Prune objects from earlier builds"
+
+
+def run_prune(tmp_path: Path, **env: str) -> list[str]:
+    """Run the prune step's script against a stub aws that records its arguments.
+
+    Args:
+        tmp_path: A directory for the stub and its record.
+        **env: Step environment variables to set over the defaults.
+
+    Returns:
+        The arguments the script passed to aws, one per element.
+    """
+    base = {"S3_BUCKET": "site", "S3_PREFIX": "", "OUTPUT_DIR": "dist", "DELETE_EXCLUDE": ""}
+    declared = named_step(PRUNE_STEP)["env"]
+    assert isinstance(declared, dict)
+    assert set(base) == set(declared)
+    record = tmp_path / "aws-args"
+    stub = tmp_path / "bin" / "aws"
+    stub.parent.mkdir()
+    stub.write_text(f'#!/bin/sh\nprintf "%s\\0" "$@" > "{record}"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    script = named_step(PRUNE_STEP)["run"]
+    assert isinstance(script, str)
+    bash = shutil.which("bash")
+    assert bash is not None
+    process = subprocess.run(
+        [bash, "-c", script],
+        env={"PATH": f"{stub.parent}:/usr/bin:/bin", **base, **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert process.returncode == 0, process.stdout + process.stderr
+    return record.read_text(encoding="utf-8").split("\0")[:-1]
+
+
+def test_delete_exclude_is_an_optional_input_defaulting_to_empty() -> None:
+    """delete-exclude is declared, described, optional and empty by default."""
+    declaration = workflow_inputs()["delete-exclude"]
+    assert declaration["type"] == "string"
+    assert declaration.get("required") is False
+    assert declaration["default"] == ""
+    description = declaration.get("description")
+    assert isinstance(description, str)
+    assert description
+
+
+def test_only_the_prune_step_reads_delete_exclude() -> None:
+    """The upload passes never see delete-exclude; the prune pass does."""
+    readers = [step.get("name") for step in deploy_steps() if "inputs.delete-exclude" in yaml.safe_dump(step)]
+    assert readers == [PRUNE_STEP]
+    env = named_step(PRUNE_STEP)["env"]
+    assert isinstance(env, dict)
+    assert env["DELETE_EXCLUDE"] == "${{ inputs.delete-exclude }}"
+
+
+def test_prune_without_excludes_is_unchanged(tmp_path: Path) -> None:
+    """With no delete-exclude the prune pass runs exactly the command it always has."""
+    assert run_prune(tmp_path) == ["s3", "sync", "dist/", "s3://site/", "--no-progress", "--delete"]
+
+
+def test_prune_passes_each_glob_as_an_exclude(tmp_path: Path) -> None:
+    """Each line becomes one exclude, spaces kept, blank lines dropped, under the prefix."""
+    args = run_prune(tmp_path, S3_PREFIX="/status/", DELETE_EXCLUDE="pages/*\n\n  runtime data/*.json  \n")
+    assert args == [
+        "s3",
+        "sync",
+        "dist/",
+        "s3://site/status/",
+        "--no-progress",
+        "--delete",
+        "--exclude",
+        "pages/*",
+        "--exclude",
+        "runtime data/*.json",
+    ]

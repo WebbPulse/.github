@@ -98,6 +98,14 @@ on:
         type: string
         required: false
         default: "assets/*"
+      delete-exclude:
+        description: >-
+          Newline separated globs, relative to s3-prefix, that the prune pass never deletes,
+          for objects a runtime writes next to the build, for example pages/*. Empty prunes
+          everything the build did not produce.
+        type: string
+        required: false
+        default: ""
       aws-region:
         description: "AWS region."
         type: string
@@ -538,6 +546,7 @@ jobs:
           S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
           S3_PREFIX: ${{ inputs.s3-prefix }}
           OUTPUT_DIR: ${{ inputs.build-output-directory }}
+          DELETE_EXCLUDE: ${{ inputs.delete-exclude }}
         run: |
           set -euo pipefail
           DESTINATION="s3://${S3_BUCKET}"
@@ -546,9 +555,16 @@ jobs:
           fi
           DESTINATION="${DESTINATION%/}/"
 
+          EXCLUDES=()
+          while read -r GLOB; do
+            if [ -n "$GLOB" ]; then
+              EXCLUDES+=(--exclude "$GLOB")
+            fi
+          done <<< "$DELETE_EXCLUDE"
           aws s3 sync "${OUTPUT_DIR}/" "$DESTINATION" \
             --no-progress \
-            --delete
+            --delete \
+            "${EXCLUDES[@]}"
 
       - name: Invalidate CloudFront
         if: steps.resolve.outputs.enabled == 'true' && steps.resolve.outputs.cloudfront-distribution-id != '' && inputs.invalidate-cloudfront
