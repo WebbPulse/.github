@@ -80,10 +80,38 @@ on:
         type: string
         required: false
         default: ""
+      property_tests:
+        description: >-
+          Run the Hypothesis property tests, the tests marked property, in their own
+          Property tests job, which all-checks-passed requires. The job loads the
+          tools/property-tests pytest plugin, which registers the property marker and a
+          Hypothesis profile with no deadline, runs with --hypothesis-seed set to the seed
+          recorded in the log and job summary, prints each shrunk counterexample with its
+          reproduction blob. The project must have hypothesis in its dev dependencies. False, the default, skips
+          the job and changes nothing else.
+        type: boolean
+        required: false
+        default: false
+      property_tests_profile:
+        description: >-
+          Property test profile: ci runs 200 examples per property seeded from the commit
+          under test, deep runs 5000 seeded from the run id. Empty, the default, picks deep
+          for a schedule event and ci otherwise, so a nightly caller gets the deep profile
+          without setting this.
+        type: string
+        required: false
+        default: ""
+      property_tests_seed:
+        description: >-
+          Seed for the property tests, an integer from 0 to 4294967295, to replay a failure
+          with the seed its log recorded. Empty, the default, derives it from the profile.
+        type: string
+        required: false
+        default: ""
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/coverage-gate the coverage job installs and
-          runs. Empty, the default, uses the commit this workflow was called at
+          runs, and whose tools/property-tests the property test job loads. Empty, the default, uses the commit this workflow was called at
           (job.workflow_sha), so a caller that pins uses: by SHA runs checker code from
           that same SHA. Set it only to override that commit. On WebbPulse/.github itself
           the commit under test is used instead.
@@ -1029,11 +1057,190 @@ jobs:
             --title "Python coverage (all shards combined)" \
             ${advisory:+"$advisory"}
 
+  property-tests:
+    name: Property tests
+    if: inputs.property_tests
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: ${{ inputs.python-version }}
+          enable-cache: true
+          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
+
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+          else
+            echo "Reading CodeArtifact through this repository's CI role."
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials for CodeArtifact
+        if: inputs.codeartifact-domain != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+      - name: Authenticate the CodeArtifact index for uv
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
+        run: |
+          set -euo pipefail
+          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
+          INDEX=${INDEX%_}
+          TOKEN=$(aws codeartifact get-authorization-token \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --query authorizationToken \
+            --output text)
+          echo "::add-mask::$TOKEN"
+          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
+          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
+          echo "Authenticated the $CODEARTIFACT_INDEX index."
+
+      - name: Install dependencies
+        run: ${{ inputs.install-command }}
+
+      - name: Activate the project environment
+        run: |
+          set -euo pipefail
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+
+      - name: Apply the test environment
+        env:
+          TEST_ENV_JSON: ${{ inputs.test-env-json }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import uuid
+
+          values = json.loads(os.environ["TEST_ENV_JSON"] or "{}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              for key, value in values.items():
+                  delimiter = f"ghadelim_{uuid.uuid4().hex}"
+                  handle.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
+          print("Applied test environment keys: " + ", ".join(sorted(values)))
+          PY
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the property test tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-property-tooling
+          sparse-checkout: tools/property-tests
+          persist-credentials: false
+
+      - name: Move the property test tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-property-tooling/tools/property-tests "$RUNNER_TEMP/property-tests"
+          rm -rf .python-ci-property-tooling
+
+      - name: Resolve the property test settings
+        env:
+          PROFILE_INPUT: ${{ inputs.property_tests_profile }}
+          SEED_INPUT: ${{ inputs.property_tests_seed }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 "$RUNNER_TEMP/property-tests/property_settings.py"
+
+      - name: Run the property tests
+        run: |
+          set -euo pipefail
+          if ! python -c 'import hypothesis' 2>/dev/null; then
+            echo "::error::property_tests is on but hypothesis is not installed. Add it to this project's dev dependencies."
+            exit 1
+          fi
+          TEST_ROOT=$(python3 - <<'PY'
+          import pathlib
+          import tomllib
+
+          table = {}
+          path = pathlib.Path("pyproject.toml")
+          if path.is_file():
+              with path.open("rb") as handle:
+                  document = tomllib.load(handle)
+              table = document.get("tool", {}).get("webbpulse", {}).get("ci", {})
+          print(table.get("test-root", "tests"))
+          PY
+          )
+          status=0
+          PYTHONPATH="$RUNNER_TEMP/property-tests${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
+            -p webbpulse_hypothesis \
+            -m property \
+            --hypothesis-profile=webbpulse \
+            --hypothesis-seed="$WEBBPULSE_PROPERTY_SEED" \
+            --hypothesis-show-statistics \
+            "$TEST_ROOT" || status=$?
+          if [ "$status" -eq 5 ]; then
+            echo "::error::property_tests is on but no test under $TEST_ROOT is marked property."
+          fi
+          exit "$status"
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
-    needs: [discover, lint, typecheck, security, domain-tests, shared-tests, coverage-gate]
+    needs: [discover, lint, typecheck, security, domain-tests, shared-tests, coverage-gate, property-tests]
     if: always()
     steps:
       - name: Fail unless every upstream job succeeded or was skipped

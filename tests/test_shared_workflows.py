@@ -535,7 +535,7 @@ def test_id_token_write_is_granted_only_to_jobs_that_assume_a_role(name: str) ->
 def test_every_resolve_step_runs_the_same_script() -> None:
     """The fallback behaves identically in every job that reads CodeArtifact."""
     scripts = resolve_role_scripts()
-    assert len(scripts) == 8
+    assert len(scripts) == 10
     assert len(set(scripts)) == 1
 
 
