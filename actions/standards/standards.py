@@ -59,7 +59,8 @@ from typing import Literal, TypeAlias, get_args
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checks-common"))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "checks-common")]
 
 import checks_common
 import floor

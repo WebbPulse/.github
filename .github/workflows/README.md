@@ -3048,16 +3048,32 @@ files, head files, commit messages, the pull request event and the published pre
 [`test_standards_fixtures.py`](../../actions/standards/test_standards_fixtures.py) builds
 each as a git repository and asserts its exact findings.
 
-### Running it locally
+### Running the standards check locally
+
+Since 3.67.0 (PLAT-424), one command from a consumer repository's root, given a clone of
+`WebbPulse/.github`:
 
 ```bash
-python -m pip install shellcheck-py==0.11.0.1
-python path/to/.github/actions/standards/standards.py --repo-root . \
-  --tflint-preset path/to/.github/templates/tflint.hcl
+python -I path/to/.github/actions/standards/run_local.py . --pin v3.67.0
 ```
 
-Pass `--event-name pull_request --event-path event.json` to run the pull request rules
-against a saved event payload.
+[`run_local.py`](../../actions/standards/run_local.py) builds a throwaway virtual
+environment from the hashed `requirements.txt`, then runs `standards.py` with the
+action's defaults: the `.github/standards.toml` allowlist (`--allowlist` overrides it),
+the `templates/tflint.hcl` preset, and no pull request event, so only the tree rules run.
+`--pin` takes the branch, tag or SHA the repository pins in `uses:` and runs the checker
+from that commit, fetching it from `origin` when the clone does not have it; leave it out
+to run the clone's working tree. The repository argument defaults to the current
+directory. It exits with the checker's status.
+
+To run the pull request rules against a saved event payload, call the checker directly
+with its dependencies installed:
+
+```bash
+python -I path/to/.github/actions/standards/standards.py --repo-root . \
+  --tflint-preset path/to/.github/templates/tflint.hcl \
+  --event-name pull_request --event-path event.json
+```
 
 ## Dependabot baseline
 
