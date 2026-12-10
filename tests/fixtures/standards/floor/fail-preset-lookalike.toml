@@ -1,0 +1,28 @@
+description = "A ruff config beside the preset sources but not at their published path is still a consumer config."
+expect = [
+  "src/webbpulse/presets/examples/ruff.toml:1: floor",
+  "src/webbpulse/presets/examples/ruff.toml:2: floor",
+]
+expect_messages = [
+  'ruff must `extend = ".webbpulse/ruff.toml"`',
+  "ruff sets `select`",
+]
+
+[presets]
+"ruff.toml" = '''
+[lint]
+select = ["ALL"]
+'''
+"pyrightconfig.json" = '''
+{ "typeCheckingMode": "standard" }
+'''
+
+[head]
+".github/standards.toml" = '''
+[presets]
+python = "0.126.0"
+'''
+"src/webbpulse/presets/examples/ruff.toml" = '''
+[lint]
+select = ["ALL"]
+'''
