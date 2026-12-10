@@ -124,3 +124,21 @@ misconfigured, so the Terraform waits in
 [`e2e.yml`](.github/workflows/README.md#waiting-on-terraform-runs) and
 [`lambda-domains-deploy.yml`](.github/workflows/README.md#functions-the-plane-apply-creates)
 fail on one rather than wait for a person.
+
+## Calling the GitHub API from agent sessions
+
+Agent sessions call the GitHub API with a short-lived installation token from the WebbPulse
+Agent GitHub App, minted by `webbpulse-gh-token` from the `webbpulse` package (`gh-token`
+extra), not with a shared user token. Each session then draws on the App installation's own
+rate limit, and every token expires within the hour.
+
+Pass the token to one command at a time, inline:
+
+```sh
+GH_TOKEN="$(webbpulse-gh-token)" gh pr checks 123 --watch
+```
+
+Never run `webbpulse-gh-token` on its own, and never `echo` or `export` its output in a
+transcript: the command writes the token to stdout, so a bare run prints a live credential.
+When a call is refused with a 403 or 429 for rate limiting, back off until the reset time
+GitHub reports rather than retrying.
