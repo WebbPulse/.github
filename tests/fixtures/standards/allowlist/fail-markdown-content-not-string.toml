@@ -1,0 +1,13 @@
+description = "A [markdown] content entry that is not a string is rejected; the valid entries still apply."
+expect = [
+  ".github/standards.toml:1: allowlist",
+]
+expect_messages = ["`[markdown] content` entries must be directory strings"]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = ["content/posts", 7]
+decision = "PLAT-411"
+'''
+"content/posts/hello.md" = "post\n"

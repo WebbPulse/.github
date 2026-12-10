@@ -1,0 +1,14 @@
+description = "A [markdown] content that is not a list of directory strings is rejected and exempts nothing."
+expect = [
+  ".github/standards.toml:1: allowlist",
+  "content/posts/hello.md:1: markdown",
+]
+expect_messages = ["`[markdown] content` must be a non-empty list of directories"]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = "content/posts"
+decision = "PLAT-411"
+'''
+"content/posts/hello.md" = "post\n"
