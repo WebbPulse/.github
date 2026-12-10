@@ -245,8 +245,8 @@ re-locks or floats a package at run time.
 
 Node setup with the package manager cache, install, lint, format check, typecheck,
 unit tests, and build. An optional CodeArtifact npm login runs before the install.
-A second `playwright` job runs only when `run-playwright` is true, and uploads the
-report as an artifact. A final `all-checks-passed` job gates both, and is the context
+A second `playwright` job runs only when `run-playwright` is true, runs the same
+CodeArtifact npm login before its own install, and uploads the report as an artifact. A final `all-checks-passed` job gates both, and is the context
 a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merge-on-green).
 
 | Input | Type | Default | Notes |

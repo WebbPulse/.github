@@ -535,8 +535,34 @@ def test_id_token_write_is_granted_only_to_jobs_that_assume_a_role(name: str) ->
 def test_every_resolve_step_runs_the_same_script() -> None:
     """The fallback behaves identically in every job that reads CodeArtifact."""
     scripts = resolve_role_scripts()
-    assert len(scripts) == 7
+    assert len(scripts) == 8
     assert len(set(scripts)) == 1
+
+
+def test_playwright_job_logs_in_to_codeartifact_before_installing() -> None:
+    """The Playwright job can install a scoped CodeArtifact package, as the CI job can."""
+    jobs = workflow_jobs("typescript-ci.yml")
+    names = [step.get("name") for step in load_steps(jobs["playwright"])]
+    login = [
+        step
+        for step in load_steps(jobs["playwright"])
+        if step.get("name") == "Log in to CodeArtifact for npm"
+    ]
+    ci_login = [
+        step
+        for step in load_steps(jobs["typescript-ci"])
+        if step.get("name") == "Log in to CodeArtifact for npm"
+    ]
+    assert login == ci_login
+    assert names.index("Validate the CodeArtifact inputs") < names.index(
+        "Resolve the CodeArtifact role"
+    )
+    assert names.index("Configure AWS credentials for CodeArtifact") < names.index(
+        "Log in to CodeArtifact for npm"
+    )
+    assert names.index("Log in to CodeArtifact for npm") < names.index(
+        "Install dependencies"
+    )
 
 
 @pytest.mark.parametrize(
