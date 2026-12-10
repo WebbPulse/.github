@@ -3169,9 +3169,10 @@ repository secret is readable by a run from any branch, so anyone who can push a
 could mint a write token. The Environment's deployment branch policy names `main` and
 `staging` exactly, so only a dispatch from those branches can read it. A `uses:` caller
 job cannot declare an Environment itself, so the caller passes `environment: release` and
-the workflow binds its job to it. GitHub then gives the job that Environment's secrets,
-ahead of any secret the caller passes; Environment secret names cannot contain hyphens,
-hence the underscore name.
+the workflow binds its job to it. The caller must also pass `secrets: inherit`: GitHub
+gives a called job its Environment's secrets only then, whether or not the called workflow
+declares the name, and without it the key reads as empty (PLAT-433). Environment secret
+names cannot contain hyphens, hence the underscore name.
 
 The App's client id is not secret. It comes from the `app-client-id` input, or else from a
 `RELEASE_APP_CLIENT_ID` variable on the repository or the Environment.
@@ -3186,7 +3187,7 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 | --- | --- | --- | --- |
 | `sha` | string | `""` | Full staging sha to release. Empty picks the newest green one. |
 | `app-client-id` | string | `""` | Client id of the App. Empty reads `vars.RELEASE_APP_CLIENT_ID`. |
-| `environment` | string | `""` | Environment to bind the job to, `release` in practice. Its secrets supply the key. |
+| `environment` | string | `""` | Environment to bind the job to, `release` in practice. Its secrets supply the key when the caller passes `secrets: inherit`. |
 | `staging-branch` | string | `staging` | The sha must be on it. |
 | `production-branch` | string | `main` | The pull request's base. |
 | `check-name` | string | `e2e (staging)` | Must have passed on the sha. |
@@ -3197,7 +3198,7 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 
 | Secret | Notes |
 | --- | --- |
-| `RELEASE_APP_PRIVATE_KEY` | Optional. Normally read from the `environment` input's Environment, not passed. |
+| `RELEASE_APP_PRIVATE_KEY` | Optional. Normally not passed by name: the caller passes `secrets: inherit` and the key is read from the `environment` input's Environment. Since 3.59.0 the missing-key error names `secrets: inherit`. |
 | `app-private-key` | Optional. The key passed by a caller that predates `environment`. |
 
 | Output | Values |
@@ -3210,8 +3211,8 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 ### The caller
 
 Every input is optional, so the same caller serves a person releasing a chosen sha by
-hand and a schedule releasing the newest green commit. It passes no secrets: the key comes
-from the `release` Environment.
+hand and a schedule releasing the newest green commit. It names no secrets but passes
+`secrets: inherit`, without which the job cannot see the `release` Environment's key.
 
 ```yaml
 name: Release
@@ -3237,6 +3238,7 @@ jobs:
     with:
       sha: ${{ inputs.sha }}
       environment: release
+    secrets: inherit
 ```
 
 ### What the repository must accept

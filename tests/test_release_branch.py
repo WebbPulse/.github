@@ -15,6 +15,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "release-branch.yml"
+README = ROOT / ".github" / "workflows" / "README.md"
 REPO = "WebbPulse/Example"
 SHA = "c" * 40
 OLDER = "b" * 40
@@ -619,6 +620,38 @@ def test_the_environment_key_wins_over_the_caller_passed_one() -> None:
     )
 
 
+def documented_caller() -> dict[str, object]:
+    """Parse the caller example the README gives for release-branch.yml.
+
+    Returns:
+        The release job of the first YAML example that calls release-branch.yml.
+    """
+    blocks = re.findall(r"```yaml\n(.*?)```", README.read_text(encoding="utf-8"), re.S)
+    callers = [block for block in blocks if "release-branch.yml@v3" in block]
+    assert callers, "README has no release-branch.yml caller example"
+    job = yaml.safe_load(callers[0])["jobs"]["release"]
+    assert isinstance(job, dict)
+    return job
+
+
+def test_the_documented_caller_inherits_secrets_for_the_environment_key() -> None:
+    """The README caller binds the release Environment and passes secrets: inherit.
+
+    GitHub gives a called job its Environment's secrets only when the caller passes
+    secrets: inherit, so a caller copied without it can never read the key (PLAT-433).
+    """
+    job = documented_caller()
+    assert job["with"]["environment"] == "release"
+    assert job["secrets"] == "inherit"
+
+
+def test_the_environment_input_documents_secrets_inherit() -> None:
+    """The input and secret descriptions tell callers to pass secrets: inherit."""
+    call = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))[True]["workflow_call"]
+    assert "`secrets: inherit`" in call["inputs"]["environment"]["description"]
+    assert "`secrets: inherit`" in call["secrets"]["RELEASE_APP_PRIVATE_KEY"]["description"]
+
+
 def test_credentials_are_checked_before_any_api_call() -> None:
     """A missing key fails the run first, not after the commit search."""
     document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
@@ -653,6 +686,7 @@ def test_a_missing_key_names_the_environment_secret(tmp_path: Path) -> None:
     )
     assert result.process.returncode == 1
     assert "RELEASE_APP_PRIVATE_KEY secret in the 'release' Environment" in result.log
+    assert "'secrets: inherit'" in result.log
     assert "app-private-key" in result.log
     assert "client-id" not in result.outputs
 
