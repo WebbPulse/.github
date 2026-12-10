@@ -28,9 +28,13 @@ names live here. Every one of those values arrives from the calling repository a
   [`actions/workflow-lint`](actions/workflow-lint/action.yml), which runs actionlint and
   enforces SHA-pinned actions, top-level permissions and job timeouts;
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
-  unhashed lockfiles, floating installs, undigested images and unlocked Terraform; and
+  unhashed lockfiles, floating installs, undigested images and unlocked Terraform;
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every
-  repository's required `all-checks-passed` gate job.
+  repository's required `all-checks-passed` gate job; and
+  [`actions/standards`](actions/standards/action.yml), the code standards checker behind
+  `standards.yml`. Run it over a local checkout with
+  `python -I path/to/.github/actions/standards/run_local.py . --pin <ref>`; see
+  [Running the standards check locally](.github/workflows/README.md#running-the-standards-check-locally).
 - **`templates/e2e.yml`** is the product caller for `e2e.yml`: it runs on every deploy and
   on every push to `staging` and `main`, so each commit gets an `e2e (<environment>)` check
   run even when it deploys nothing. It is documented in
