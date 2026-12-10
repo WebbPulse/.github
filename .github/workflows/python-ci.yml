@@ -111,7 +111,7 @@ on:
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/coverage-gate the coverage job installs and
-          runs, and whose tools/property-tests the property test job loads. Empty, the default, uses the commit this workflow was called at
+          runs, whose tools/property-tests the property test job loads, and whose actions/all-needs-passed gates the all-checks-passed job. Empty, the default, uses the commit this workflow was called at
           (job.workflow_sha), so a caller that pins uses: by SHA runs checker code from
           that same SHA. Set it only to override that commit. On WebbPulse/.github itself
           the commit under test is used instead.
@@ -125,6 +125,24 @@ on:
         type: string
         required: false
         default: "{}"
+      required-when-changed:
+        description: >-
+          Passed to actions/all-needs-passed. Lines of `job: area` or `job: area, area`
+          naming this workflow's jobs (lint, typecheck, security, domain-tests,
+          shared-tests, coverage-gate, property-tests). When a listed area is `true` in
+          changed-areas, that job must succeed and a skip fails all-checks-passed. Empty,
+          the default, lets every skipped job pass.
+        type: string
+        required: false
+        default: ""
+      changed-areas:
+        description: >-
+          JSON object of the caller's path-filter outputs, the toJSON expression function
+          applied to needs.changes.outputs, that required-when-changed reads its areas
+          from. Required when required-when-changed is set; ignored otherwise.
+        type: string
+        required: false
+        default: ""
       domains-filter:
         description: >-
           Optional JSON array of domain names. When non-empty the discovered domains are
@@ -1243,14 +1261,49 @@ jobs:
     needs: [discover, lint, typecheck, security, domain-tests, shared-tests, coverage-gate, property-tests]
     if: always()
     steps:
-      - name: Fail unless every upstream job succeeded or was skipped
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
         env:
-          RESULTS: ${{ toJSON(needs) }}
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
         run: |
           set -euo pipefail
-          echo "$RESULTS"
-          if echo "$RESULTS" | grep -Eq '"result": *"(failure|cancelled)"'; then
-            echo "::error::at least one upstream job failed or was cancelled"
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
             exit 1
           fi
-          echo "Every upstream job succeeded or was skipped."
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the all-needs-passed action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-tooling
+          sparse-checkout: actions/all-needs-passed
+          persist-credentials: false
+
+      - name: Add the caller's changed areas to the needs document
+        id: needs
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          REQUIRED_WHEN_CHANGED: ${{ inputs.required-when-changed }}
+          CHANGED_AREAS: ${{ inputs.changed-areas }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REQUIRED_WHEN_CHANGED//[[:space:]]/}" ]; then
+            echo "json=$(printf '%s' "$NEEDS_JSON" | jq -c .)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! printf '%s' "$CHANGED_AREAS" | jq -e 'type == "object"' >/dev/null 2>&1; then
+            echo "::error::required-when-changed is set, so changed-areas must be a JSON object. Pass the caller's changes job outputs serialised with toJSON."
+            exit 1
+          fi
+          echo "json=$(jq -cn --argjson needs "$NEEDS_JSON" --argjson areas "$CHANGED_AREAS" '$needs + {changes: {result: "success", outputs: $areas}}')" >> "$GITHUB_OUTPUT"
+
+      - name: Fail unless every upstream job passed
+        uses: ./.python-ci-tooling/actions/all-needs-passed
+        with:
+          needs-json: ${{ steps.needs.outputs.json }}
+          required-when-changed: ${{ inputs.required-when-changed }}
