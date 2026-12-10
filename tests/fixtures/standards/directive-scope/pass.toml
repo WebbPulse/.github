@@ -1,0 +1,33 @@
+description = "Directives scoped to one rule on one line pass."
+expect = []
+
+[event]
+title = "PLAT-1: Add the service"
+
+[head]
+"app/service.py" = '''
+"""The service."""
+
+import os  # noqa: F401
+VALUE: int = os.environ  # type: ignore[assignment]
+OTHER: int = os.environ  # pyright: ignore[reportAssignmentType]
+'''
+"web/src/client.ts" = '''
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export const value: any = 1;
+// @ts-expect-error the fixture has no types
+export const other: number = "x";
+'''
+"cmd/main.go" = '''
+package main
+
+func run() string {
+	return "x" //nolint:gosec
+}
+'''
+"scripts/run.sh" = '''
+#!/bin/sh
+echo ok
+# shellcheck disable=SC2086
+echo $1
+'''

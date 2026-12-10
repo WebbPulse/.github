@@ -1,0 +1,5 @@
+description = "The release title is only for staging to main, and titles over 100 characters fail."
+expect = ["pr-title", "pr-title"]
+
+[event]
+title = "Release 2026-12-09: Ship the standards rollout to every product repository in the estate at once today"

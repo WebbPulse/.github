@@ -1,0 +1,12 @@
+description = "Design docs, notes and stray Claude files are not allowed markdown."
+expect = [
+  ".claude/notes.md:1: markdown",
+  "docs/design.md:1: markdown",
+  "notes.md:1: markdown",
+]
+
+[head]
+"README.md" = "hello\n"
+"docs/design.md" = "a design\n"
+"notes.md" = "notes\n"
+".claude/notes.md" = "notes\n"

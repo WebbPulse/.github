@@ -1,0 +1,12 @@
+description = "An unexpired entry naming a ticket excuses a finding."
+expect = []
+
+[head]
+".github/standards.toml" = '''
+[[allow]]
+rule = "markdown"
+path = "docs/*.md"
+ticket = "STUP-9"
+expires = 2027-01-31
+'''
+"docs/design.md" = "a design\n"

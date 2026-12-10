@@ -1,0 +1,65 @@
+description = "A new comment in any language is a finding at its first added line."
+expect = [
+  ".github/workflows/ci.yml:3: comment",
+  "app/settings.py:3: comment",
+  "app/settings.py:5: comment",
+  "cmd/main.go:4: comment",
+  "infra/main.tf:2: comment",
+  "infra/main.tf:4: comment",
+  "scripts/run.sh:2: comment",
+  "web/src/client.ts:2: comment",
+  "web/src/client.ts:3: comment",
+]
+
+[event]
+title = "PLAT-1: Add the service"
+
+[base]
+"app/settings.py" = '''
+"""Settings."""
+
+TIMEOUT = 30
+'''
+
+[head]
+"app/settings.py" = '''
+"""Settings."""
+
+TIMEOUT = 30  # seconds
+RETRIES = 3
+# a banner
+'''
+"web/src/client.ts" = '''
+export const a = 1;
+// explain a
+/* explain b */
+export const b = 2;
+'''
+"cmd/main.go" = '''
+package main
+
+func run() {
+	// explain
+}
+'''
+"infra/main.tf" = '''
+locals {
+  # explain
+  a = 1
+  b = 2 // trailing
+}
+'''
+"scripts/run.sh" = '''
+#!/bin/sh
+# explain
+echo ok
+'''
+".github/workflows/ci.yml" = '''
+on: push
+jobs:
+  # the build
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+'''
