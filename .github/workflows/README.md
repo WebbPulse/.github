@@ -2710,6 +2710,24 @@ and the `failed-gates` output lists the gates that failed.
   file's `zh:` hashes, and served from a filesystem mirror; everything else comes from
   the public registry.
 
+Since 3.45.0 the job survives a registry.terraform.io outage (PLAT-343):
+
+- **Provider cache.** `TF_PLUGIN_CACHE_DIR` points at `$RUNNER_TEMP/terraform-plugin-cache`,
+  restored with `actions/cache/restore` before the lint step and saved with
+  `actions/cache/save` after it (unless the run was cancelled or the key already hit).
+  The key is the runner OS and architecture plus `hashFiles('**/.terraform.lock.hcl')`,
+  with no `restore-keys`, so the cache holds exactly the locked providers. A locked
+  public provider whose cached copy matches one of the lock file's `h1:` hashes is
+  served from the cache as a filesystem mirror, so a warm run's `terraform init` never
+  contacts its registry. Lock hash verification stays on: a cached copy the lock does
+  not list is ignored and installed directly. A lock file needs an `h1:` hash for
+  `linux_amd64` (`terraform providers lock -platform=linux_amd64`) for the cache to apply.
+- **Init retry.** A `terraform init` that fails on a registry or network error
+  (a request that failed after its attempts, a refused or reset connection, a DNS or
+  TLS failure, a timeout, or a 429, 500, 502, 503 or 504) is retried after 10 then 30
+  seconds, three attempts in all. A failure for any other reason, such as a bad
+  provider source or a missing provider, fails on the first attempt.
+
 The workflow has `permissions: contents: read`, a 20 minute timeout, and a `concurrency`
 group per caller workflow and ref that cancels superseded runs.
 

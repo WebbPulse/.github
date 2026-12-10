@@ -14,19 +14,37 @@ import pytest
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "terraform_lint.py"
 PRESET = HERE.parent.parent / "templates" / "tflint.hcl"
+INIT_ATTEMPTS = 3
 
 sys.path.insert(0, str(HERE))
 
-from terraform_lint import newest_satisfying  # noqa: E402
+from terraform_lint import directory_hash, newest_satisfying  # noqa: E402
 
 TERRAFORM_STUB = """\
 #!/usr/bin/env bash
 set -euo pipefail
-echo "terraform $* (in $PWD) TF_CLI_CONFIG_FILE=${TF_CLI_CONFIG_FILE:-}" >> "$STUB_LOG"
+config="TF_CLI_CONFIG_FILE=${TF_CLI_CONFIG_FILE:-}"
+cache="TF_PLUGIN_CACHE_DIR=${TF_PLUGIN_CACHE_DIR:-}"
+echo "terraform $* (in $PWD) $config $cache" >> "$STUB_LOG"
 case "$1" in
   version) echo '{"platform":"linux_amd64"}' ;;
   fmt) if [ -e FAIL_FMT ]; then echo main.tf; exit 3; fi ;;
   init) if [ -e FAIL_INIT ]; then echo "Error: init broke"; exit 1; fi
+        if [ -e REGISTRY_DOWN ]; then
+          remaining="$(cat REGISTRY_DOWN)"
+          if [ "$remaining" -gt 0 ]; then
+            echo "$((remaining - 1))" > REGISTRY_DOWN
+            echo "Error: Failed to query available provider packages"
+            reason="the request failed after 2 attempts"
+            echo "registry.terraform.io/hashicorp/archive: $reason"
+            exit 1
+          fi
+        fi
+        if [ -e UNKNOWN_PROVIDER ]; then
+          echo "Error: Failed to query available provider packages"
+          echo "provider registry registry.terraform.io does not have a provider named"
+          exit 1
+        fi
         cat ./*.tf > "$STUB_LOG.init.$(basename "$PWD")" ;;
   validate) if [ -e FAIL_VALIDATE ]; then echo "Error: bad argument"; exit 1; fi ;;
 esac
@@ -72,6 +90,7 @@ def stubs(tmp_path: Path) -> dict[str, str]:
         "STUB_LOG": str(tmp_path / "stub.log"),
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_OUTPUT": str(tmp_path / "github_output"),
+        "TERRAFORM_LINT_INIT_BACKOFF": "0 0",
     }
 
 
@@ -235,6 +254,172 @@ def test_lock_file_makes_init_readonly(tmp_path: Path, stubs: dict[str, str]) ->
     write(repo / "terraform" / ".terraform.lock.hcl", "")
     assert run(repo, stubs).returncode == 0
     assert "-lockfile=readonly" in log(stubs)
+
+
+def init_attempts(environment: dict[str, str]) -> int:
+    """Count the terraform init calls the stub saw.
+
+    Args:
+        environment: The stub environment.
+
+    Returns:
+        The number of init calls.
+    """
+    return sum(
+        line.startswith("terraform init ") for line in log(environment).splitlines()
+    )
+
+
+def test_registry_outage_is_retried_until_init_passes(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """Two registry failures then a success pass validate on the third attempt."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / "REGISTRY_DOWN", "2")
+    result = run(repo, stubs)
+    assert result.returncode == 0, result.stdout
+    assert init_attempts(stubs) == INIT_ATTEMPTS
+    assert "attempt 2 of 3 hit a registry or network error" in result.stdout
+
+
+def test_registry_outage_gives_up_after_three_attempts(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A registry that stays down fails validate after three init attempts."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / "REGISTRY_DOWN", "5")
+    result = run(repo, stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "validate"
+    assert init_attempts(stubs) == INIT_ATTEMPTS
+    assert "the request failed after 2 attempts" in result.stdout
+
+
+@pytest.mark.parametrize("marker", ["FAIL_INIT", "UNKNOWN_PROVIDER"])
+def test_configuration_errors_are_not_retried(
+    tmp_path: Path, stubs: dict[str, str], marker: str
+) -> None:
+    """An init that fails for a reason other than the network runs once."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / marker, "")
+    result = run(repo, stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "validate"
+    assert init_attempts(stubs) == 1
+    assert "retrying" not in result.stdout
+
+
+@pytest.mark.parametrize("backoff", ["ten", "-1", "nan", "inf"])
+def test_invalid_init_backoff_exits_2(
+    tmp_path: Path, stubs: dict[str, str], backoff: str
+) -> None:
+    """A retry delay that is not a finite, non-negative number is a usage error."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    result = run(repo, stubs | {"TERRAFORM_LINT_INIT_BACKOFF": backoff})
+    assert result.returncode == 2
+    assert f'init backoff "{backoff}"' in result.stdout
+
+
+def test_plugin_cache_dir_from_the_caller_is_used(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A TF_PLUGIN_CACHE_DIR set by the workflow reaches init and is created."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    cache = tmp_path / "plugin-cache"
+    result = run(repo, stubs | {"TF_PLUGIN_CACHE_DIR": str(cache)})
+    assert result.returncode == 0, result.stdout
+    assert cache.is_dir()
+    assert f"TF_PLUGIN_CACHE_DIR={cache}" in log(stubs)
+
+
+NULL_PROVIDER_HASH = "h1:qVzfDbpvcMhLvTJp5AJAywW27ZE3uDhFmKbaqgKrAEM="
+
+
+def cache_null_provider(cache: Path) -> Path:
+    """Put a small stand-in hashicorp/null 3.2.3 for linux_amd64 into a plugin cache.
+
+    `terraform providers lock -fs-mirror` hashes this exact directory to
+    NULL_PROVIDER_HASH.
+
+    Args:
+        cache: The plugin cache directory.
+
+    Returns:
+        The provider's cached directory.
+    """
+    cached = cache / "registry.terraform.io" / "hashicorp" / "null" / "3.2.3"
+    cached /= "linux_amd64"
+    (cached / "terraform-provider-null_v3.2.3_x5").parent.mkdir(parents=True)
+    (cached / "terraform-provider-null_v3.2.3_x5").write_bytes(b"provider")
+    (cached / "LICENSE.txt").write_bytes(b"license")
+    return cached
+
+
+def null_lock(provider_hash: str) -> str:
+    """Render a lock file locking hashicorp/null 3.2.3 to one h1 hash.
+
+    Args:
+        provider_hash: The `h1:` hash to list.
+
+    Returns:
+        The lock file's contents.
+    """
+    return f"""\
+    provider "registry.terraform.io/hashicorp/null" {{
+      version     = "3.2.3"
+      constraints = "3.2.3"
+      hashes = [
+        "{provider_hash}",
+      ]
+    }}
+    """
+
+
+def test_directory_hash_matches_terraform(tmp_path: Path) -> None:
+    """The h1 hash of a cached provider is the one Terraform writes to a lock file."""
+    assert directory_hash(cache_null_provider(tmp_path)) == NULL_PROVIDER_HASH
+
+
+def test_cached_provider_matching_the_lock_skips_the_registry(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A locked provider cached intact is installed from the cache, not the registry."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / ".terraform.lock.hcl", null_lock(NULL_PROVIDER_HASH))
+    cache = tmp_path / "plugin-cache"
+    cache_null_provider(cache)
+    result = run(repo, stubs | {"TF_PLUGIN_CACHE_DIR": str(cache)})
+    assert result.returncode == 0, result.stdout
+    config = Path(stubs["RUNNER_TEMP"]) / "terraform-lint" / "terraformrc"
+    text = config.read_text(encoding="utf-8")
+    assert f'path    = "{cache}"' in text
+    assert 'include = ["registry.terraform.io/hashicorp/null"]' in text
+    assert 'exclude = ["registry.terraform.io/hashicorp/null"]' in text
+    init_line = next(line for line in log(stubs).splitlines() if " init " in line)
+    assert f"TF_CLI_CONFIG_FILE={config}" in init_line
+
+
+def test_cached_provider_not_matching_the_lock_comes_from_the_registry(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A cached copy whose hash the lock does not list is left to direct install."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    other_hash = "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    write(repo / "terraform" / ".terraform.lock.hcl", null_lock(other_hash))
+    cache = tmp_path / "plugin-cache"
+    cache_null_provider(cache)
+    result = run(repo, stubs | {"TF_PLUGIN_CACHE_DIR": str(cache)})
+    assert result.returncode == 0, result.stdout
+    init_line = next(line for line in log(stubs).splitlines() if " init " in line)
+    assert "TF_CLI_CONFIG_FILE= " in init_line
+    assert not (Path(stubs["RUNNER_TEMP"]) / "terraform-lint" / "terraformrc").exists()
 
 
 def test_directory_tflint_config_wins_over_the_preset(
