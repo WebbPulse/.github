@@ -6,7 +6,9 @@ Rules over the whole tree:
   CODE_OF_CONDUCT and LICENSE at any depth, `.github/**`, `CLAUDE.md` at any depth, and
   `.claude/agents/**` and `.claude/skills/**`. A Terraform provider, one with a
   `terraform-registry-manifest.json` at its root, may also track the registry docs
-  tfplugindocs generates: `docs/index.md` and `docs/<kind>/*.md`. Markdown under a
+  tfplugindocs generates: `docs/index.md` and `docs/<kind>/*.md`. A repository that
+  tracks `.changeset/config.json` may also track the pending Changesets entries,
+  `.changeset/*.md` directly in that directory. Markdown under a
   content directory the standards file declares in `[markdown] content` is also allowed.
 * `floor`: the repository's ruff, pyright, ESLint, tsconfig and tflint configs do not
   drop below the shared presets; see `floor.py`.
@@ -99,6 +101,7 @@ ALLOWED_MARKDOWN = frozenset(
 GLOB_CHARACTERS = frozenset("*?[")
 RESERVED_CONTENT_PARTS = frozenset({".github", ".claude"})
 REGISTRY_MANIFEST = PurePosixPath("terraform-registry-manifest.json")
+CHANGESET_CONFIG = PurePosixPath(".changeset/config.json")
 REGISTRY_DOC_KINDS = frozenset(
     {
         "actions",
@@ -621,6 +624,23 @@ def is_registry_doc(path: PurePosixPath) -> bool:
             return False
 
 
+def is_changeset_file(path: PurePosixPath) -> bool:
+    """Tell whether a path is a pending entry Changesets writes and consumes at release.
+
+    Args:
+        path: A tracked markdown file.
+
+    Returns:
+        True for `.changeset/<name>.md` directly in the root `.changeset` directory.
+
+    """
+    match path.parts:
+        case (".changeset", _):
+            return True
+        case _:
+            return False
+
+
 @dataclass(frozen=True)
 class MarkdownContent:
     """The `[markdown]` table of the standards file, validated.
@@ -751,6 +771,7 @@ def markdown_findings(
 
     """
     provider = REGISTRY_MANIFEST in files
+    changesets = CHANGESET_CONFIG in files
     exempt = frozenset(content)
     for path in files:
         if path.suffix.lower() != ".md":
@@ -759,6 +780,8 @@ def markdown_findings(
         if path.stem.upper() in ALLOWED_MARKDOWN or path.name == "CLAUDE.md":
             continue
         if provider and is_registry_doc(path):
+            continue
+        if changesets and is_changeset_file(path):
             continue
         if exempt.intersection(path.parents):
             continue
