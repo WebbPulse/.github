@@ -925,7 +925,8 @@ def pip_findings(
 
     Yields:
         A finding when packages are named on the command line, when a requirements file
-        is not hashed, or when a local project is installed with its dependencies.
+        is not hashed, or when a local project is installed with its dependencies from
+        a package source.
 
     """
     path = str(source.path)
@@ -967,7 +968,7 @@ def pip_findings(
                 "could "
                 "not be found; generate it with hashes and pass `--require-hashes`",
             )
-    if positional and not remote and "--no-deps" not in words:
+    if positional and not remote and "--no-deps" not in words and not offline(words):
         yield Finding(
             path,
             line,
@@ -976,6 +977,21 @@ def pip_findings(
             "install them "
             "from a hashed requirements file and pass `--no-deps`",
         )
+
+
+def offline(words: Sequence[str]) -> bool:
+    """Tell whether a pip install can reach no package source beyond its own targets.
+
+    Args:
+        words: The arguments after the install subcommand.
+
+    Returns:
+        True when `--no-index` is passed and no index URL or find-links source is.
+
+    """
+    return "--no-index" in words and not flag_value(
+        words, "-i", "--index-url", "--extra-index-url", "-f", "--find-links"
+    )
 
 
 def first_positional(words: Sequence[str], value_options: frozenset[str]) -> str | None:

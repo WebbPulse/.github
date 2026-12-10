@@ -296,6 +296,34 @@ def test_floating_install_fails(
 
 
 @pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        ('uv pip install --python "$VENV/bin/python" --no-index dist/*.whl', 0),
+        ("pip install --no-index ./dist/sdk-1.0.0-py3-none-any.whl", 0),
+        ("pip install --no-index --find-links dist dist/sdk.whl", 1),
+        ("uv pip install --no-index --find-links=dist dist/sdk.whl", 1),
+        ("pip install --no-index -fdist dist/sdk.whl", 1),
+        ("pip install --no-index -f dist dist/sdk.whl", 1),
+        ("pip install --no-index --index-url=https://pypi.invalid/simple .", 1),
+        ("pip install --no-index -i https://pypi.invalid/simple .", 1),
+        ("pip install --no-index --extra-index-url https://pypi.invalid/simple .", 1),
+        ("pip install --no-index --extra-index-url=https://pypi.invalid/simple .", 1),
+        ("pip install dist/sdk.whl", 1),
+    ],
+)
+def test_no_index_local_install_needs_no_deps_only_with_a_source(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], script: str, expected: int
+) -> None:
+    """A local install under `--no-index` passes unless an index or find-links is set."""
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow(script)})
+    status, lines = run(root, capsys)
+    assert status == expected
+    assert rules(lines) == (
+        {(".github/workflows/ci.yml", 8, "python-install")} if expected else set()
+    )
+
+
+@pytest.mark.parametrize(
     "options",
     [
         "-e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin",
