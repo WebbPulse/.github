@@ -6,7 +6,8 @@ Rules over the whole tree:
   CODE_OF_CONDUCT and LICENSE at any depth, `.github/**`, `CLAUDE.md` at any depth, and
   `.claude/agents/**` and `.claude/skills/**`. A Terraform provider, one with a
   `terraform-registry-manifest.json` at its root, may also track the registry docs
-  tfplugindocs generates: `docs/index.md` and `docs/<kind>/*.md`.
+  tfplugindocs generates: `docs/index.md` and `docs/<kind>/*.md`. Markdown under a
+  content directory the standards file declares in `[markdown] content` is also allowed.
 * `floor`: the repository's ruff, pyright, ESLint, tsconfig and tflint configs do not
   drop below the shared presets; see `floor.py`.
 * `shellcheck`: every tracked `*.sh` or `*.bash` file, and every file with a shell
@@ -30,7 +31,10 @@ Rules over a pull request only:
 Exceptions come from `.github/standards.toml`, whose `[[allow]]` entries name a rule, a
 path glob, a ticket and an expiry at most 90 days out; an expired or malformed entry is
 itself a finding. The same file holds `[presets] python`, the webbpulse-python version
-whose presets the repository vendors, and an optional `[license] header`.
+whose presets the repository vendors, an optional `[license] header`, and an optional
+`[markdown]` table: `content`, exact tracked directories whose `*.md` files a product
+renders and serves, and `decision`, the ticket that decided it. That table never
+expires.
 """
 
 from __future__ import annotations
@@ -86,6 +90,8 @@ EXEMPT_AUTHORS = frozenset({"dependabot[bot]", "github-actions[bot]"})
 ALLOWED_MARKDOWN = frozenset(
     {"README", "CHANGELOG", "CONTRIBUTING", "SECURITY", "CODE_OF_CONDUCT", "LICENSE"}
 )
+GLOB_CHARACTERS = frozenset("*?[")
+RESERVED_CONTENT_PARTS = frozenset({".github", ".claude"})
 REGISTRY_MANIFEST = PurePosixPath("terraform-registry-manifest.json")
 REGISTRY_DOC_KINDS = frozenset(
     {
@@ -602,17 +608,137 @@ def is_registry_doc(path: PurePosixPath) -> bool:
             return False
 
 
-def markdown_findings(files: Sequence[PurePosixPath]) -> Iterator[Finding]:
+@dataclass(frozen=True)
+class MarkdownContent:
+    """The `[markdown]` table of the standards file, validated.
+
+    Attributes:
+        directories: The content directories whose markdown is exempt.
+        problems: What is wrong with the table, one message each.
+
+    """
+
+    directories: tuple[PurePosixPath, ...] = ()
+    problems: tuple[str, ...] = ()
+
+
+def tracked_directories(files: Sequence[PurePosixPath]) -> frozenset[PurePosixPath]:
+    """List every directory that holds a tracked file, at any depth.
+
+    Args:
+        files: The tracked files.
+
+    Returns:
+        Each ancestor directory of a tracked file, without the repository root.
+
+    """
+    root = PurePosixPath()
+    return frozenset(
+        parent for path in files for parent in path.parents if parent != root
+    )
+
+
+def content_shape(entry: str) -> str | None:
+    """Check that a `[markdown] content` entry is an exact directory a product may own.
+
+    Args:
+        entry: The entry.
+
+    Returns:
+        What is wrong with the entry's shape, or None when it is an exact directory.
+
+    """
+    path = PurePosixPath(entry)
+    if any(character in GLOB_CHARACTERS for character in entry):
+        return "must be an exact directory, not a glob"
+    if entry in {"", ".", "/"} or path.is_absolute():
+        return "must be a directory below the repository root"
+    if str(path) != entry or ".." in path.parts:
+        return "must be a plain repository-relative path, such as content/posts"
+    if RESERVED_CONTENT_PARTS.intersection(path.parts):
+        return "may not be under `.github` or `.claude`"
+    return None
+
+
+def content_problem(entry: object, directories: frozenset[PurePosixPath]) -> str | None:
+    """Check one `[markdown] content` entry.
+
+    Args:
+        entry: The parsed entry.
+        directories: The directories that hold a tracked file.
+
+    Returns:
+        Why the entry is not a usable content directory, or None when it is.
+
+    """
+    if not isinstance(entry, str):
+        return "`[markdown] content` entries must be directory strings"
+    reason = content_shape(entry)
+    if reason is None and PurePosixPath(entry) not in directories:
+        reason = "is not a tracked directory"
+    return None if reason is None else f"`[markdown] content` entry `{entry}` {reason}"
+
+
+def markdown_content(
+    document: Mapping[str, object], files: Sequence[PurePosixPath]
+) -> MarkdownContent:
+    """Read and validate the `[markdown]` table of the standards file.
+
+    Args:
+        document: The parsed standards file.
+        files: The tracked files.
+
+    Returns:
+        The usable content directories and the problems with the table. No directory is
+        usable while `decision` is not a ticket key.
+
+    """
+    if "markdown" not in document:
+        return MarkdownContent()
+    table = floor.as_table(document["markdown"])
+    if table is None:
+        return MarkdownContent(problems=("`[markdown]` must be a table",))
+    problems: list[str] = []
+    decision = table.get("decision")
+    decided = isinstance(decision, str) and bool(
+        checks_common.TICKET.fullmatch(decision)
+    )
+    if not decided:
+        problems.append(
+            "`[markdown] decision` must name the ticket that decided the content "
+            "directories, e.g. PLAT-411"
+        )
+    raw_content = table.get("content")
+    if not isinstance(raw_content, list) or not raw_content:
+        problems.append("`[markdown] content` must be a non-empty list of directories")
+        raw_content = []
+    known = tracked_directories(files)
+    directories: list[PurePosixPath] = []
+    for entry in raw_content:
+        problem = content_problem(entry, known)
+        if problem is not None:
+            problems.append(problem)
+        elif isinstance(entry, str):
+            directories.append(PurePosixPath(entry))
+    usable = tuple(directories) if decided else ()
+    return MarkdownContent(directories=usable, problems=tuple(problems))
+
+
+def markdown_findings(
+    files: Sequence[PurePosixPath], content: Sequence[PurePosixPath] = ()
+) -> Iterator[Finding]:
     """Flag every tracked markdown file outside the standard repository documents.
 
     Args:
         files: The tracked files.
+        content: The declared content directories whose markdown is exempt.
 
     Yields:
         One finding per disallowed markdown file.
 
     """
     provider = REGISTRY_MANIFEST in files
+    exempt = frozenset(content)
     for path in files:
         if path.suffix.lower() != ".md":
             continue
@@ -620,6 +746,8 @@ def markdown_findings(files: Sequence[PurePosixPath]) -> Iterator[Finding]:
         if path.stem.upper() in ALLOWED_MARKDOWN or path.name == "CLAUDE.md":
             continue
         if provider and is_registry_doc(path):
+            continue
+        if exempt.intersection(path.parents):
             continue
         if parts[0] == ".github":
             continue
@@ -927,7 +1055,12 @@ def check(options: Options, allowlist: Allowlist[Rule]) -> tuple[list[Finding], 
     root = options.root
     files = discover(root)
     findings: list[Finding] = list(config_findings(allowlist, options.allowlist))
-    findings.extend(markdown_findings(files))
+    content = markdown_content(allowlist.document, files)
+    findings.extend(
+        Finding(options.allowlist, 1, "allowlist", problem)
+        for problem in content.problems
+    )
+    findings.extend(markdown_findings(files, content.directories))
     tree = floor.Tree(root=root, files=frozenset(files))
     findings.extend(
         Finding(item.path, item.line, "floor", item.message)

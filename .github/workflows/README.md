@@ -2948,14 +2948,14 @@ files it reads are absent, so one caller snippet fits every repository. The rule
 
 | Rule | Scope | Fails on |
 | --- | --- | --- |
-| `markdown` | tree | a tracked `*.md` other than `README`, `CHANGELOG`, `CONTRIBUTING`, `SECURITY`, `CODE_OF_CONDUCT` or `LICENSE` at any depth, anything under `.github/`, `CLAUDE.md` at any depth, and `.claude/agents/**` or `.claude/skills/**` |
+| `markdown` | tree | a tracked `*.md` other than `README`, `CHANGELOG`, `CONTRIBUTING`, `SECURITY`, `CODE_OF_CONDUCT` or `LICENSE` at any depth, anything under `.github/`, `CLAUDE.md` at any depth, and `.claude/agents/**` or `.claude/skills/**`. Since 3.58.0, `*.md` at any depth under a `[markdown] content` directory of the standards file passes |
 | `comment` | pull request | a comment on a line the pull request adds, in Python, JavaScript and TypeScript, Go, Terraform and HCL, shell, or YAML. Comments are found with a tokenizer per language, so `#` and `//` inside strings, URLs, regular expressions, template literals, heredocs and YAML block scalars are not comments. Docstrings, `/** */` TSDoc, Go doc comments, tool directives, a line-1 shebang, the declared license header, the `# vX.Y.Z` trailer after a SHA-pinned `uses:`, and an added line whose old counterpart in the same hunk already carried a comment all pass |
 | `directive-scope` | pull request | an added directive that disables checks for a file, a block or every rule on a line: bare `noqa`, `ruff: noqa` or `flake8: noqa` without codes, bare `type: ignore` or `pyright: ignore`, block `eslint-disable`, `eslint-disable-next-line` without a rule, `@ts-nocheck`, `@ts-ignore`, a `shellcheck disable=` before a script's first command, `tflint-ignore-file`, and bare `nolint` |
 | `pr-title` | pull request | a title that is not `KEY-N: Capitalised sentence` or is over 100 characters. A `staging` to `main` release may use `Release YYYY-MM-DD: ...`; Dependabot and github-actions are exempt |
 | `ai-attribution` | pull request | an AI `Co-Authored-By` trailer, a `Generated with Claude Code`-style footer or a `Claude-Session:` line in any commit message of the pull request or in its body |
 | `floor` | tree | a config below the shared presets: a ruff config without `extend = ".webbpulse/ruff.toml"` or setting `select`; a pyright config without `"extends": ".webbpulse/pyrightconfig.json"` or with `typeCheckingMode` below `standard`; a vendored `.webbpulse/` preset that differs byte for byte from webbpulse-python's at the `[presets] python` version; an `eslint.config.*` that imports neither `@webbpulse/eslint-config` nor `@webbpulse/eslint-config/react`; a type-checking tsconfig that reaches none of `@webbpulse/tsconfig/{base,library,vite-app,node}.json` or sets `strict`, `noUncheckedIndexedAccess`, `noImplicitOverride` or `noFallthroughCasesInSwitch` to `false`; a `package.json` script running ESLint without `--max-warnings 0`; a `.tflint.hcl` disabling a rule or plugin `templates/tflint.hcl` enables, or setting `disabled_by_default`. A ruff ignore, pyright `report*` downgrade or ESLint rule turned off beyond the preset is also a finding, naming the rule so one exception can allow exactly it |
 | `shellcheck` | tree | any shellcheck diagnostic, at every severity, in a tracked `*.sh` or `*.bash` file or a file with a shell shebang |
-| `allowlist` | tree | an exception that is malformed, names no ticket, expires more than 90 days out or has expired, and a malformed `[presets]` or `[license]` table |
+| `allowlist` | tree | an exception that is malformed, names no ticket, expires more than 90 days out or has expired, a malformed `[presets]` or `[license]` table, and a `[markdown]` table whose `decision` is not a ticket key or whose `content` entry is a glob, the root, `.github` or `.claude` or under them, or not a tracked directory |
 
 The pull request rules read the `pull_request` event and compare its head with the merge
 base of its base branch; on any other event only the tree rules run. Inside Actions each
@@ -2994,6 +2994,10 @@ python = "0.126.0"
 [license]
 header = "Copyright WebbPulse.\nSPDX-License-Identifier: MIT"
 
+[markdown]
+content = ["content/posts"]
+decision = "PLAT-411"
+
 [[allow]]
 rule = "floor"
 path = "pyproject.toml"
@@ -3008,7 +3012,11 @@ a ruff or pyright config exists. `[license] header` declares the comment lines a
 open with. Each `[[allow]]` entry excuses one rule on a path glob, optionally only for
 findings whose message contains `contains`, until `expires`, which is at most 90 days out.
 `pr-title` and `ai-attribution` cannot be excused. An entry that allows nothing is
-reported as a warning so it can be deleted.
+reported as a warning so it can be deleted. `[markdown] content` lists exact tracked
+directories whose `*.md` files, at any depth, are product content rather than repository
+documents, such as blog posts the product serves; `decision` names the ticket that
+decided it. The table has no expiry, and no directory in it applies while `decision` is
+not a ticket key.
 
 ### Fixtures
 

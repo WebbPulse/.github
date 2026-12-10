@@ -1,0 +1,11 @@
+description = "A [markdown] table of exact tracked directories and a decision ticket is valid, and never expires."
+expect = []
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = ["content/posts", "apps/portfolio/content"]
+decision = "PLAT-411"
+'''
+"content/posts/hello.md" = "post\n"
+"apps/portfolio/content/about.md" = "about\n"

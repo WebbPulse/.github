@@ -1,0 +1,15 @@
+description = "A content directory must exist in the tracked tree; the valid entries still apply."
+expect = [
+  ".github/standards.toml:1: allowlist",
+]
+expect_messages = [
+  "`[markdown] content` entry `content/missing` is not a tracked directory",
+]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = ["content/posts", "content/missing"]
+decision = "PLAT-411"
+'''
+"content/posts/hello.md" = "post\n"

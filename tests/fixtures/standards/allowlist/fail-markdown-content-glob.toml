@@ -1,0 +1,18 @@
+description = "A content entry with glob characters is rejected and exempts nothing."
+expect = [
+  ".github/standards.toml:1: allowlist",
+  ".github/standards.toml:1: allowlist",
+  "content/posts/hello.md:1: markdown",
+]
+expect_messages = [
+  "`[markdown] content` entry `content/*` must be an exact directory, not a glob",
+  "`[markdown] content` entry `content/post?` must be an exact directory, not a glob",
+]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = ["content/*", "content/post?"]
+decision = "PLAT-411"
+'''
+"content/posts/hello.md" = "post\n"

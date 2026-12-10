@@ -1,0 +1,13 @@
+description = "A [markdown] table without a decision ticket is rejected and exempts nothing."
+expect = [
+  ".github/standards.toml:1: allowlist",
+  "content/posts/hello.md:1: markdown",
+]
+expect_messages = ["`[markdown] decision` must name the ticket"]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = ["content/posts"]
+'''
+"content/posts/hello.md" = "post\n"
