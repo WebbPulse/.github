@@ -183,6 +183,14 @@ on:
         type: boolean
         required: false
         default: true
+      read-only:
+        description: >-
+          Run the suite read only. Sets E2E_READ_ONLY, so the plugin skips every signed-in and
+          mutating test and needs no E2E_USER_EMAIL or E2E_USER_PASSWORD. For products with no
+          sign-in. Default false keeps E2E_READ_ONLY=false.
+        type: boolean
+        required: false
+        default: false
       check-name:
         description: "Name of the published check run."
         type: string
@@ -241,7 +249,7 @@ jobs:
       E2E_AWS_REGION: ${{ inputs.aws-region }}
       E2E_BROWSER: ${{ inputs.browser }}
       E2E_HEADLESS: ${{ inputs.headless }}
-      E2E_READ_ONLY: "false"
+      E2E_READ_ONLY: ${{ inputs.read-only }}
       E2E_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
       AWS_REGION: ${{ inputs.aws-region }}
       TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

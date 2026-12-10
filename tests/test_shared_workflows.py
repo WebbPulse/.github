@@ -284,6 +284,45 @@ def test_floci_image_wants_a_digest_and_warns_on_a_bare_tag(
         assert annotation in result.stdout
 
 
+
+def e2e_local_workflow() -> dict[str, object]:
+    """Return e2e-local.yml parsed.
+
+    Returns:
+        The parsed workflow.
+    """
+    return parse((WORKFLOWS / "e2e-local.yml").read_text(encoding="utf-8"))
+
+
+def test_e2e_local_read_only_input_defaults_off() -> None:
+    """Callers that never pass read-only keep the suite signed in."""
+    triggers = e2e_local_workflow()[True]
+    assert isinstance(triggers, dict)
+    workflow_call = triggers["workflow_call"]
+    assert isinstance(workflow_call, dict)
+    inputs = workflow_call["inputs"]
+    assert isinstance(inputs, dict)
+    read_only = inputs["read-only"]
+    assert isinstance(read_only, dict)
+    assert read_only["type"] == "boolean"
+    assert read_only["required"] is False
+    assert read_only["default"] is False
+
+
+def test_e2e_local_read_only_input_drives_e2e_read_only() -> None:
+    """E2E_READ_ONLY follows the input and no step overrides it."""
+    jobs = e2e_local_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    job = jobs["e2e-local"]
+    assert isinstance(job, dict)
+    job_env = job["env"]
+    assert isinstance(job_env, dict)
+    assert job_env["E2E_READ_ONLY"] == "${{ inputs.read-only }}"
+    for step in load_steps(job):
+        step_env = step.get("env") or {}
+        assert isinstance(step_env, dict)
+        assert "E2E_READ_ONLY" not in step_env, step.get("name")
+
 CODEARTIFACT_CI_WORKFLOWS = ("python-ci.yml", "typescript-ci.yml", "e2e-local.yml")
 CI_ROLE = "arn:aws:iam::111111111111:role/product-ci"
 READ_ROLE = "arn:aws:iam::222222222222:role/github-ci-codeartifact-read"
