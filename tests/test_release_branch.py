@@ -1,0 +1,612 @@
+"""Behaviour of release-branch.yml: picking the commit and opening the pinned release."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "release-branch.yml"
+REPO = "WebbPulse/Example"
+SHA = "c" * 40
+OLDER = "b" * 40
+OLDEST = "a" * 40
+CHECKS = "GET repos/WebbPulse/Example/commits/{sha}/check-runs"
+STAGING_COMPARE = "GET repos/WebbPulse/Example/compare/staging...{sha}"
+MAIN_COMPARE = "GET repos/WebbPulse/Example/compare/main...{sha}"
+COMMITS = "GET repos/WebbPulse/Example/commits?sha=staging"
+PULLS = "GET repos/WebbPulse/Example/pulls?state=open&base=main"
+
+GH_STUB = """\
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+url = args[1]
+method = "GET"
+payload = None
+if "--method" in args:
+    method = args[args.index("--method") + 1]
+if "--input" in args:
+    with open(args[args.index("--input") + 1], encoding="utf-8") as handle:
+        payload = json.load(handle)
+key = method + " " + url
+with open(os.environ["GH_FIXTURE"], encoding="utf-8") as handle:
+    fixture = json.load(handle)
+with open(os.environ["GH_STATE"], encoding="utf-8") as handle:
+    state = json.load(handle)
+state["calls"].append({"key": key, "payload": payload})
+with open(os.environ["GH_STATE"], "w", encoding="utf-8") as handle:
+    json.dump(state, handle)
+matches = [prefix for prefix in fixture if key.startswith(prefix)]
+if not matches:
+    sys.stderr.write("HTTP 404: " + url + "\\n")
+    sys.exit(1)
+sys.stdout.write(json.dumps(fixture[max(matches, key=len)]))
+"""
+
+
+def step(step_id: str) -> dict[str, object]:
+    """Return one step of the release job.
+
+    Args:
+        step_id: The step's id.
+
+    Returns:
+        The step mapping.
+    """
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = document["jobs"]["release"]["steps"]
+    return next(entry for entry in steps if entry.get("id") == step_id)
+
+
+def check_run(
+    conclusion: str | None,
+    *,
+    started: str = "2026-12-09T10:00:00Z",
+    run_id: int = 1,
+    app: str = "github-actions",
+) -> dict[str, object]:
+    """Build one check run as the check runs API returns it.
+
+    Args:
+        conclusion: The conclusion, or None for a run still in progress.
+        started: When the run started.
+        run_id: The check run id, the tie breaker within one second.
+        app: The publishing app's slug.
+
+    Returns:
+        The check run mapping.
+    """
+    return {
+        "id": run_id,
+        "status": "completed" if conclusion else "in_progress",
+        "conclusion": conclusion,
+        "started_at": started,
+        "app": {"slug": app},
+    }
+
+
+def checks(*runs: dict[str, object]) -> dict[str, object]:
+    """Wrap check runs in a listing.
+
+    Args:
+        *runs: The check runs.
+
+    Returns:
+        The listing body.
+    """
+    return {"total_count": len(runs), "check_runs": list(runs)}
+
+
+def pull(number: int, ref: str, sha: str, repo: str = REPO) -> dict[str, object]:
+    """Build one open pull request as the pulls API returns it.
+
+    Args:
+        number: The pull request number.
+        ref: The head branch.
+        sha: The head commit.
+        repo: The head repository's full name.
+
+    Returns:
+        The pull request mapping.
+    """
+    return {
+        "number": number,
+        "head": {"ref": ref, "sha": sha, "repo": {"full_name": repo}},
+    }
+
+
+@dataclass
+class Result:
+    """A finished step script and what it did.
+
+    Attributes:
+        process: The finished bash process.
+        outputs: The step outputs it wrote.
+        calls: Each API request as `METHOD path` with its JSON payload.
+    """
+
+    process: subprocess.CompletedProcess[str]
+    outputs: dict[str, str]
+    calls: list[dict[str, object]]
+
+    @property
+    def log(self) -> str:
+        """Return stdout and stderr together.
+
+        Returns:
+            The combined output.
+        """
+        return self.process.stdout + self.process.stderr
+
+    def requested(self) -> list[str]:
+        """Return the requested API keys in order.
+
+        Returns:
+            One `METHOD path` entry per request.
+        """
+        return [str(call["key"]) for call in self.calls]
+
+
+def run_step(
+    tmp_path: Path, step_id: str, fixture: dict[str, object], **env: str
+) -> Result:
+    """Run one step's script with a stubbed gh.
+
+    Args:
+        tmp_path: A scratch directory.
+        step_id: Which step to run.
+        fixture: `METHOD path` prefixes mapped to the body served; the longest prefix wins.
+        **env: Step environment variables.
+
+    Returns:
+        The finished step.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    script = tools / "gh.py"
+    script.write_text(GH_STUB, encoding="utf-8")
+    wrapper = tools / "gh"
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8"
+    )
+    wrapper.chmod(0o755)
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"calls": []}), encoding="utf-8")
+    output = tmp_path / "output"
+    output.write_text("", encoding="utf-8")
+
+    run = step(step_id)["run"]
+    assert isinstance(run, str)
+    environment = {
+        "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+        "GH_FIXTURE": str(fixture_path),
+        "GH_STATE": str(state_path),
+        "GITHUB_OUTPUT": str(output),
+        "REPOSITORY": REPO,
+        "STAGING_BRANCH": "staging",
+        "PRODUCTION_BRANCH": "main",
+        "CHECK_NAME": "e2e (staging)",
+        **env,
+    }
+    process = subprocess.run(
+        ["bash", "-c", run],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    outputs: dict[str, str] = {}
+    for line in output.read_text(encoding="utf-8").splitlines():
+        name, _, value = line.partition("=")
+        outputs[name] = value
+    calls = json.loads(state_path.read_text(encoding="utf-8"))["calls"]
+    return Result(process, outputs, calls)
+
+
+def resolve(tmp_path: Path, fixture: dict[str, object], **env: str) -> Result:
+    """Run the resolve step with the workflow's defaults.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: The API responses.
+        **env: Overrides of the step environment.
+
+    Returns:
+        The finished step.
+    """
+    defaults = {
+        "INPUT_SHA": "",
+        "CHECK_APP": "github-actions",
+        "SEARCH_DEPTH": "30",
+        "SUPERSEDE": "false",
+    }
+    return run_step(tmp_path, "resolve", fixture, **(defaults | env))
+
+
+def green(
+    sha: str = SHA, *, ahead: int = 3, pulls: list[object] | None = None
+) -> dict[str, object]:
+    """Build the responses for a staging commit that passed and is ahead of main.
+
+    Args:
+        sha: The commit.
+        ahead: How many commits main lacks.
+        pulls: The open pull requests into main.
+
+    Returns:
+        The fixture.
+    """
+    return {
+        STAGING_COMPARE.format(sha=sha): {"status": "behind"},
+        CHECKS.format(sha=sha): checks(check_run("success")),
+        MAIN_COMPARE.format(sha=sha): {"ahead_by": ahead},
+        PULLS: pulls or [],
+    }
+
+
+def test_an_explicit_green_staging_sha_is_released(tmp_path: Path) -> None:
+    """A staging commit whose e2e passed gets a dated release branch named for its short sha."""
+    result = resolve(tmp_path, green(), INPUT_SHA=SHA)
+
+    assert result.process.returncode == 0, result.log
+    assert result.outputs["result"] == "release"
+    assert result.outputs["sha"] == SHA
+    assert re.fullmatch(r"release/\d{4}-\d{2}-\d{2}-ccccccc", result.outputs["branch"])
+    assert result.outputs["ahead"] == "3"
+    assert result.outputs["superseded"] == "[]"
+    assert result.outputs["repository-name"] == "Example"
+
+
+def test_a_sha_not_on_staging_is_refused(tmp_path: Path) -> None:
+    """A commit staging does not carry is refused before its checks are read."""
+    fixture = green() | {STAGING_COMPARE.format(sha=SHA): {"status": "diverged"}}
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA)
+
+    assert result.process.returncode == 1
+    assert "is not on staging" in result.log
+    assert not any("check-runs" in key for key in result.requested())
+
+
+def test_the_newest_check_run_decides_not_any_green_one(tmp_path: Path) -> None:
+    """An older green run does not outvote a newer failed run of the same check."""
+    fixture = green() | {
+        CHECKS.format(sha=SHA): checks(
+            check_run("success", started="2026-12-09T10:00:00Z", run_id=1),
+            check_run("failure", started="2026-12-09T11:00:00Z", run_id=2),
+        )
+    }
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA)
+
+    assert result.process.returncode == 1
+    assert "is 'failure', not success" in result.log
+
+
+def test_a_missing_check_blocks_an_explicit_sha(tmp_path: Path) -> None:
+    """A commit with no e2e run at all is not released."""
+    fixture = green() | {CHECKS.format(sha=SHA): checks()}
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA)
+
+    assert result.process.returncode == 1
+    assert "is 'missing', not success" in result.log
+
+
+@pytest.mark.parametrize("value", ["staging", "c" * 7, "C" * 40])
+def test_a_sha_that_is_not_a_full_commit_is_refused_before_any_call(
+    tmp_path: Path, value: str
+) -> None:
+    """Branch names, short shas and uppercase shas are refused without touching the API."""
+    result = resolve(tmp_path, green(), INPUT_SHA=value)
+
+    assert result.process.returncode == 1
+    assert "full 40 character" in result.log
+    assert result.calls == []
+
+
+def test_an_empty_sha_picks_the_newest_staging_commit_whose_check_passed(
+    tmp_path: Path,
+) -> None:
+    """A scheduled run skips pending commits and other apps' runs and stops at the first green one."""
+    fixture = {
+        COMMITS: [{"sha": SHA}, {"sha": OLDER}, {"sha": OLDEST}],
+        CHECKS.format(sha=SHA): checks(
+            check_run(None), check_run("success", app="someone-else", run_id=9)
+        ),
+        CHECKS.format(sha=OLDER): checks(check_run("success")),
+        CHECKS.format(sha=OLDEST): checks(check_run("success")),
+        MAIN_COMPARE.format(sha=OLDER): {"ahead_by": 2},
+        PULLS: [],
+    }
+
+    result = resolve(tmp_path, fixture)
+
+    assert result.process.returncode == 0, result.log
+    assert result.outputs["sha"] == OLDER
+    assert result.outputs["result"] == "release"
+    assert CHECKS.format(sha=OLDEST) not in result.requested()
+
+
+def test_an_empty_sha_fails_when_no_recent_commit_passed(tmp_path: Path) -> None:
+    """A scheduled run with no green commit in range fails loudly."""
+    fixture = {
+        COMMITS: [{"sha": SHA}],
+        CHECKS.format(sha=SHA): checks(check_run("failure")),
+    }
+
+    result = resolve(tmp_path, fixture)
+
+    assert result.process.returncode == 1
+    assert "nothing safe to release" in result.log
+
+
+def test_a_commit_main_already_has_is_nothing_to_release(tmp_path: Path) -> None:
+    """A commit main already contains ends the run without opening anything."""
+    result = resolve(tmp_path, green(ahead=0), INPUT_SHA=SHA)
+
+    assert result.process.returncode == 0, result.log
+    assert result.outputs["result"] == "nothing-to-release"
+    assert PULLS not in result.requested()
+
+
+def test_an_open_release_is_left_alone_by_default(tmp_path: Path) -> None:
+    """An open release keeps validating its pinned commit; a new run reports it instead."""
+    fixture = green(pulls=[pull(41, "release/2026-12-08-bbbbbbb", OLDER)])
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA)
+
+    assert result.process.returncode == 0, result.log
+    assert result.outputs["result"] == "existing"
+    assert result.outputs["pull-request"] == "41"
+    assert result.outputs["branch"] == "release/2026-12-08-bbbbbbb"
+
+
+def test_supersede_replaces_an_open_release_for_an_older_commit(tmp_path: Path) -> None:
+    """Supersede marks the older release for closing and ignores non-release pull requests."""
+    fixture = green(
+        pulls=[
+            pull(41, "release/2026-12-08-bbbbbbb", OLDER),
+            pull(42, "tw/feature", OLDEST),
+        ]
+    )
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA, SUPERSEDE="true")
+
+    assert result.process.returncode == 0, result.log
+    assert result.outputs["result"] == "release"
+    assert json.loads(result.outputs["superseded"]) == [
+        {"number": 41, "ref": "release/2026-12-08-bbbbbbb", "sha": OLDER}
+    ]
+
+
+def test_supersede_keeps_an_open_release_of_the_same_commit(tmp_path: Path) -> None:
+    """Supersede never closes a release of the very commit it would open."""
+    fixture = green(pulls=[pull(41, "release/2026-12-09-ccccccc", SHA)])
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA, SUPERSEDE="true")
+
+    assert result.outputs["result"] == "existing"
+    assert result.outputs["pull-request"] == "41"
+
+
+def test_a_release_branch_from_a_fork_is_not_treated_as_a_release(
+    tmp_path: Path,
+) -> None:
+    """A fork's release/* head is neither reported nor closed."""
+    fixture = green(
+        pulls=[pull(41, "release/2026-12-08-bbbbbbb", OLDER, repo="someone/Example")]
+    )
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA)
+
+    assert result.outputs["result"] == "release"
+    assert result.outputs["superseded"] == "[]"
+
+
+def test_an_open_staging_pull_request_is_warned_about(tmp_path: Path) -> None:
+    """A leftover staging to main pull request draws a warning."""
+    fixture = green(pulls=[pull(1018, "staging", SHA)])
+
+    result = resolve(tmp_path, fixture, INPUT_SHA=SHA)
+
+    assert result.outputs["result"] == "release"
+    assert "::warning::A staging to main pull request is still open" in result.log
+
+
+def open_fixture(**extra: object) -> dict[str, object]:
+    """Build the responses the open step reads and writes.
+
+    Args:
+        **extra: Responses to add, keyed by `METHOD path` prefix.
+
+    Returns:
+        The fixture.
+    """
+    return {
+        "POST repos/WebbPulse/Example/git/refs": {
+            "ref": "refs/heads/release/2026-12-09-ccccccc"
+        },
+        MAIN_COMPARE.format(sha=SHA): {
+            "ahead_by": 2,
+            "commits": [
+                {"sha": OLDER, "commit": {"message": "STUP-1: Older change\n\nBody"}},
+                {"sha": SHA, "commit": {"message": "STUP-2: Newer change"}},
+            ],
+        },
+        "POST repos/WebbPulse/Example/pulls": {
+            "number": 50,
+            "html_url": "https://github.com/WebbPulse/Example/pull/50",
+        },
+        "POST repos/WebbPulse/Example/issues/": {},
+        "PATCH repos/WebbPulse/Example/pulls/": {},
+        "DELETE repos/WebbPulse/Example/git/refs/heads/": {},
+        **extra,
+    }
+
+
+def open_release(tmp_path: Path, fixture: dict[str, object], **env: str) -> Result:
+    """Run the open step for the commit SHA on a fresh branch.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: The API responses.
+        **env: Overrides of the step environment.
+
+    Returns:
+        The finished step.
+    """
+    defaults = {
+        "SHA": SHA,
+        "BRANCH": "release/2026-12-09-ccccccc",
+        "AHEAD": "2",
+        "RELEASE_DATE": "2026-12-09",
+        "SUPERSEDED": "[]",
+        "INPUT_TITLE": "",
+        "RUN_URL": "https://github.com/WebbPulse/Example/actions/runs/1",
+    }
+    return run_step(tmp_path, "open", fixture, **(defaults | env))
+
+
+def test_open_pins_a_branch_at_the_sha_and_opens_the_pull_request(
+    tmp_path: Path,
+) -> None:
+    """The branch is created at the sha and the pull request lists commits newest first."""
+    result = open_release(tmp_path, open_fixture())
+
+    assert result.process.returncode == 0, result.log
+    ref = next(
+        call
+        for call in result.calls
+        if call["key"] == "POST repos/WebbPulse/Example/git/refs"
+    )
+    assert ref["payload"] == {
+        "ref": "refs/heads/release/2026-12-09-ccccccc",
+        "sha": SHA,
+    }
+    created = next(
+        call
+        for call in result.calls
+        if call["key"] == "POST repos/WebbPulse/Example/pulls"
+    )
+    payload = created["payload"]
+    assert isinstance(payload, dict)
+    assert payload["head"] == "release/2026-12-09-ccccccc"
+    assert payload["base"] == "main"
+    assert payload["title"] == "Release 2026-12-09 at ccccccc"
+    assert payload["body"].index("ccccccc STUP-2: Newer change") < payload[
+        "body"
+    ].index("bbbbbbb STUP-1: Older change")
+    assert "merge commit" in payload["body"]
+    assert result.outputs == {
+        "result": "opened",
+        "branch": "release/2026-12-09-ccccccc",
+        "pull-request": "50",
+    }
+
+
+def test_open_uses_the_caller_title(tmp_path: Path) -> None:
+    """A caller title replaces the default."""
+    result = open_release(
+        tmp_path, open_fixture(), INPUT_TITLE="Release 2026-12-09: attachments"
+    )
+
+    created = next(
+        call
+        for call in result.calls
+        if call["key"] == "POST repos/WebbPulse/Example/pulls"
+    )
+    assert created["payload"]["title"] == "Release 2026-12-09: attachments"
+
+
+def test_open_reuses_a_branch_already_at_the_sha(tmp_path: Path) -> None:
+    """A rerun reuses a branch that already points at the sha."""
+    fixture = open_fixture(
+        **{"GET repos/WebbPulse/Example/git/ref/heads/": {"object": {"sha": SHA}}}
+    )
+
+    result = open_release(tmp_path, fixture)
+
+    assert result.process.returncode == 0, result.log
+    assert "POST repos/WebbPulse/Example/git/refs" not in result.requested()
+    assert result.outputs["pull-request"] == "50"
+
+
+def test_open_refuses_to_move_a_release_branch(tmp_path: Path) -> None:
+    """A release branch at another commit is never moved or reused."""
+    fixture = open_fixture(
+        **{"GET repos/WebbPulse/Example/git/ref/heads/": {"object": {"sha": OLDER}}}
+    )
+
+    result = open_release(tmp_path, fixture)
+
+    assert result.process.returncode == 1
+    assert "A release branch never moves" in result.log
+    assert not any(key.startswith("POST") for key in result.requested())
+
+
+def test_open_closes_and_deletes_the_superseded_release(tmp_path: Path) -> None:
+    """The superseded release is closed with a pointer and its branch deleted after the new one opens."""
+    superseded = json.dumps(
+        [{"number": 41, "ref": "release/2026-12-08-bbbbbbb", "sha": OLDER}]
+    )
+
+    result = open_release(tmp_path, open_fixture(), SUPERSEDED=superseded)
+
+    assert result.process.returncode == 0, result.log
+    keys = result.requested()
+    assert keys.index("POST repos/WebbPulse/Example/pulls") < keys.index(
+        "PATCH repos/WebbPulse/Example/pulls/41"
+    )
+    assert "POST repos/WebbPulse/Example/issues/41/comments" in keys
+    assert (
+        "DELETE repos/WebbPulse/Example/git/refs/heads/release/2026-12-08-bbbbbbb"
+        in keys
+    )
+    closed = next(
+        call
+        for call in result.calls
+        if call["key"] == "PATCH repos/WebbPulse/Example/pulls/41"
+    )
+    assert closed["payload"] == {"state": "closed"}
+
+
+def test_the_interface_is_callable_from_a_schedule() -> None:
+    """Only the App client id and key are required, so a schedule can call it with no sha."""
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    call = document[True]["workflow_call"]
+    required = sorted(
+        name for name, spec in call["inputs"].items() if spec.get("required")
+    )
+    assert required == ["app-client-id"]
+    assert call["inputs"]["sha"]["default"] == ""
+    assert call["secrets"]["app-private-key"]["required"] is True
+
+
+def test_the_job_reads_with_the_default_token_and_writes_only_with_the_app() -> None:
+    """The default token only reads; every write goes through the scoped App token."""
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    job = document["jobs"]["release"]
+    assert job["permissions"] == {
+        "contents": "read",
+        "checks": "read",
+        "pull-requests": "read",
+    }
+    token = step("token")
+    assert re.fullmatch(r"actions/create-github-app-token@[0-9a-f]{40}", token["uses"])
+    assert token["with"]["permission-contents"] == "write"
+    assert token["with"]["permission-pull-requests"] == "write"
+    assert step("open")["env"]["GH_TOKEN"] == "${{ steps.token.outputs.token }}"

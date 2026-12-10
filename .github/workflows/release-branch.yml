@@ -1,0 +1,287 @@
+name: Release branch
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: >-
+          Full 40 character staging commit to release. Empty picks the newest commit on the
+          staging branch whose check-name passed, which is what a schedule wants.
+        type: string
+        required: false
+        default: ""
+      app-client-id:
+        description: >-
+          Client id of the GitHub App that creates the release branch and opens the pull
+          request. Its installation needs Contents and Pull requests write on the caller.
+        type: string
+        required: true
+      staging-branch:
+        description: "Branch the release is cut from. The sha must be on it."
+        type: string
+        required: false
+        default: "staging"
+      production-branch:
+        description: "Branch the release pull request targets."
+        type: string
+        required: false
+        default: "main"
+      check-name:
+        description: "Check run that must have passed on the commit before it is released."
+        type: string
+        required: false
+        default: "e2e (staging)"
+      check-app:
+        description: "Slug of the app that publishes check-name. Runs from any other app do not count."
+        type: string
+        required: false
+        default: "github-actions"
+      search-depth:
+        description: "How many staging commits, newest first, to search when sha is empty. 1 to 100."
+        type: number
+        required: false
+        default: 30
+      title:
+        description: "Pull request title. Empty means `Release <YYYY-MM-DD> at <sha7>`."
+        type: string
+        required: false
+        default: ""
+      supersede:
+        description: >-
+          Close an open release/* pull request for an older commit and replace it. Off, an open
+          one is left alone and reported as `existing`.
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      app-private-key:
+        description: "Private key of the GitHub App named by app-client-id."
+        required: true
+    outputs:
+      result:
+        description: "One of `opened`, `existing`, `nothing-to-release`."
+        value: ${{ jobs.release.outputs.result }}
+      sha:
+        description: "The commit released, or considered for release."
+        value: ${{ jobs.release.outputs.sha }}
+      branch:
+        description: "The release/* branch, when one was opened or already open."
+        value: ${{ jobs.release.outputs.branch }}
+      pull-request:
+        description: "Number of the release pull request opened or already open."
+        value: ${{ jobs.release.outputs.pull-request }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('release-branch-{0}', github.repository) }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Cut the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    outputs:
+      result: ${{ steps.open.outputs.result || steps.resolve.outputs.result }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      branch: ${{ steps.open.outputs.branch || steps.resolve.outputs.branch }}
+      pull-request: ${{ steps.open.outputs.pull-request || steps.resolve.outputs.pull-request }}
+    steps:
+      - name: Pick and verify the commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_SHA: ${{ inputs.sha }}
+          STAGING_BRANCH: ${{ inputs.staging-branch }}
+          PRODUCTION_BRANCH: ${{ inputs.production-branch }}
+          CHECK_NAME: ${{ inputs.check-name }}
+          CHECK_APP: ${{ inputs.check-app }}
+          SEARCH_DEPTH: ${{ inputs.search-depth }}
+          SUPERSEDE: ${{ inputs.supersede }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$SEARCH_DEPTH" =~ ^[0-9]+$ ]] || [ "$SEARCH_DEPTH" -lt 1 ] || [ "$SEARCH_DEPTH" -gt 100 ]; then
+            echo "::error::search-depth must be a whole number from 1 to 100, got '${SEARCH_DEPTH}'."
+            exit 1
+          fi
+          if [ -n "$INPUT_SHA" ] && ! [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a full 40 character lowercase commit sha, got '${INPUT_SHA}'. A release pins one commit, and a branch or short sha can move or be ambiguous."
+            exit 1
+          fi
+
+          ENCODED_CHECK=$(jq -rn --arg value "$CHECK_NAME" '$value | @uri')
+
+          check_state() {
+            gh api "repos/${REPOSITORY}/commits/$1/check-runs?check_name=${ENCODED_CHECK}&filter=all&per_page=100" \
+              | jq -r --arg app "$CHECK_APP" '[.check_runs[] | select(.app.slug == $app)] | sort_by(.started_at, .id) | last // empty | if .status == "completed" then .conclusion else .status end'
+          }
+
+          if [ -n "$INPUT_SHA" ]; then
+            RELATION=$(gh api "repos/${REPOSITORY}/compare/${STAGING_BRANCH}...${INPUT_SHA}" | jq -r '.status')
+            if [ "$RELATION" != "behind" ] && [ "$RELATION" != "identical" ]; then
+              echo "::error::${INPUT_SHA} is not on ${STAGING_BRANCH} (compare status '${RELATION}'). A release only ships commits ${STAGING_BRANCH} already carries."
+              exit 1
+            fi
+            STATE=$(check_state "$INPUT_SHA")
+            if [ "$STATE" != "success" ]; then
+              echo "::error::${CHECK_NAME} on ${INPUT_SHA} is '${STATE:-missing}', not success. Release a commit whose ${CHECK_NAME} passed, or leave sha empty to pick the newest one."
+              exit 1
+            fi
+            SHA=$INPUT_SHA
+          else
+            mapfile -t CANDIDATES < <(gh api "repos/${REPOSITORY}/commits?sha=${STAGING_BRANCH}&per_page=${SEARCH_DEPTH}" | jq -r '.[].sha')
+            SHA=""
+            for CANDIDATE in "${CANDIDATES[@]}"; do
+              STATE=$(check_state "$CANDIDATE")
+              echo "${CANDIDATE}: ${CHECK_NAME} is ${STATE:-missing}."
+              if [ "$STATE" = "success" ]; then
+                SHA=$CANDIDATE
+                break
+              fi
+            done
+            if [ -z "$SHA" ]; then
+              echo "::error::None of the newest ${#CANDIDATES[@]} commits on ${STAGING_BRANCH} has a passing ${CHECK_NAME}, so there is nothing safe to release."
+              exit 1
+            fi
+          fi
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+          AHEAD=$(gh api "repos/${REPOSITORY}/compare/${PRODUCTION_BRANCH}...${SHA}" | jq -r '.ahead_by')
+          if [ "$AHEAD" -eq 0 ]; then
+            echo "${PRODUCTION_BRANCH} already contains ${SHA}, so there is nothing to release."
+            echo "result=nothing-to-release" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          PULLS=$(gh api "repos/${REPOSITORY}/pulls?state=open&base=${PRODUCTION_BRANCH}&per_page=100")
+          if jq -e --arg head "$STAGING_BRANCH" 'any(.[]; .head.ref == $head)' <<<"$PULLS" >/dev/null; then
+            echo "::warning::A ${STAGING_BRANCH} to ${PRODUCTION_BRANCH} pull request is still open. Close it: releases now come from a pinned release/* branch, and merging both would ship commits nobody validated together."
+          fi
+          OPEN=$(jq -c --arg repo "$REPOSITORY" '[.[] | select(.head.ref | startswith("release/")) | select(.head.repo.full_name == $repo) | {number, ref: .head.ref, sha: .head.sha}]' <<<"$PULLS")
+
+          SAME=$(jq -r --arg sha "$SHA" '[.[] | select(.sha == $sha)] | first // empty | "\(.number) \(.ref)"' <<<"$OPEN")
+          if [ -z "$SAME" ] && [ "$OPEN" != "[]" ] && [ "$SUPERSEDE" != "true" ]; then
+            SAME=$(jq -r 'first | "\(.number) \(.ref)"' <<<"$OPEN")
+          fi
+          if [ -n "$SAME" ]; then
+            read -r NUMBER REF <<<"$SAME"
+            echo "Release pull request #${NUMBER} (${REF}) is already open and keeps its pinned commit. Pass supersede to replace it."
+            {
+              echo "result=existing"
+              echo "pull-request=${NUMBER}"
+              echo "branch=${REF}"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          SHORT=${SHA:0:7}
+          {
+            echo "result=release"
+            echo "ahead=${AHEAD}"
+            echo "date=$(date -u +%Y-%m-%d)"
+            echo "branch=release/$(date -u +%Y-%m-%d)-${SHORT}"
+            echo "superseded=${OPEN}"
+            echo "repository-name=${REPOSITORY#*/}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Mint the release token
+        id: token
+        if: steps.resolve.outputs.result == 'release'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ steps.resolve.outputs.repository-name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Create the branch and open the pull request
+        id: open
+        if: steps.resolve.outputs.result == 'release'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+          BRANCH: ${{ steps.resolve.outputs.branch }}
+          AHEAD: ${{ steps.resolve.outputs.ahead }}
+          RELEASE_DATE: ${{ steps.resolve.outputs.date }}
+          SUPERSEDED: ${{ steps.resolve.outputs.superseded }}
+          STAGING_BRANCH: ${{ inputs.staging-branch }}
+          PRODUCTION_BRANCH: ${{ inputs.production-branch }}
+          CHECK_NAME: ${{ inputs.check-name }}
+          INPUT_TITLE: ${{ inputs.title }}
+          RUN_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+        run: |
+          set -euo pipefail
+
+          WORK=$(mktemp -d)
+
+          EXISTING=$(gh api "repos/${REPOSITORY}/git/ref/heads/${BRANCH}" 2>/dev/null | jq -r '.object.sha' || true)
+          if [ -z "$EXISTING" ]; then
+            jq -n --arg ref "refs/heads/${BRANCH}" --arg sha "$SHA" '{ref: $ref, sha: $sha}' > "${WORK}/ref.json"
+            gh api "repos/${REPOSITORY}/git/refs" --method POST --input "${WORK}/ref.json" >/dev/null
+            echo "Created ${BRANCH} at ${SHA}."
+          elif [ "$EXISTING" != "$SHA" ]; then
+            echo "::error::${BRANCH} already exists at ${EXISTING}, not ${SHA}. A release branch never moves; delete it or release another commit."
+            exit 1
+          else
+            echo "${BRANCH} already points at ${SHA}; reusing it."
+          fi
+
+          COMMITS=$(gh api "repos/${REPOSITORY}/compare/${PRODUCTION_BRANCH}...${SHA}" \
+            | jq -r '.commits | reverse | .[] | "- \(.sha[0:7]) \(.commit.message | split("\n") | first)"')
+          LISTED=$(grep -c '^- ' <<<"$COMMITS" || true)
+
+          {
+            echo "Releases \`${SHA}\` from \`${STAGING_BRANCH}\`, cut by the [release branch workflow](${RUN_URL})."
+            echo ""
+            echo "\`${CHECK_NAME}\` passed on this exact commit. The head, \`${BRANCH}\`, is pinned to it, so merges to \`${STAGING_BRANCH}\` after it do not move this pull request or restart its checks."
+            echo ""
+            echo "Merge it as a merge commit, never a squash, so \`${PRODUCTION_BRANCH}\` only ever gains \`${STAGING_BRANCH}\` ancestors and the next release has no conflicts."
+            echo ""
+            echo "## Commits (${AHEAD})"
+            echo ""
+            echo "$COMMITS"
+            if [ "$LISTED" -lt "$AHEAD" ]; then
+              echo ""
+              echo "Only the oldest ${LISTED} are listed; the compare API returns at most that many."
+            fi
+          } > "${WORK}/body.md"
+
+          TITLE=${INPUT_TITLE:-"Release ${RELEASE_DATE} at ${SHA:0:7}"}
+          jq -n --arg title "$TITLE" --arg head "$BRANCH" --arg base "$PRODUCTION_BRANCH" --rawfile body "${WORK}/body.md" \
+            '{title: $title, head: $head, base: $base, body: $body, maintainer_can_modify: false}' > "${WORK}/pull.json"
+          CREATED=$(gh api "repos/${REPOSITORY}/pulls" --method POST --input "${WORK}/pull.json")
+          NUMBER=$(jq -r '.number' <<<"$CREATED")
+          URL=$(jq -r '.html_url' <<<"$CREATED")
+          echo "Opened #${NUMBER}: ${URL}"
+
+          while read -r OLD_NUMBER OLD_REF; do
+            [ -n "$OLD_NUMBER" ] || continue
+            jq -n --arg body "Superseded by #${NUMBER}, which releases \`${SHA}\`." '{body: $body}' > "${WORK}/comment.json"
+            gh api "repos/${REPOSITORY}/issues/${OLD_NUMBER}/comments" --method POST --input "${WORK}/comment.json" >/dev/null
+            jq -n '{state: "closed"}' > "${WORK}/close.json"
+            gh api "repos/${REPOSITORY}/pulls/${OLD_NUMBER}" --method PATCH --input "${WORK}/close.json" >/dev/null
+            gh api "repos/${REPOSITORY}/git/refs/heads/${OLD_REF}" --method DELETE >/dev/null
+            echo "Closed #${OLD_NUMBER} and deleted ${OLD_REF}."
+          done < <(jq -r '.[] | "\(.number) \(.ref)"' <<<"$SUPERSEDED")
+
+          {
+            echo "result=opened"
+            echo "branch=${BRANCH}"
+            echo "pull-request=${NUMBER}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Release pull request"
+            echo ""
+            echo "[#${NUMBER}](${URL}) releases \`${SHA}\` (${AHEAD} commits) from \`${BRANCH}\`."
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

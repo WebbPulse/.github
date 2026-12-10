@@ -2848,6 +2848,131 @@ is announced, and do not add the entry. Once PLAT-182 ships, this is the entry t
 
 ---
 
+## `release-branch.yml`
+
+Cuts a production release from one fixed staging commit. It takes a staging sha whose
+`e2e (staging)` passed, creates `release/<YYYY-MM-DD>-<sha7>` at that sha, and opens the
+`release/* → main` pull request. Merge that pull request as a **merge commit**.
+
+### Why releases come from a branch, not from `staging`
+
+A `staging → main` pull request has `staging` as its head, so every merge into staging
+moves it. Each move restarts the checks and the wait on `e2e (staging)`, and on a busy
+product the release never settles: Standupless #1018 sat for 17 hours with 44 commits
+behind it. A `release/*` branch is created once at a commit that already passed and never
+moves, so what the pull request validates is exactly what ships. Staging keeps taking
+feature merges the whole time.
+
+Nothing is merged back. Main only ever gains commits that are already ancestors of
+staging, and the merge commit makes the released sha an ancestor of main, so the next
+release from a later staging sha merges cleanly. That is the same property the merge
+commit rule protects for `staging → main` releases, and it is why a squash is still wrong.
+
+### The flow
+
+1. The workflow picks the commit. With `sha` set it must be a full 40 character sha that
+   `staging` contains, and its newest `e2e (staging)` check run from `github-actions` must
+   be `success`; anything else fails the run. With `sha` empty it walks the newest
+   `search-depth` staging commits and takes the first whose newest `e2e (staging)` run
+   passed, skipping pending and failed ones.
+2. If main already contains the commit, it stops with `nothing-to-release`.
+3. If a `release/*` pull request into main is already open, it reports it as `existing`
+   and leaves it alone, so a release that is validating is never moved. With
+   `supersede: true` it opens the new release and then closes the older one with a
+   pointer to its replacement and deletes its branch. A release of the same sha is never
+   superseded.
+4. Otherwise it creates the branch at the sha through the GitHub App, opens the pull
+   request with the commit list, and the product's own `ci.yml` runs on it because the
+   App, unlike `GITHUB_TOKEN`, triggers workflows.
+5. `all-checks-passed` reports on the pull request; `e2e (staging)` is already on the
+   head sha from the staging deploy. Merge as a merge commit. The push to main deploys
+   production exactly as before, and `delete_branch_on_merge`, where a repository has it,
+   now deletes the throwaway release branch rather than `staging`.
+
+A still-open `staging → main` pull request draws a warning: close it once the first
+release goes out this way.
+
+### The GitHub App
+
+`GITHUB_TOKEN` cannot do this job. The organisation does not let Actions create pull
+requests, and a pull request opened by `GITHUB_TOKEN` would not trigger the product's
+`pull_request` CI anyway, so `all-checks-passed` would never report and the release would
+sit blocked. The workflow therefore mints an installation token with
+`actions/create-github-app-token`, scoped to the calling repository with Contents and
+Pull requests write and nothing else. The default token only reads: `contents`,
+`checks` and `pull-requests`, all `read`.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `sha` | string | `""` | Full staging sha to release. Empty picks the newest green one. |
+| `app-client-id` | string | required | Client id of the App that creates the branch and pull request. |
+| `staging-branch` | string | `staging` | The sha must be on it. |
+| `production-branch` | string | `main` | The pull request's base. |
+| `check-name` | string | `e2e (staging)` | Must have passed on the sha. |
+| `check-app` | string | `github-actions` | Only check runs from this app count. |
+| `search-depth` | number | `30` | Staging commits searched when `sha` is empty, 1 to 100. |
+| `title` | string | `""` | Empty means `Release <YYYY-MM-DD> at <sha7>`. |
+| `supersede` | boolean | `false` | Replace an open release of an older commit. |
+
+| Secret | Notes |
+| --- | --- |
+| `app-private-key` | The App's private key. |
+
+| Output | Values |
+| --- | --- |
+| `result` | `opened`, `existing`, `nothing-to-release` |
+| `sha` | The commit released or considered. |
+| `branch` | The `release/*` branch opened or already open. |
+| `pull-request` | Its pull request number. |
+
+### The caller
+
+Every input but the App's is optional, so the same caller serves a person releasing a
+chosen sha by hand and a schedule releasing the newest green commit.
+
+```yaml
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Staging sha to release. Empty releases the newest one whose e2e (staging) passed.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    uses: WebbPulse/.github/.github/workflows/release-branch.yml@v3
+    with:
+      sha: ${{ inputs.sha }}
+      app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+    secrets:
+      app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+```
+
+### What the repository must accept
+
+- The `main-protection` ruleset targets the base branch only, so a `release/*` head
+  needs no ruleset change. Its required checks, `all-checks-passed` and on some products
+  `e2e (staging)`, are both read from the head sha.
+- Product `ci.yml` filters `pull_request` on the base branch (`[main, staging]`), so it
+  runs for a `release/*` head. Deploy and e2e workflows filter `push` on `main` and
+  `staging`, so creating the branch deploys nothing, and the merge to main deploys as
+  before.
+- The App must be installed on the repository with Contents and Pull requests write.
+
+---
+
 ## Merging: auto-merge on green
 
 Every repository in the organisation has `allow_auto_merge` and `delete_branch_on_merge`
