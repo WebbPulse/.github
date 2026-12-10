@@ -1,0 +1,33 @@
+description = "Lockfiles a tool writes, such as .terraform.lock.hcl in any directory and pnpm-lock.yaml, are not scanned for comments."
+expect = []
+
+[event]
+title = "PLAT-1: Pin the providers"
+
+[head]
+".terraform.lock.hcl" = '''
+# This file is maintained automatically by "terraform init".
+# Manual edits may be lost in future updates.
+
+provider "registry.terraform.io/hashicorp/aws" {
+  version     = "6.0.0"
+  constraints = "~> 6.0"
+  hashes = [
+    "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  ]
+}
+'''
+"infra/prod/.terraform.lock.hcl" = '''
+# This file is maintained automatically by "terraform init".
+# Manual edits may be lost in future updates.
+
+provider "registry.terraform.io/hashicorp/aws" {
+  version = "6.0.0"
+}
+'''
+"web/pnpm-lock.yaml" = '''
+lockfileVersion: '9.0'
+# written by pnpm install
+importers:
+  .: {}
+'''
