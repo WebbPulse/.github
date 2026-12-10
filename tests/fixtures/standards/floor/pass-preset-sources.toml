@@ -1,0 +1,29 @@
+description = "The ruff and pyright presets webbpulse-python publishes are the floor, not configs that must extend it."
+expect = []
+
+[presets]
+"ruff.toml" = '''
+[lint]
+select = ["ALL"]
+ignore = ["COM812", "CPY001", "ISC001"]
+'''
+"pyrightconfig.json" = '''
+{ "typeCheckingMode": "standard" }
+'''
+
+[head]
+".github/standards.toml" = '''
+[presets]
+python = "0.126.0"
+'''
+"src/webbpulse/presets/ruff.toml" = '''
+[lint]
+select = ["ALL"]
+ignore = ["COM812", "CPY001", "ISC001"]
+
+[lint.per-file-ignores]
+"tests/*" = ["S101"]
+'''
+"src/webbpulse/presets/pyrightconfig.json" = '''
+{ "typeCheckingMode": "standard", "reportPrivateUsage": false }
+'''
