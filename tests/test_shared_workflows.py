@@ -966,6 +966,7 @@ def test_image_deploy_resolves_a_configured_target(tmp_path: Path) -> None:
 
 TOOLING_WORKFLOWS = (
     "dependency-pins.yml",
+    "python-ci.yml",
     "standards.yml",
     "terraform-lint.yml",
     "typescript-ci.yml",
