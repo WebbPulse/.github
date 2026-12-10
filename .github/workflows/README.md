@@ -1440,12 +1440,13 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `e2e-directory` | string | `e2e` | Directory pytest collects, relative to `working-directory`. |
 | `install-command` | string | `uv sync --locked --only-group e2e` | |
 | `python-version` | string | `3.13` | |
-| `pytest-args` | string | `""` | |
+| `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
 | `browser` | string | `chromium` | Playwright browser the suite drives. |
 | `timeout-minutes` | number | `90` | Minutes the suite job may run before GitHub cancels it, so a hung run never blocks the next one queued in the concurrency group. |
 | `headless` | boolean | `true` | Run the browser headless. |
 | `check-name` | string | `""` | Empty derives `e2e (<environment>)`. |
 | `legacy-route-names` | string | `""` | Comma separated, must not appear in the bundle. Empty reads `vars.E2E_LEGACY_ROUTE_NAMES`. |
+| `identity-route-keys` | string | `""` | Route keys on which the staging access gate enforces an identity token: the list the product passes to the gate module as `identity_jwt_route_keys`, as a JSON array (`jsonencode(...)`) or a comma or newline separated list of `METHOD /path` keys. Empty reads `vars.E2E_IDENTITY_ROUTE_KEYS`. Sets `E2E_IDENTITY_ROUTE_KEYS` on staging runs only; any other environment never receives it, even from its Environment variables. With it, the suite checks each gate-only route's authorizer against the operation instead of skipping `test_authorizer_matches_the_operation` (webbpulse 0.131.0 or later). Since 3.66.0 (PLAT-432). |
 | `mint-enabled` | boolean | `false` | Also turns on when the resolved KMS key id is non-empty. |
 | `kms-key-id` | string | `""` | Empty reads `vars.E2E_KMS_KEY_ID`. |
 | `issuer` | string | `""` | Empty reads `vars.E2E_ISSUER`. |
