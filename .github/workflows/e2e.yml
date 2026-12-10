@@ -195,10 +195,10 @@ on:
         required: false
         default: "codeartifact"
       runs-on:
-        description: "Runner label."
+        description: "Runner label. Defaults to ubuntu-24.04 because Playwright's install-deps cannot resolve its font packages on ubuntu-26.04."
         type: string
         required: false
-        default: "ubuntu-latest"
+        default: "ubuntu-24.04"
       terraform-workspaces:
         description: >-
           Comma separated WebbPulse Terraform plane workspace names whose runs on the deployed

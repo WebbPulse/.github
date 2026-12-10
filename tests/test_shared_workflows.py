@@ -284,7 +284,6 @@ def test_floci_image_wants_a_digest_and_warns_on_a_bare_tag(
         assert annotation in result.stdout
 
 
-
 def e2e_local_workflow() -> dict[str, object]:
     """Return e2e-local.yml parsed.
 
@@ -322,6 +321,110 @@ def test_e2e_local_read_only_input_drives_e2e_read_only() -> None:
         step_env = step.get("env") or {}
         assert isinstance(step_env, dict)
         assert "E2E_READ_ONLY" not in step_env, step.get("name")
+
+
+PLAYWRIGHT_RUNNER = "ubuntu-24.04"
+
+
+def installs_playwright_deps(job: dict[str, object]) -> bool:
+    """Say whether a job runs playwright install with its system dependencies.
+
+    Args:
+        job: One job mapping from a parsed workflow.
+
+    Returns:
+        True when any step runs playwright install --with-deps.
+    """
+    for step in load_steps(job):
+        run = step.get("run")
+        if isinstance(run, str) and "playwright install --with-deps" in run:
+            return True
+    return False
+
+
+def resolved_runner(workflow: dict[str, object], job: dict[str, object]) -> object:
+    """Resolve a job's runner label, following a runs-on input to its default.
+
+    Args:
+        workflow: The parsed workflow the job belongs to.
+        job: One job mapping from that workflow.
+
+    Returns:
+        The literal runs-on value, or the runs-on input's default when the job
+        reads it from inputs.runs-on.
+    """
+    runs_on = job.get("runs-on")
+    if runs_on != "${{ inputs.runs-on }}":
+        return runs_on
+    triggers = workflow[True]
+    assert isinstance(triggers, dict)
+    workflow_call = triggers["workflow_call"]
+    assert isinstance(workflow_call, dict)
+    inputs = workflow_call["inputs"]
+    assert isinstance(inputs, dict)
+    runs_on_input = inputs["runs-on"]
+    assert isinstance(runs_on_input, dict)
+    return runs_on_input["default"]
+
+
+def playwright_runner_problems(workflow: dict[str, object]) -> list[str]:
+    """List the jobs that install Playwright's system deps on an unpinned runner.
+
+    Args:
+        workflow: A parsed workflow.
+
+    Returns:
+        One entry per offending job id and the runner it resolves to.
+    """
+    jobs = workflow.get("jobs")
+    if not isinstance(jobs, dict):
+        return []
+    problems: list[str] = []
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict) or not installs_playwright_deps(job):
+            continue
+        runner = resolved_runner(workflow, job)
+        if runner != PLAYWRIGHT_RUNNER:
+            problems.append(f"{job_id}: {runner}")
+    return problems
+
+
+@pytest.mark.parametrize("path", sorted(WORKFLOWS.glob("*.yml")), ids=lambda p: p.name)
+def test_playwright_deps_install_on_the_pinned_runner(path: Path) -> None:
+    """Every job that installs Playwright's system deps defaults to ubuntu-24.04."""
+    assert playwright_runner_problems(parse(path.read_text(encoding="utf-8"))) == []
+
+
+@pytest.mark.parametrize("name", ["e2e-local.yml", "e2e.yml", "typescript-ci.yml"])
+def test_playwright_workflows_are_covered_by_the_runner_pin(name: str) -> None:
+    """The pin check sees the Playwright install in each workflow that has one."""
+    jobs = workflow_jobs(name)
+    assert any(installs_playwright_deps(job) for job in jobs.values())
+
+
+def test_playwright_runner_check_flags_ubuntu_latest() -> None:
+    """The check reports the PLAT-364 regression: a ubuntu-latest default."""
+    workflow = parse(
+        """\
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        type: string
+        default: ubuntu-latest
+jobs:
+  e2e:
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - run: python -m playwright install --with-deps chromium
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo lint
+"""
+    )
+    assert playwright_runner_problems(workflow) == ["e2e: ubuntu-latest"]
+
 
 CODEARTIFACT_CI_WORKFLOWS = ("python-ci.yml", "typescript-ci.yml", "e2e-local.yml")
 CI_ROLE = "arn:aws:iam::111111111111:role/product-ci"
