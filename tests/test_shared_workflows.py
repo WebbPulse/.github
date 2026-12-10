@@ -962,3 +962,110 @@ def test_image_deploy_resolves_a_configured_target(tmp_path: Path) -> None:
     assert output.strip() == "targets=" + json.dumps(
         {"api": IMAGE}, separators=(",", ":")
     )
+
+
+TOOLING_WORKFLOWS = (
+    "dependency-pins.yml",
+    "standards.yml",
+    "terraform-lint.yml",
+    "typescript-ci.yml",
+    "workflow-lint.yml",
+)
+TOOLING_REF_EXPRESSION = (
+    "${{ github.repository == 'WebbPulse/.github' && github.sha"
+    " || inputs.tooling-ref || job.workflow_sha }}"
+)
+
+
+def tooling_checkouts(name: str) -> list[tuple[list[dict[str, object]], int]]:
+    """Find every step that checks WebbPulse/.github out for its tooling.
+
+    Args:
+        name: The workflow file name under .github/workflows.
+
+    Returns:
+        Each checkout as its job's steps and the checkout's index among them.
+    """
+    found: list[tuple[list[dict[str, object]], int]] = []
+    for job in workflow_jobs(name).values():
+        steps = load_steps(job)
+        for index, step in enumerate(steps):
+            options = step.get("with")
+            if (
+                isinstance(options, dict)
+                and options.get("repository") == "WebbPulse/.github"
+            ):
+                found.append((steps, index))
+    return found
+
+
+@pytest.mark.parametrize("name", TOOLING_WORKFLOWS)
+def test_tooling_ref_defaults_to_the_called_workflow_commit(name: str) -> None:
+    """Tooling follows job.workflow_sha unless the caller overrides it."""
+    workflow = parse((WORKFLOWS / name).read_text(encoding="utf-8"))
+    on = workflow[True] if True in workflow else workflow["on"]
+    assert isinstance(on, dict)
+    tooling_ref = on["workflow_call"]["inputs"]["tooling-ref"]
+    assert tooling_ref["default"] == ""
+    assert "job.workflow_sha" in tooling_ref["description"]
+    checkouts = tooling_checkouts(name)
+    assert checkouts
+    for steps, index in checkouts:
+        checkout = steps[index]
+        options = checkout["with"]
+        assert isinstance(options, dict)
+        assert options["ref"] == "${{ steps.tooling-ref.outputs.ref }}"
+        resolve = steps[index - 1]
+        assert resolve.get("id") == "tooling-ref"
+        assert resolve.get("if") == checkout.get("if")
+        environment = resolve["env"]
+        assert isinstance(environment, dict)
+        assert environment["TOOLING_REF"] == TOOLING_REF_EXPRESSION
+
+
+def run_resolve_tooling_ref(
+    tmp_path: Path, tooling_ref: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run the tooling-ref resolve step's script.
+
+    Args:
+        tmp_path: A scratch directory for the GITHUB_OUTPUT file.
+        tooling_ref: The value the step's expression resolved to.
+
+    Returns:
+        The completed process and what it wrote to GITHUB_OUTPUT.
+    """
+    steps, index = tooling_checkouts("standards.yml")[0]
+    script = steps[index - 1]["run"]
+    assert isinstance(script, str)
+    github_output = tmp_path / "github_output"
+    github_output.write_text("", encoding="utf-8")
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", script],
+        env={
+            **os.environ,
+            "TOOLING_REF": tooling_ref,
+            "GITHUB_OUTPUT": str(github_output),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, github_output.read_text(encoding="utf-8")
+
+
+def test_resolve_tooling_ref_outputs_the_resolved_commit(tmp_path: Path) -> None:
+    """A resolved commit becomes the checkout ref."""
+    result, output = run_resolve_tooling_ref(tmp_path, "a" * 40)
+    assert result.returncode == 0
+    assert output == f"ref={'a' * 40}\n"
+
+
+def test_resolve_tooling_ref_fails_instead_of_checking_out_the_default_branch(
+    tmp_path: Path,
+) -> None:
+    """An empty ref fails rather than letting checkout pick the default branch."""
+    result, output = run_resolve_tooling_ref(tmp_path, "")
+    assert result.returncode == 1
+    assert "tooling-ref" in result.stdout
+    assert output == ""

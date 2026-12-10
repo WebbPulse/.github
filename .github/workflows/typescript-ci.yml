@@ -121,11 +121,13 @@ on:
         description: >-
           Ref of WebbPulse/.github whose tools/madge lockfile the circular-imports check
           installs madge from, and whose actions/all-needs-passed gates the
-          all-checks-passed job. Leave it at the moving major. On WebbPulse/.github
-          itself the commit under test is used instead.
+          all-checks-passed job. Empty, the default, uses the commit this workflow was
+          called at (job.workflow_sha), so a caller that pins uses: by SHA runs checker
+          code from that same SHA. Set it only to override that commit. On
+          WebbPulse/.github itself the commit under test is used instead.
         type: string
         required: false
-        default: "v3"
+        default: ""
     secrets:
       role-to-assume:
         description: "IAM role ARN assumed via OIDC to read from CodeArtifact."
@@ -304,12 +306,26 @@ jobs:
           done
           echo "::warning::Dependency audit skipped: the registry audit endpoint was unavailable after $attempts attempts."
 
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        if: inputs.circular-imports-path != ''
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
       - name: Check out the madge lockfile
         if: inputs.circular-imports-path != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
-          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          ref: ${{ steps.tooling-ref.outputs.ref }}
           path: .typescript-ci-tooling
           sparse-checkout: tools/madge
           persist-credentials: false
@@ -513,11 +529,24 @@ jobs:
     needs: [typescript-ci, playwright]
     if: always()
     steps:
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
       - name: Check out the all-needs-passed action
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
-          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          ref: ${{ steps.tooling-ref.outputs.ref }}
           path: .typescript-ci-tooling
           sparse-checkout: actions/all-needs-passed
           persist-credentials: false
