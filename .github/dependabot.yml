@@ -20,6 +20,7 @@ updates:
     directories:
       - "/"
       - "/actions/dependency-pins"
+      - "/actions/standards"
       - "/actions/workflow-lint"
     schedule:
       interval: "weekly"

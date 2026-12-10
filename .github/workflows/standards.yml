@@ -1,0 +1,53 @@
+name: Standards
+
+on:
+  workflow_call:
+    inputs:
+      allowlist:
+        description: >-
+          Path, relative to the repository root, of the TOML standards file. Its
+          `[[allow]]` entries name a rule, a path glob, a ticket and an expiry at most
+          90 days out; `[presets] python` names the webbpulse-python version whose
+          presets the repository vendors. A missing file means no exceptions.
+        type: string
+        required: false
+        default: ".github/standards.toml"
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose actions/standards runs. Leave it at the moving
+          major. On WebbPulse/.github itself the commit under test is used instead.
+        type: string
+        required: false
+        default: "v3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('standards-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: true
+
+jobs:
+  standards:
+    name: Standards
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check out the standards action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          path: .standards-tooling
+          persist-credentials: false
+
+      - name: Check the code standards
+        uses: ./.standards-tooling/actions/standards
+        with:
+          allowlist: ${{ inputs.allowlist }}
