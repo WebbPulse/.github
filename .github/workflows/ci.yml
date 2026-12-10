@@ -45,6 +45,7 @@ jobs:
     uses: ./.github/workflows/terraform-lint.yml
     with:
       working-directories: tests/fixtures/terraform-lint/clean
+      run-tests: true
 
   terraform-lint-gates:
     name: Terraform lint fails the ${{ matrix.gate }} gate
@@ -53,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [fmt, validate, tflint, tflint-disables]
+        gate: [fmt, validate, test, tflint, tflint-disables]
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -79,6 +80,7 @@ jobs:
         with:
           working-directories: tests/fixtures/terraform-lint/${{ matrix.gate }}
           default-tflint-config: ${{ github.workspace }}/templates/tflint.hcl
+          run-tests: "true"
 
       - name: Require a failure from this gate alone
         env:
