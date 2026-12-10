@@ -1816,6 +1816,7 @@ commit nobody is looking at.
 | `floci-services` | string | `{}` | JSON object of `FLOCI_SERVICES_*` variables passed to the container, for example `{"FLOCI_SERVICES_SQS_ENABLED": "false"}`. Other keys are refused. |
 | `browser` | string | `chromium` | |
 | `headless` | boolean | `true` | |
+| `read-only` | boolean | `false` | True sets `E2E_READ_ONLY=true`, so the plugin skips every signed-in and mutating test and needs no `E2E_USER_EMAIL` or `E2E_USER_PASSWORD`. For products with no sign-in. Since 3.46.0. |
 | `check-name` | string | `e2e (local)` | |
 | `fail-on-suite-failure` | boolean | `false` | True fails the job when the suite did not succeed. See [Non required by default, blocking on opt in](#non-required-by-default-blocking-on-opt-in). |
 | `timeout-minutes` | number | `30` | |
@@ -1831,12 +1832,13 @@ Outputs: none. The result is the check run.
 ### Environment the workflow sets itself
 
 `E2E_ENVIRONMENT=local`, `E2E_API_BASE_URL`, `E2E_WEB_BASE_URL`, `E2E_AWS_REGION`,
-`E2E_BROWSER`, `E2E_HEADLESS`, `E2E_READ_ONLY=false` and
+`E2E_BROWSER`, `E2E_HEADLESS`, `E2E_READ_ONLY` (from `read-only`, `false` by default) and
 `E2E_RUN_ID=<run_id>-<run_attempt>`. `E2E_API_ID`, `E2E_ACCESS_LOG_GROUP`,
 `E2E_GATE_SSM_PARAMETER` and `E2E_MINT_ENABLED` are deliberately left unset, which is what
 selects the local behaviour in the plugin. `E2E_USER_EMAIL` and `E2E_USER_PASSWORD` come from
 `backend-env-json`, pointing at a user the product's own seed creates locally, not at the
-durable staging user.
+durable staging user. A product with no sign-in sets `read-only: true` instead
+and passes neither.
 
 Alongside those, a first step forwards every `E2E_` variable visible to the job, skipping any
 name this workflow already set itself. This job runs in no GitHub Environment, so the names it
