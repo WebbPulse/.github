@@ -1,0 +1,10 @@
+description = "A co-author trailer in a commit and a generated-with footer in the body are findings."
+expect = ["ai-attribution", "ai-attribution"]
+commits = ["PLAT-1: Add the loader\n\nCo-Authored-By: Claude <noreply@anthropic.com>"]
+
+[event]
+title = "PLAT-1: Add the loader"
+body = "Adds the loader.\n\nGenerated with [Claude Code](https://claude.com/claude-code)"
+
+[head]
+"app/loader.py" = '"""The loader."""\n'

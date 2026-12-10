@@ -1,0 +1,78 @@
+description = "Docstrings, TSDoc, Go doc comments, directives, shebangs, the license header, version trailers and comment-like strings are not new comments."
+expect = []
+
+[event]
+title = "PLAT-1: Add the service"
+
+[head]
+".github/standards.toml" = '''
+[license]
+header = "Copyright WebbPulse.\nSPDX-License-Identifier: MIT"
+'''
+"app/service.py" = '''
+# Copyright WebbPulse.
+# SPDX-License-Identifier: MIT
+"""The service."""
+
+import os  # noqa: F401
+
+URL = "https://example.com/#anchor"
+PATTERN = "a # b"
+
+
+def handler() -> str:
+    """Handle a request.
+
+    Returns:
+        The response.
+    """
+    return URL  # type: ignore[return-value]
+'''
+"web/src/client.ts" = '''
+/**
+ * Fetch a resource.
+ *
+ * @param url - The resource.
+ * @returns The body.
+ */
+export async function load(url: string): Promise<string> {
+  const pattern = /https?:\/\/[^/]+\/#x/g;
+  const template = `${url} // not a comment ${"/* nor this */"}`;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const value: any = pattern.test(template);
+  return String(value);
+}
+'''
+"cmd/main.go" = '''
+// Package main runs the service.
+package main
+
+// Run starts the service.
+func Run() string {
+	return "http://example.com/#frag" //nolint:gosec
+}
+'''
+"scripts/deploy" = '''
+#!/usr/bin/env bash
+set -euo pipefail
+echo "a # b" 'c # d' ${#BASH_ARGV[@]}
+'''
+".github/workflows/ci.yml" = '''
+on: push
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+      - run: |
+          # inside a block scalar this is shell, not a YAML comment
+          echo "#hash"
+'''
+"infra/main.tf" = '''
+locals {
+  url   = "https://example.com/#x"
+  heredoc = <<-EOT
+    # not a comment
+  EOT
+}
+'''

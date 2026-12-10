@@ -1,0 +1,10 @@
+description = "Commits and a body that mention Claude in prose, without attribution, pass."
+expect = []
+commits = ["PLAT-1: Teach the Claude Code config loader to read skills\n\nRefs PLAT-1"]
+
+[event]
+title = "PLAT-1: Teach the Claude Code config loader to read skills"
+body = "The loader now reads .claude/skills.\n\nRefs PLAT-1"
+
+[head]
+"app/loader.py" = '"""The loader."""\n'

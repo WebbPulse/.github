@@ -2779,6 +2779,97 @@ python path/to/.github/actions/terraform-lint/terraform_lint.py \
   --default-tflint-config path/to/.github/templates/tflint.hcl
 ```
 
+## `standards.yml`
+
+Since 3.48.0. The PR-time gate for the machine-checkable code standards (PLAT-351). One
+job, `Standards`, checks out the caller with full history and runs
+[`actions/standards`](../../actions/standards/action.yml), which runs
+[`standards.py`](../../actions/standards/standards.py). Every rule is silent when the
+files it reads are absent, so one caller snippet fits every repository. The rules are:
+
+| Rule | Scope | Fails on |
+| --- | --- | --- |
+| `markdown` | tree | a tracked `*.md` other than `README`, `CHANGELOG`, `CONTRIBUTING`, `SECURITY`, `CODE_OF_CONDUCT` or `LICENSE` at any depth, anything under `.github/`, `CLAUDE.md` at any depth, and `.claude/agents/**` or `.claude/skills/**` |
+| `comment` | pull request | a comment on a line the pull request adds, in Python, JavaScript and TypeScript, Go, Terraform and HCL, shell, or YAML. Comments are found with a tokenizer per language, so `#` and `//` inside strings, URLs, regular expressions, template literals, heredocs and YAML block scalars are not comments. Docstrings, `/** */` TSDoc, Go doc comments, tool directives, a line-1 shebang, the declared license header, the `# vX.Y.Z` trailer after a SHA-pinned `uses:`, and an added line whose old counterpart in the same hunk already carried a comment all pass |
+| `directive-scope` | pull request | an added directive that disables checks for a file, a block or every rule on a line: bare `noqa`, `ruff: noqa` or `flake8: noqa` without codes, bare `type: ignore` or `pyright: ignore`, block `eslint-disable`, `eslint-disable-next-line` without a rule, `@ts-nocheck`, `@ts-ignore`, a `shellcheck disable=` before a script's first command, `tflint-ignore-file`, and bare `nolint` |
+| `pr-title` | pull request | a title that is not `KEY-N: Capitalised sentence` or is over 100 characters. A `staging` to `main` release may use `Release YYYY-MM-DD: ...`; Dependabot and github-actions are exempt |
+| `ai-attribution` | pull request | an AI `Co-Authored-By` trailer, a `Generated with Claude Code`-style footer or a `Claude-Session:` line in any commit message of the pull request or in its body |
+| `floor` | tree | a config below the shared presets: a ruff config without `extend = ".webbpulse/ruff.toml"` or setting `select`; a pyright config without `"extends": ".webbpulse/pyrightconfig.json"` or with `typeCheckingMode` below `standard`; a vendored `.webbpulse/` preset that differs byte for byte from webbpulse-python's at the `[presets] python` version; an `eslint.config.*` that imports neither `@webbpulse/eslint-config` nor `@webbpulse/eslint-config/react`; a type-checking tsconfig that reaches none of `@webbpulse/tsconfig/{base,library,vite-app,node}.json` or sets `strict`, `noUncheckedIndexedAccess`, `noImplicitOverride` or `noFallthroughCasesInSwitch` to `false`; a `package.json` script running ESLint without `--max-warnings 0`; a `.tflint.hcl` disabling a rule or plugin `templates/tflint.hcl` enables, or setting `disabled_by_default`. A ruff ignore, pyright `report*` downgrade or ESLint rule turned off beyond the preset is also a finding, naming the rule so one exception can allow exactly it |
+| `shellcheck` | tree | any shellcheck diagnostic, at every severity, in a tracked `*.sh` or `*.bash` file or a file with a shell shebang |
+| `allowlist` | tree | an exception that is malformed, names no ticket, expires more than 90 days out or has expired, and a malformed `[presets]` or `[license]` table |
+
+The pull request rules read the `pull_request` event and compare its head with the merge
+base of its base branch; on any other event only the tree rules run. Inside Actions each
+finding is an error annotation on its line, and the step summary lists every finding and
+every exception that allowed one.
+
+The workflow has `permissions: contents: read`, a 15 minute timeout, and a `concurrency`
+group per caller workflow and ref that cancels superseded runs. shellcheck is installed
+from the hash-locked `shellcheck-py` wheel.
+
+### Inputs
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `allowlist` | `.github/standards.toml` | Path of the TOML standards file. A missing file means no exceptions and no Python presets. |
+| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/standards` runs. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+
+### The caller
+
+```yaml
+jobs:
+  standards:
+    name: Standards
+    uses: WebbPulse/.github/.github/workflows/standards.yml@v3
+```
+
+Add `standards` to the `needs:` of the repository's `all-checks-passed` job, so the
+required check covers it without a new required status context.
+
+### The standards file
+
+```toml
+[presets]
+python = "0.126.0"
+
+[license]
+header = "Copyright WebbPulse.\nSPDX-License-Identifier: MIT"
+
+[[allow]]
+rule = "floor"
+path = "pyproject.toml"
+contains = "ANN401"
+ticket = "STUP-512"
+expires = 2027-01-31
+```
+
+`[presets] python` is the webbpulse-python version whose `ruff.toml` and
+`pyrightconfig.json` the repository vendors under `.webbpulse/`; it is required as soon as
+a ruff or pyright config exists. `[license] header` declares the comment lines a file may
+open with. Each `[[allow]]` entry excuses one rule on a path glob, optionally only for
+findings whose message contains `contains`, until `expires`, which is at most 90 days out.
+`pr-title` and `ai-attribution` cannot be excused. An entry that allows nothing is
+reported as a warning so it can be deleted.
+
+### Fixtures
+
+Every rule has passing and failing fixture repositories under
+[`tests/fixtures/standards/`](../../tests/fixtures/standards), each a TOML file of base
+files, head files, commit messages, the pull request event and the published presets.
+[`test_standards_fixtures.py`](../../actions/standards/test_standards_fixtures.py) builds
+each as a git repository and asserts its exact findings.
+
+### Running it locally
+
+```bash
+python -m pip install shellcheck-py==0.11.0.1
+python path/to/.github/actions/standards/standards.py --repo-root . \
+  --tflint-preset path/to/.github/templates/tflint.hcl
+```
+
+Pass `--event-name pull_request --event-path event.json` to run the pull request rules
+against a saved event payload.
+
 ## Dependabot baseline
 
 Dependabot configuration cannot be shared across repositories, so the baseline is a file

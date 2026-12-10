@@ -1,0 +1,58 @@
+description = "Drifted presets, a missing extend, select, extra ignores and a lower type-checking mode fail."
+expect = [
+  ".webbpulse/ruff.toml:1: floor",
+  "pyproject.toml:1: floor",
+  "pyproject.toml:4: floor",
+  "pyproject.toml:5: floor",
+  "pyproject.toml:8: floor",
+  "pyrightconfig.json:1: floor",
+  "pyrightconfig.json:2: floor",
+  "pyrightconfig.json:3: floor",
+]
+expect_messages = [
+  "differs from the webbpulse-python v0.126.0 preset",
+  "ruff sets `select`",
+  "ruff ignores ANN401 beyond the preset",
+  "ruff per-file-ignores tests/* ignores S101 beyond the preset",
+  "pyright typeCheckingMode basic is below standard",
+  "pyright turns reportPrivateUsage down to false beyond the preset",
+]
+
+[presets]
+"ruff.toml" = '''
+[lint]
+select = ["ALL"]
+ignore = ["D203"]
+'''
+"pyrightconfig.json" = '''
+{ "typeCheckingMode": "standard" }
+'''
+
+[head]
+".github/standards.toml" = '''
+[presets]
+python = "0.126.0"
+'''
+".webbpulse/ruff.toml" = '''
+[lint]
+select = ["E"]
+'''
+".webbpulse/pyrightconfig.json" = '''
+{ "typeCheckingMode": "standard" }
+'''
+"pyproject.toml" = '''
+[tool.ruff]
+line-length = 100
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = ["D203", "ANN401"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]
+'''
+"pyrightconfig.json" = '''
+{
+  "typeCheckingMode": "basic",
+  "reportPrivateUsage": false
+}
+'''

@@ -1,0 +1,6 @@
+description = "Vendored presets without a `[presets] python` version fail."
+expect = [".github/standards.toml:1: floor"]
+
+[head]
+".webbpulse/ruff.toml" = "[lint]\nselect = [\"ALL\"]\n"
+"ruff.toml" = 'extend = ".webbpulse/ruff.toml"'

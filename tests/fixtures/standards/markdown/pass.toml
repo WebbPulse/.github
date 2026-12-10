@@ -1,0 +1,17 @@
+description = "Only the standard repository documents and Claude configuration are markdown."
+expect = []
+
+[head]
+"README.md" = "hello\n"
+"services/api/README.md" = "api\n"
+"CHANGELOG.md" = "changes\n"
+"CONTRIBUTING.md" = "contribute\n"
+"SECURITY.md" = "security\n"
+"CODE_OF_CONDUCT.md" = "conduct\n"
+"LICENSE.md" = "license\n"
+".github/PULL_REQUEST_TEMPLATE.md" = "template\n"
+".github/workflows/README.md" = "workflows\n"
+"CLAUDE.md" = "instructions\n"
+"services/api/CLAUDE.md" = "instructions\n"
+".claude/agents/implementer.md" = "agent\n"
+".claude/skills/ship/SKILL.md" = "skill\n"

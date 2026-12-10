@@ -1,0 +1,15 @@
+description = "Clean scripts, by suffix or shebang, pass."
+expect = []
+
+[head]
+"scripts/run.sh" = '''
+#!/bin/sh
+set -eu
+printf '%s\n' "$1"
+'''
+"scripts/deploy" = '''
+#!/usr/bin/env bash
+set -euo pipefail
+name="${1:?}"
+echo "${name}"
+'''

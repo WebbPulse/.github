@@ -1,0 +1,23 @@
+description = "Editing a line that already carried a comment, or leaving old comments alone, is not a new comment."
+expect = []
+
+[event]
+title = "PLAT-1: Rename the timeout"
+
+[base]
+"app/settings.py" = '''
+"""Settings."""
+
+TIMEOUT = 30  # seconds
+# kept from before
+RETRIES = 3
+'''
+
+[head]
+"app/settings.py" = '''
+"""Settings."""
+
+TIMEOUT_SECONDS = 30  # seconds
+# kept from before
+RETRIES = 4
+'''

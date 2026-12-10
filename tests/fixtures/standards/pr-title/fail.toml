@@ -1,0 +1,5 @@
+description = "A title without a ticket key fails."
+expect = ["pr-title"]
+
+[event]
+title = "add a standards workflow"

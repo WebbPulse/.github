@@ -1,0 +1,34 @@
+description = "Entries need a known rule, a ticket, and an expiry at most 90 days out."
+expect = [
+  ".github/standards.toml:1: allowlist",
+  ".github/standards.toml:6: allowlist",
+  ".github/standards.toml:12: allowlist",
+  "docs/design.md:1: markdown",
+]
+expect_messages = [
+  "`expires` must be at most 90 days out",
+  "`ticket` must name the ticket",
+  "`rule` must be one of",
+]
+
+[head]
+".github/standards.toml" = '''
+[[allow]]
+rule = "markdown"
+path = "docs/*.md"
+ticket = "STUP-9"
+expires = 2027-06-01
+
+[[allow]]
+rule = "markdown"
+path = "docs/*.md"
+ticket = "soon"
+expires = 2027-01-31
+
+[[allow]]
+rule = "pr-title"
+path = "*"
+ticket = "STUP-9"
+expires = 2027-01-31
+'''
+"docs/design.md" = "a design\n"

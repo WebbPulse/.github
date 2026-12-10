@@ -1,0 +1,13 @@
+description = "shellcheck findings at any severity fail, including in shebang-only scripts."
+expect = ["scripts/deploy:3: shellcheck", "scripts/run.sh:2: shellcheck"]
+
+[head]
+"scripts/run.sh" = '''
+#!/bin/sh
+echo $1
+'''
+"scripts/deploy" = '''
+#!/usr/bin/env bash
+set -eu
+rm $1
+'''

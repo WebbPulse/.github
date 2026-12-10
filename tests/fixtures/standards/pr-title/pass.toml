@@ -1,0 +1,5 @@
+description = "A KEY-N title with a capitalised sentence passes."
+expect = []
+
+[event]
+title = "PLAT-352: Add a reusable standards workflow, release 3.47.0"

@@ -1,0 +1,34 @@
+description = "An ESLint config without the shared config, an off rule, a lenient lint script and a tsconfig off the presets fail."
+expect = [
+  "web/eslint.config.mjs:1: floor",
+  "web/eslint.config.mjs:6: floor",
+  "web/package.json:1: floor",
+  "web/tsconfig.json:3: floor",
+  "web/tsconfig.node.json:1: floor",
+]
+expect_messages = [
+  "must import @webbpulse/eslint-config",
+  "eslint turns @typescript-eslint/no-explicit-any off beyond the preset",
+  "the lint script runs ESLint without --max-warnings 0",
+  "tsconfig turns noUncheckedIndexedAccess off beyond the preset",
+]
+
+[head]
+"web/eslint.config.mjs" = '''
+import base from "@webbpulse/eslint-config/base";
+
+export default [
+  ...base,
+  {
+    rules: { "@typescript-eslint/no-explicit-any": "off" },
+  },
+];
+'''
+"web/package.json" = '''{ "scripts": { "lint": "eslint ." } }'''
+"web/tsconfig.json" = '''
+{
+  "extends": "@webbpulse/tsconfig/library.json",
+  "compilerOptions": { "noUncheckedIndexedAccess": false }
+}
+'''
+"web/tsconfig.node.json" = '''{ "compilerOptions": { "strict": true } }'''

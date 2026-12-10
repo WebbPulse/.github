@@ -1,0 +1,16 @@
+description = "An expired entry is a finding that names its ticket, and excuses nothing."
+expect = [
+  ".github/standards.toml:1: allowlist",
+  "docs/design.md:1: markdown",
+]
+expect_messages = ["the exception for STUP-9 expired on 2026-11-30"]
+
+[head]
+".github/standards.toml" = '''
+[[allow]]
+rule = "markdown"
+path = "docs/*.md"
+ticket = "STUP-9"
+expires = 2026-11-30
+'''
+"docs/design.md" = "a design\n"

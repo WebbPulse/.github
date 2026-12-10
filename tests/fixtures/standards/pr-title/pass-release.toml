@@ -1,0 +1,7 @@
+description = "A staging to main release may use the dated release title."
+expect = []
+
+[event]
+title = "Release 2026-12-09: Ship the standards rollout"
+head_ref = "staging"
+base_ref = "main"

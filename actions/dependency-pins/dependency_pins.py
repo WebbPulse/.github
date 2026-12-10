@@ -42,22 +42,25 @@ from __future__ import annotations
 
 import argparse
 import datetime
-import fnmatch
 import json
 import os
 import re
 import shlex
-import subprocess
 import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Literal, get_args
+from typing import Literal, TypeAlias, get_args
 
 import tomllib
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checks-common"))
+
+import checks_common  # noqa: E402
+from checks_common import Report, discover, load_allowlist, publish  # noqa: E402
 
 Rule = Literal[
     "python-lock",
@@ -75,6 +78,13 @@ Rule = Literal[
 ]
 RULES: frozenset[str] = frozenset(get_args(Rule))
 ALLOWABLE_RULES: frozenset[str] = RULES - {"allowlist"}
+Finding: TypeAlias = checks_common.Finding[Rule]  # noqa: UP040
+REPORT = Report(
+    tool="dependency-pins",
+    heading="Dependency pins",
+    failing="break the hash-pin standard.",
+    passing="Every dependency meets the hash-pin standard.",
+)
 
 DEFAULT_ALLOWLIST = ".github/dependency-pins.toml"
 LOCK_PLATFORMS = ("linux_amd64", "linux_arm64", "darwin_arm64")
@@ -103,7 +113,6 @@ FULL_SHA = re.compile(r"[0-9a-f]{40}")
 VERSION_TAG = re.compile(r"v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?")
 EXACT_VERSION = re.compile(r"=?\s*v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
 EXACT_NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
-TICKET = re.compile(r"[A-Z][A-Z0-9]*-\d+")
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 PYTHON_EXECUTABLE = re.compile(r"python[\d.]*")
 PIP_EXECUTABLE = re.compile(r"pip[\d.]*")
@@ -395,97 +404,6 @@ PIP_VALUE_OPTIONS = frozenset(
         "--log",
     }
 )
-
-
-@dataclass(frozen=True)
-class Finding:
-    """One violation of the standard, located in a file.
-
-    Attributes:
-        path: The file, relative to the repository root.
-        line: The 1-based line the violation sits on.
-        rule: The rule it breaks, which an allowlist entry names to excuse it.
-        message: What is wrong and how to fix it.
-
-    """
-
-    path: str
-    line: int
-    rule: Rule
-    message: str
-
-    def render(self) -> str:
-        """Format the finding as a plain `path:line: rule: message` line.
-
-        Returns:
-            The finding as one line of text.
-
-        """
-        return f"{self.path}:{self.line}: {self.rule}: {self.message}"
-
-    def annotation(self) -> str:
-        """Format the finding as a GitHub Actions error annotation.
-
-        Returns:
-            The workflow command that annotates the line in the pull request.
-
-        """
-        return (
-            f"::error file={self.path},line={self.line},"
-            f"title=dependency-pins {self.rule}::{self.message}"
-        )
-
-
-@dataclass(frozen=True)
-class AllowEntry:
-    """One exception from the allowlist.
-
-    Attributes:
-        rule: The rule the entry excuses.
-        path: A glob matched against the finding's repository-relative path.
-        contains: Text the finding's message must contain, or None to match any.
-        ticket: The ticket that tracks removing the exception.
-        expires: The last day the entry is honoured.
-        line: The 1-based line of the entry in the allowlist file.
-
-    """
-
-    rule: str
-    path: str
-    contains: str | None
-    ticket: str
-    expires: datetime.date
-    line: int
-
-    def matches(self, finding: Finding) -> bool:
-        """Tell whether the entry excuses a finding.
-
-        Args:
-            finding: A finding from the checks.
-
-        Returns:
-            True when the rule, the path glob and the optional text all match.
-
-        """
-        return (
-            finding.rule == self.rule
-            and fnmatch.fnmatchcase(finding.path, self.path)
-            and (self.contains is None or self.contains in finding.message)
-        )
-
-
-@dataclass(frozen=True)
-class Allowlist:
-    """The parsed allowlist file.
-
-    Attributes:
-        entries: The valid entries that have not expired.
-        findings: Problems with the file itself: invalid or expired entries.
-
-    """
-
-    entries: tuple[AllowEntry, ...]
-    findings: tuple[Finding, ...]
 
 
 @dataclass(frozen=True)
@@ -2373,213 +2291,6 @@ def check(repository: Repository) -> list[Finding]:
     )
 
 
-def parse_date(value: object) -> datetime.date | None:
-    """Read an allowlist expiry, written as a TOML date or an ISO date string.
-
-    Args:
-        value: The raw `expires` value.
-
-    Returns:
-        The date, or None when it is missing or malformed.
-
-    """
-    if isinstance(value, datetime.datetime):
-        return value.date()
-    if isinstance(value, datetime.date):
-        return value
-    if isinstance(value, str):
-        try:
-            return datetime.date.fromisoformat(value)
-        except ValueError:
-            return None
-    return None
-
-
-def load_allowlist(root: Path, relative: str, today: datetime.date) -> Allowlist:
-    """Parse the allowlist, reporting invalid and expired entries as findings.
-
-    Args:
-        root: The repository root.
-        relative: The allowlist path, relative to the root.
-        today: The date expiry is judged against.
-
-    Returns:
-        The usable entries and the findings about the file itself.
-
-    """
-    path = root / relative
-    if not path.is_file():
-        return Allowlist(entries=(), findings=())
-    text = path.read_text(encoding="utf-8")
-    try:
-        document = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        return Allowlist(
-            entries=(),
-            findings=(
-                Finding(
-                    relative,
-                    getattr(error, "lineno", 1) or 1,
-                    "allowlist",
-                    f"the allowlist is not valid TOML: {error}",
-                ),
-            ),
-        )
-    raw_entries = document.get("allow", [])
-    entry_lines = [
-        text.count("\n", 0, match.start()) + 1
-        for match in re.finditer(r"^\s*\[\[allow\]\]", text, re.MULTILINE)
-    ]
-    entries: list[AllowEntry] = []
-    findings: list[Finding] = []
-    for index, raw in enumerate(raw_entries if isinstance(raw_entries, list) else []):
-        line = entry_lines[index] if index < len(entry_lines) else 1
-        if not isinstance(raw, dict):
-            findings.append(
-                Finding(
-                    relative, line, "allowlist", "an [[allow]] entry must be a table"
-                )
-            )
-            continue
-        rule = raw.get("rule")
-        glob = raw.get("path")
-        ticket = raw.get("ticket")
-        contains = raw.get("contains")
-        expires = parse_date(raw.get("expires"))
-        problems: list[str] = []
-        if rule not in ALLOWABLE_RULES:
-            problems.append(
-                f"`rule` must be one of {', '.join(sorted(ALLOWABLE_RULES))}"
-            )
-        if not isinstance(glob, str) or not glob:
-            problems.append("`path` must be a glob of repository paths")
-        if not isinstance(ticket, str) or not TICKET.fullmatch(ticket):
-            problems.append(
-                "`ticket` must name the ticket that removes the exception, e.g. "
-                "PLAT-123"
-            )
-        if expires is None:
-            problems.append("`expires` must be a date, e.g. 2027-01-31")
-        if contains is not None and not isinstance(contains, str):
-            problems.append("`contains` must be a string")
-        if problems:
-            findings.append(Finding(relative, line, "allowlist", "; ".join(problems)))
-            continue
-        if (
-            not isinstance(rule, str)
-            or not isinstance(glob, str)
-            or not isinstance(ticket, str)
-            or expires is None
-        ):
-            continue
-        if expires < today:
-            findings.append(
-                Finding(
-                    relative,
-                    line,
-                    "allowlist",
-                    f"the exception for {ticket} expired on {expires.isoformat()}; "
-                    "fix the pin "
-                    "or renew the entry with a new date",
-                )
-            )
-            continue
-        entries.append(
-            AllowEntry(
-                rule=rule,
-                path=glob,
-                contains=contains if isinstance(contains, str) else None,
-                ticket=ticket,
-                expires=expires,
-                line=line,
-            )
-        )
-    return Allowlist(entries=tuple(entries), findings=tuple(findings))
-
-
-def discover(root: Path) -> list[PurePosixPath]:
-    """List the tracked files of a git repository.
-
-    Args:
-        root: The repository root.
-
-    Returns:
-        The repository-relative paths, sorted.
-
-    Raises:
-        subprocess.CalledProcessError: When `git ls-files` fails.
-
-    """
-    listing = subprocess.run(
-        ["git", "ls-files", "-z"],  # noqa: S607
-        cwd=root,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    return sorted(PurePosixPath(entry) for entry in listing.split("\0") if entry)
-
-
-def write_summary(
-    destination: str,
-    findings: Sequence[Finding],
-    allowed: Sequence[tuple[Finding, AllowEntry]],
-    unused: Sequence[AllowEntry],
-) -> None:
-    """Append the result to the job summary.
-
-    Args:
-        destination: The `GITHUB_STEP_SUMMARY` file.
-        findings: The findings that fail the check.
-        allowed: The findings an allowlist entry excused, with the entry.
-        unused: Allowlist entries that excused nothing.
-
-    """
-    lines = ["## Dependency pins", ""]
-    if findings:
-        lines.append(f"**{len(findings)} finding(s)** break the hash-pin standard.")
-    else:
-        lines.append("Every dependency meets the hash-pin standard.")
-    lines.append("")
-    if findings:
-        counts: dict[str, int] = {}
-        for finding in findings:
-            counts[finding.rule] = counts.get(finding.rule, 0) + 1
-        lines += ["| Rule | Findings |", "| --- | --- |"]
-        lines += [f"| `{rule}` | {count} |" for rule, count in sorted(counts.items())]
-        lines += ["", "| Location | Rule | Problem |", "| --- | --- | --- |"]
-        lines += [
-            f"| `{finding.path}:{finding.line}` | `{finding.rule}` | "
-            f"{finding.message.replace('|', '\\|')} |"
-            for finding in findings[:200]
-        ]
-        if len(findings) > 200:
-            lines.append(f"\n{len(findings) - 200} more are in the job log.")
-        lines.append("")
-    if allowed:
-        lines += [
-            "### Allowed by exception",
-            "",
-            "| Location | Rule | Ticket | Expires |",
-            "| --- | --- | --- | --- |",
-        ]
-        lines += [
-            f"| `{finding.path}:{finding.line}` | `{finding.rule}` | {entry.ticket} | "
-            f"{entry.expires.isoformat()} |"
-            for finding, entry in allowed
-        ]
-        lines.append("")
-    if unused:
-        lines += ["### Unused exceptions", ""]
-        lines += [
-            f"- line {entry.line}: {entry.ticket} (`{entry.rule}` on `{entry.path}`)"
-            for entry in unused
-        ]
-        lines.append("")
-    with Path(destination).open("a", encoding="utf-8") as summary:
-        summary.write("\n".join(lines) + "\n")
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     """Check every tracked file under a repository root against the hash-pin standard.
 
@@ -2607,38 +2318,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     root: Path = arguments.repo_root
     today: datetime.date = arguments.today
     repository = Repository(root=root, files=tuple(discover(root)))
-    allowlist = load_allowlist(root, arguments.allowlist, today)
-    raw = check(repository)
-    failing: list[Finding] = list(allowlist.findings)
-    allowed: list[tuple[Finding, AllowEntry]] = []
-    used: set[int] = set()
-    for finding in raw:
-        entry = next(
-            (entry for entry in allowlist.entries if entry.matches(finding)), None
-        )
-        if entry is None:
-            failing.append(finding)
-        else:
-            allowed.append((finding, entry))
-            used.add(entry.line)
-    unused = [entry for entry in allowlist.entries if entry.line not in used]
-    annotate = os.environ.get("GITHUB_ACTIONS") == "true"
-    for finding in failing:
-        print(finding.annotation() if annotate else finding.render())
-    for entry in unused:
-        message = f"the exception for {entry.ticket} matched nothing; remove it"
-        if annotate:
-            print(f"::warning file={arguments.allowlist},line={entry.line}::{message}")
-        else:
-            print(f"{arguments.allowlist}:{entry.line}: warning: {message}")
-    print(
-        f"Checked {len(repository.files)} tracked files: {len(failing)} findings, "
-        f"{len(allowed)} allowed by exception."
+    allowlist: checks_common.Allowlist[Rule] = load_allowlist(
+        root,
+        arguments.allowlist,
+        today,
+        allowable=ALLOWABLE_RULES,
+        allowlist_rule="allowlist",
+        remedy="fix the pin",
     )
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        write_summary(summary, failing, allowed, unused)
-    return 1 if failing else 0
+    return publish(
+        REPORT,
+        check(repository),
+        allowlist,
+        arguments.allowlist,
+        f"{len(repository.files)} tracked files",
+    )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+description = "A .tflint.hcl that disables a preset rule or every default rule fails."
+expect = ["infra/.tflint.hcl:2: floor", "infra/.tflint.hcl:5: floor"]
+
+[head]
+"infra/.tflint.hcl" = '''
+config {
+  disabled_by_default = true
+}
+
+rule "terraform_documented_variables" {
+  enabled = false
+}
+'''

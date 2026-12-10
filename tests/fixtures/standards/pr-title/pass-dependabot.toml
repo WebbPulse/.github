@@ -1,0 +1,6 @@
+description = "Dependabot titles are exempt."
+expect = []
+
+[event]
+title = "build(deps): bump pyyaml from 6.0.3 to 6.0.4"
+user = "dependabot[bot]"

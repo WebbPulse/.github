@@ -20,6 +20,10 @@ jobs:
     name: Dependency pins
     uses: ./.github/workflows/dependency-pins.yml
 
+  standards:
+    name: Standards
+    uses: ./.github/workflows/standards.yml
+
   typescript-ci-pnpm:
     name: TypeScript CI with a pnpm caller
     uses: ./.github/workflows/typescript-ci.yml
@@ -103,7 +107,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install pytest and PyYAML
+      - name: Install pytest, PyYAML and shellcheck
         run: pip install --disable-pip-version-check --require-hashes -r requirements-ci.txt
 
       - name: Configure git for the fixture repositories
@@ -120,7 +124,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, action-tests]
     if: always()
     steps:
       - name: Check out the repository

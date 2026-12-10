@@ -1,0 +1,74 @@
+description = "Configs that extend the presets and only add to them pass."
+expect = []
+
+[presets]
+"ruff.toml" = '''
+target-version = "py313"
+[lint]
+select = ["ALL"]
+ignore = ["D203", "D213"]
+'''
+"pyrightconfig.json" = '''
+{ "typeCheckingMode": "standard", "reportMissingModuleSource": "none" }
+'''
+
+[head]
+".github/standards.toml" = '''
+[presets]
+python = "0.126.0"
+'''
+".webbpulse/ruff.toml" = '''
+target-version = "py313"
+[lint]
+select = ["ALL"]
+ignore = ["D203", "D213"]
+'''
+".webbpulse/pyrightconfig.json" = '''
+{ "typeCheckingMode": "standard", "reportMissingModuleSource": "none" }
+'''
+"pyproject.toml" = '''
+[project]
+name = "service"
+
+[tool.ruff]
+extend = ".webbpulse/ruff.toml"
+
+[tool.ruff.lint]
+extend-select = ["CPY"]
+ignore = ["D203"]
+'''
+"pyrightconfig.json" = '''
+{
+  // the vendored preset
+  "extends": ".webbpulse/pyrightconfig.json",
+  "typeCheckingMode": "strict",
+  "reportMissingModuleSource": "none",
+}
+'''
+"web/eslint.config.js" = '''
+import config from "@webbpulse/eslint-config/react";
+
+export default [...config, { rules: { "no-console": "error" } }];
+'''
+"web/package.json" = '''
+{ "scripts": { "lint": "eslint . --max-warnings 0", "build": "vite build" } }
+'''
+"web/tsconfig.json" = '''
+{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }
+'''
+"web/tsconfig.app.json" = '''
+{ "extends": "./tsconfig.shared.json", "include": ["src"] }
+'''
+"web/tsconfig.shared.json" = '''
+{ "extends": "@webbpulse/tsconfig/vite-app.json", "compilerOptions": { "noUnusedLocals": true } }
+'''
+"infra/.tflint.hcl" = '''
+plugin "terraform" {
+  enabled = true
+  preset  = "recommended"
+}
+
+rule "terraform_naming_convention" {
+  enabled = true
+}
+'''
