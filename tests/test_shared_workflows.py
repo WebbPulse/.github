@@ -708,7 +708,11 @@ def test_terraform_lint_is_reusable_with_the_estate_inputs() -> None:
         "init-backend",
         "registry-modules",
         "mirror-private-providers",
+        "allowlist",
     } <= set(inputs)
+    allowlist = inputs["allowlist"]
+    assert isinstance(allowlist, dict)
+    assert allowlist["default"] == ".github/terraform-lint.toml"
     init_backend = inputs["init-backend"]
     assert isinstance(init_backend, dict)
     assert init_backend["type"] == "boolean"
@@ -777,6 +781,46 @@ def test_tflint_preset_pins_its_plugin_version() -> None:
     assert 'preset  = "recommended"' in text
 
 
+PRESET_RULES = (
+    "terraform_documented_variables",
+    "terraform_documented_outputs",
+    "terraform_typed_variables",
+    "terraform_naming_convention",
+    "terraform_comment_syntax",
+    "terraform_unused_declarations",
+    "terraform_unused_required_providers",
+    "terraform_required_version",
+    "terraform_required_providers",
+)
+
+
+def test_tflint_preset_enables_the_standards_floor() -> None:
+    """Every floor rule is enabled by name, and none is switched off."""
+    text = TFLINT_PRESET.read_text(encoding="utf-8")
+    for rule in PRESET_RULES:
+        assert f'rule "{rule}" {{\n  enabled = true\n}}' in text
+    assert "enabled = false" not in text
+
+
+def test_ci_proves_the_preset_reports_each_new_rule() -> None:
+    """Each rule added for PLAT-355 has a fixture CI lints with the real preset."""
+    jobs = parse((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))["jobs"]
+    assert isinstance(jobs, dict)
+    rules_job = jobs["terraform-lint-rules"]
+    assert isinstance(rules_job, dict)
+    strategy = rules_job["strategy"]
+    assert isinstance(strategy, dict)
+    matrix = strategy["matrix"]
+    assert isinstance(matrix, dict)
+    expected = [*PRESET_RULES[3:], "terraform_standard_module_structure"]
+    assert sorted(matrix["rule"]) == sorted(expected)
+    for rule in expected:
+        assert any((TERRAFORM_FIXTURES / "rules" / rule).glob("*.tf"))
+    gate = jobs["all-checks-passed"]
+    assert isinstance(gate, dict)
+    assert "terraform-lint-rules" in gate["needs"]
+
+
 def test_ci_proves_terraform_lint_passes_clean_and_fails_each_gate() -> None:
     """CI runs the workflow on a clean fixture and the action on one fixture per gate."""
     jobs = parse((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))["jobs"]
@@ -791,8 +835,10 @@ def test_ci_proves_terraform_lint_passes_clean_and_fails_each_gate() -> None:
     assert isinstance(gates, dict)
     strategy = gates["strategy"]
     assert isinstance(strategy, dict)
-    assert strategy["matrix"] == {"gate": ["fmt", "validate", "tflint"]}
-    for name in ("clean", "fmt", "validate", "tflint"):
+    assert strategy["matrix"] == {
+        "gate": ["fmt", "validate", "tflint", "tflint-disables"]
+    }
+    for name in ("clean", "fmt", "validate", "tflint", "tflint-disables"):
         assert any((TERRAFORM_FIXTURES / name).glob("*.tf"))
     gate = jobs["all-checks-passed"]
     assert isinstance(gate, dict)

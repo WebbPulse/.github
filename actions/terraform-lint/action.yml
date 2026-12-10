@@ -1,7 +1,9 @@
 name: Terraform lint
 description: >-
   Runs terraform fmt -check, terraform init and validate, and tflint over the listed
-  Terraform directories, reporting every failure before failing. Private registry
+  Terraform directories, reporting every failure before failing. A directory with its
+  own tflint config is linted with the org preset too, and every tflint-ignore
+  annotation or local rule or plugin disable needs an unexpired allowlist entry. Private registry
   module sources are repointed at their public git repository, or at this checkout,
   and private providers are installed from their public GitHub release after a check
   against the lock file, so init needs no registry token. Expects terraform, tflint and
@@ -46,6 +48,13 @@ inputs:
       public GitHub release, checked against the lock file's zh hashes.
     required: false
     default: "true"
+  allowlist:
+    description: >-
+      Path, relative to the repository root, of the TOML allowlist of tflint disables.
+      Each [[allow]] entry names a rule, a path glob, a ticket and an expiry date. A
+      missing file means no exceptions.
+    required: false
+    default: ".github/terraform-lint.toml"
   github-token:
     description: "Token tflint --init uses to download plugins without hitting the anonymous rate limit."
     required: false
@@ -53,7 +62,7 @@ inputs:
 
 outputs:
   failed-gates:
-    description: "The gates that failed, separated by spaces: any of fmt, validate and tflint."
+    description: "The gates that failed, separated by spaces: any of fmt, validate, tflint and tflint-disables."
     value: ${{ steps.lint.outputs.failed-gates }}
 
 runs:
@@ -77,6 +86,7 @@ runs:
         TERRAFORM_LINT_INIT_BACKEND: ${{ inputs.init-backend }}
         TERRAFORM_LINT_REGISTRY_MODULES: ${{ inputs.registry-modules }}
         TERRAFORM_LINT_MIRROR_PRIVATE_PROVIDERS: ${{ inputs.mirror-private-providers }}
+        TERRAFORM_LINT_ALLOWLIST: ${{ inputs.allowlist }}
       run: |
         set -euo pipefail
         python "$TERRAFORM_LINT_SCRIPT" \
@@ -87,4 +97,5 @@ runs:
           --default-tflint-config "$TERRAFORM_LINT_DEFAULT_TFLINT_CONFIG" \
           --init-backend "$TERRAFORM_LINT_INIT_BACKEND" \
           --registry-modules "$TERRAFORM_LINT_REGISTRY_MODULES" \
-          --mirror-private-providers "$TERRAFORM_LINT_MIRROR_PRIVATE_PROVIDERS"
+          --mirror-private-providers "$TERRAFORM_LINT_MIRROR_PRIVATE_PROVIDERS" \
+          --allowlist "$TERRAFORM_LINT_ALLOWLIST"

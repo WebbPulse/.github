@@ -2744,15 +2744,40 @@ in this order:
 2. **tflint.** `tflint --init` once per config, then `tflint --chdir=<dir>`. The config
    is `tflint-config` when set, else the directory's own `.tflint.hcl`, else the org
    preset [`templates/tflint.hcl`](../../templates/tflint.hcl): the terraform ruleset's
-   `recommended` preset plus documented and typed variables and outputs, and the aws
-   ruleset pinned to an exact version.
-3. **validate.** `terraform init -input=false`, with `-backend=false` unless the directory
+   `recommended` preset plus documented and typed variables and outputs, snake_case
+   naming (`terraform_naming_convention`), `#` comments (`terraform_comment_syntax`), no
+   unused declarations or required providers, `required_version` and
+   `required_providers` declared, and the aws ruleset pinned to an exact version. Module
+   directories are also held to `terraform_standard_module_structure`
+   (`--enable-rule`). Since 3.49.0 a directory linted with any other config is linted
+   with the preset as well, so a local config can add rules but not drop them.
+3. **tflint-disables.** Since 3.49.0 (PLAT-355), every `tflint-ignore` or
+   `tflint-ignore-file` annotation in a directory's `.tf` files, and every `rule` or
+   `plugin` block a local or `tflint-config` file sets to `enabled = false`, fails this
+   gate unless the `allowlist` file has an unexpired entry for it. The allowlist has the
+   same shape as `dependency-pins`': `rule` is the rule, `all`, or `plugin:<name>`;
+   `path` is a glob over the file holding the disable; `ticket` names the ticket that
+   removes it; `expires` is the last day it is honoured.
+
+   ```toml
+   [[allow]]
+   rule = "terraform_unused_declarations"
+   path = "terraform/main.tf"
+   ticket = "PLAT-123"
+   expires = 2027-01-31
+   ```
+
+   An invalid or expired entry fails the gate itself, and an entry that allows nothing
+   prints a warning. An allowlisted config disable of a `terraform_` or `aws_` rule is
+   passed to the preset run as `--disable-rule`.
+4. **validate.** `terraform init -input=false`, with `-backend=false` unless the directory
    is a root and `init-backend` is true, and `-lockfile=readonly` when a
    `.terraform.lock.hcl` is committed; then `terraform validate`.
 
 Every gate runs over every directory even after a failure, so one run reports
 everything. Failures are error annotations, the step summary has a table per directory,
-and the `failed-gates` output lists the gates that failed.
+the summary lists every failure, and the `failed-gates` output lists the gates that
+failed.
 
 `terraform init` needs no registry token:
 
@@ -2801,6 +2826,7 @@ group per caller workflow and ref that cancels superseded runs.
 | `init-backend` | `false` | Initialise roots with their backend. Needs credentials the workflow does not have; leave off unless the caller provides them. |
 | `registry-modules` | `git` | `git`, `checkout` or `none`: how registry module sources are installed. |
 | `mirror-private-providers` | `true` | Mirror `terraform.webbpulse.com` providers from their GitHub releases. |
+| `allowlist` | `.github/terraform-lint.toml` | TOML allowlist of tflint disables. A missing file means none. Since 3.49.0. |
 | `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller

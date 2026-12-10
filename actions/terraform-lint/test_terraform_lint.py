@@ -57,10 +57,16 @@ echo "tflint $*" >> "$STUB_LOG"
 for argument in "$@"; do
   case "$argument" in
     --chdir=*) directory="${argument#--chdir=}" ;;
+    --config=*) config="${argument#--config=}" ;;
   esac
 done
 if [ -n "${directory:-}" ] && [ -e "$directory/FAIL_TFLINT" ]; then
   echo "$directory/main.tf:1:1: Warning - no type (terraform_typed_variables)"
+  exit 2
+fi
+if [ -n "${directory:-}" ] && [ -e "$directory/FAIL_PRESET" ] \
+  && [ "$(basename "${config:-}")" = "tflint.hcl" ]; then
+  echo "$directory/main.tf:1:1: Notice - undocumented (terraform_documented_variables)"
   exit 2
 fi
 """
@@ -422,16 +428,304 @@ def test_cached_provider_not_matching_the_lock_comes_from_the_registry(
     assert not (Path(stubs["RUNNER_TEMP"]) / "terraform-lint" / "terraformrc").exists()
 
 
-def test_directory_tflint_config_wins_over_the_preset(
+def test_directory_tflint_config_runs_alongside_the_preset(
     tmp_path: Path, stubs: dict[str, str]
 ) -> None:
-    """A directory's own .tflint.hcl is used when no tflint-config is given."""
+    """A directory's own .tflint.hcl is used, and the preset still runs after it."""
     repo = tmp_path / "repo"
     write(repo / "terraform" / "main.tf", "")
     own = write(repo / "terraform" / ".tflint.hcl", "")
     assert run(repo, stubs).returncode == 0
-    assert f"--config={own.resolve()}" in log(stubs)
-    assert f"--config={PRESET}" not in log(stubs)
+    lint_lines = [line for line in log(stubs).splitlines() if "--chdir=" in line]
+    assert [line.split("--config=")[1].split()[0] for line in lint_lines] == [
+        str(own.resolve()),
+        str(PRESET),
+    ]
+
+
+def test_a_local_config_cannot_drop_preset_findings(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A finding only the preset reports fails tflint even with a local config."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "terraform" / ".tflint.hcl", "")
+    write(repo / "terraform" / "FAIL_PRESET", "")
+    result = run(repo, stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint"
+    assert "error: tflint: terraform: org preset: 1 issue(s)" in result.stdout
+
+
+def test_module_directories_hold_the_standard_module_structure(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """Only module directories lint with terraform_standard_module_structure."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "modules" / "x" / "main.tf", "")
+    assert run(repo, stubs, "--module-directories", "modules/x").returncode == 0
+    lint_lines = [line for line in log(stubs).splitlines() if "--chdir=" in line]
+    root_line = next(line for line in lint_lines if "/terraform " in line)
+    module_line = next(line for line in lint_lines if "/modules/x " in line)
+    assert "--enable-rule=terraform_standard_module_structure" in module_line
+    assert "--enable-rule" not in root_line
+
+
+TODAY = "2026-12-09"
+
+
+def disables_repo(root: Path, allowlist: str = "") -> Path:
+    """Create a repository whose root module ignores one tflint rule inline.
+
+    Args:
+        root: Where to create it.
+        allowlist: The allowlist file's contents; empty writes no allowlist.
+
+    Returns:
+        The repository root.
+    """
+    repo = root / "repo"
+    write(
+        repo / "terraform" / "main.tf",
+        """\
+        # tflint-ignore: terraform_unused_declarations
+        locals {
+          unused = 1
+        }
+        """,
+    )
+    if allowlist:
+        write(repo / ".github" / "terraform-lint.toml", allowlist)
+    return repo
+
+
+def run_with_summary(
+    repo: Path, environment: dict[str, str], *arguments: str
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run the script with a step summary file and a fixed date.
+
+    Args:
+        repo: The repository root.
+        environment: The stub environment.
+        arguments: Extra command line arguments.
+
+    Returns:
+        The completed process and the step summary it wrote.
+    """
+    summary = Path(environment["HOME"]) / "summary.md"
+    result = run(
+        repo,
+        environment | {"GITHUB_STEP_SUMMARY": str(summary)},
+        "--today",
+        TODAY,
+        *arguments,
+    )
+    return result, summary.read_text(encoding="utf-8")
+
+
+def test_unallowlisted_annotation_fails_tflint_disables(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A tflint-ignore with no allowlist entry fails its own gate and is summarised."""
+    result, summary = run_with_summary(disables_repo(tmp_path), stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint-disables"
+    message = (
+        "terraform/main.tf:1: tflint-ignore annotation disables "
+        "terraform_unused_declarations with no unexpired [[allow]] entry in "
+        ".github/terraform-lint.toml"
+    )
+    assert f"error: tflint-disables: terraform: {message}" in result.stdout
+    assert "| `terraform` | pass | pass | pass | fail |" in summary
+    assert f"- tflint-disables: terraform: {message}" in summary
+
+
+def test_allowlisted_annotation_passes(tmp_path: Path, stubs: dict[str, str]) -> None:
+    """A current entry naming the rule, a matching path and a ticket allows it."""
+    allowlist = """\
+        [[allow]]
+        rule = "terraform_unused_declarations"
+        path = "terraform/*.tf"
+        ticket = "PLAT-1"
+        expires = 2027-01-31
+        """
+    result, summary = run_with_summary(disables_repo(tmp_path, allowlist), stubs)
+    assert result.returncode == 0, result.stdout
+    assert failed_gates(stubs) == ""
+    assert "### Failures" not in summary
+
+
+@pytest.mark.parametrize(
+    ("rule", "path"),
+    [
+        ("terraform_unused_declarations", "elsewhere/*.tf"),
+        ("terraform_naming_convention", "terraform/*.tf"),
+    ],
+)
+def test_entry_for_another_rule_or_path_allows_nothing(
+    tmp_path: Path, stubs: dict[str, str], rule: str, path: str
+) -> None:
+    """An entry must match both the rule and the path."""
+    allowlist = f"""\
+        [[allow]]
+        rule = "{rule}"
+        path = "{path}"
+        ticket = "PLAT-1"
+        expires = 2027-01-31
+        """
+    result, _ = run_with_summary(disables_repo(tmp_path, allowlist), stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint-disables"
+    assert "allows nothing; remove it" in result.stdout
+
+
+def test_expired_entry_fails_and_allows_nothing(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """An expired entry is itself a failure, and the disable it named fails too."""
+    allowlist = """\
+        [[allow]]
+        rule = "terraform_unused_declarations"
+        path = "terraform/main.tf"
+        ticket = "PLAT-1"
+        expires = 2026-12-08
+        """
+    result, summary = run_with_summary(disables_repo(tmp_path, allowlist), stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint-disables"
+    expired = (
+        "tflint-disables: .github/terraform-lint.toml:1: the exception for PLAT-1 "
+        "expired on 2026-12-08"
+    )
+    assert f"error: {expired}" in result.stdout
+    assert "terraform/main.tf:1: tflint-ignore annotation" in result.stdout
+    assert f"- {expired}" in summary
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        ('rule = "x"\npath = "*"\nexpires = 2027-01-31\n', "`ticket` must name"),
+        ('rule = "x"\npath = "*"\nticket = "PLAT-1"\n', "`expires` must be a date"),
+        ('path = "*"\nticket = "PLAT-1"\nexpires = 2027-01-31\n', "`rule` must name"),
+    ],
+)
+def test_invalid_entry_fails(
+    tmp_path: Path, stubs: dict[str, str], entry: str, problem: str
+) -> None:
+    """An entry missing its ticket, expiry or rule fails the gate."""
+    result, _ = run_with_summary(disables_repo(tmp_path, f"[[allow]]\n{entry}"), stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint-disables"
+    assert problem in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("annotation", "rules"),
+    [
+        ("// tflint-ignore: aws_a, aws_b", ["aws_a", "aws_b"]),
+        (
+            "# tflint-ignore-file: terraform_comment_syntax",
+            ["terraform_comment_syntax"],
+        ),
+        ("/* tflint-ignore: all */", ["all"]),
+    ],
+)
+def test_every_annotation_form_is_a_disable(
+    tmp_path: Path, stubs: dict[str, str], annotation: str, rules: list[str]
+) -> None:
+    """Line, block and file-wide annotations each disable every rule they list."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "nested" / "main.tf", f"{annotation}\n")
+    write(repo / "terraform" / "main.tf", "")
+    result, _ = run_with_summary(repo, stubs)
+    assert result.returncode == 1
+    found = [
+        line.split(" disables ")[1].split()[0]
+        for line in result.stdout.splitlines()
+        if line.startswith("error: tflint-disables: terraform: ")
+    ]
+    assert found == rules
+
+
+def config_disable_repo(root: Path, allowlist: str = "") -> Path:
+    """Create a repository whose own .tflint.hcl disables a rule and a plugin.
+
+    Args:
+        root: Where to create it.
+        allowlist: The allowlist file's contents; empty writes no allowlist.
+
+    Returns:
+        The repository root.
+    """
+    repo = root / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(
+        repo / "terraform" / ".tflint.hcl",
+        """\
+        plugin "aws" {
+          enabled = false
+        }
+
+        rule "terraform_naming_convention" {
+          enabled = false
+        }
+
+        rule "terraform_documented_outputs" {
+          enabled = true
+        }
+        """,
+    )
+    if allowlist:
+        write(repo / ".github" / "terraform-lint.toml", allowlist)
+    return repo
+
+
+def test_unallowlisted_config_disables_fail(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A local config switching a rule or plugin off fails; enabling one does not."""
+    result, _ = run_with_summary(config_disable_repo(tmp_path), stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint-disables"
+    assert (
+        "terraform/.tflint.hcl:1: enabled = false in a tflint config disables "
+        "plugin:aws"
+    ) in result.stdout
+    assert (
+        "terraform/.tflint.hcl:5: enabled = false in a tflint config disables "
+        "terraform_naming_convention"
+    ) in result.stdout
+    assert "terraform_documented_outputs" not in result.stdout
+
+
+def test_allowlisted_config_disable_reaches_the_preset_run(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """An allowlisted rule disable is passed to the preset run as --disable-rule."""
+    allowlist = """\
+        [[allow]]
+        rule = "plugin:aws"
+        path = "terraform/.tflint.hcl"
+        ticket = "PLAT-1"
+        expires = 2027-01-31
+
+        [[allow]]
+        rule = "terraform_naming_convention"
+        path = "terraform/.tflint.hcl"
+        ticket = "PLAT-2"
+        expires = "2027-01-31"
+        """
+    result, _ = run_with_summary(config_disable_repo(tmp_path, allowlist), stubs)
+    assert result.returncode == 0, result.stdout
+    preset_line = next(
+        line
+        for line in log(stubs).splitlines()
+        if "--chdir=" in line and f"--config={PRESET}" in line
+    )
+    assert "--disable-rule=terraform_naming_convention" in preset_line
+    assert "plugin:aws" not in preset_line
 
 
 @pytest.mark.parametrize(
@@ -443,6 +737,10 @@ def test_directory_tflint_config_wins_over_the_preset(
         (["--init-backend", "yes"], 'init-backend must be "true" or "false"'),
         (["--registry-modules", "s3"], "registry-modules must be"),
         (["--tflint-config", "absent.hcl"], "tflint-config absent.hcl does not exist"),
+        (
+            ["--today", "tomorrow"],
+            'today must be an ISO date such as 2027-01-31, not "tomorrow"',
+        ),
     ],
 )
 def test_usage_errors_exit_2(

@@ -53,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gate: [fmt, validate, tflint]
+        gate: [fmt, validate, tflint, tflint-disables]
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,6 +92,56 @@ jobs:
             exit 1
           fi
 
+  terraform-lint-rules:
+    name: The tflint preset enforces ${{ matrix.rule }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        rule:
+          - terraform_naming_convention
+          - terraform_comment_syntax
+          - terraform_unused_declarations
+          - terraform_unused_required_providers
+          - terraform_required_version
+          - terraform_required_providers
+          - terraform_standard_module_structure
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+        with:
+          tflint_version: v0.66.0
+          checksums: 22be11cadc25cd02401e94c0ccc91aa63467debb8485c2a755d98f4c0a9d1e2e
+
+      - name: Require the preset to report this rule on its fixture
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RULE: ${{ matrix.rule }}
+        run: |
+          set -euo pipefail
+          preset="$GITHUB_WORKSPACE/templates/tflint.hcl"
+          tflint --init --config="$preset"
+          flags=()
+          if [ "$RULE" = terraform_standard_module_structure ]; then
+            flags+=("--enable-rule=$RULE")
+          fi
+          if [ "$RULE" = terraform_comment_syntax ]; then
+            printf '%s\n' '// Wrong comment syntax, written at run time.' >> "tests/fixtures/terraform-lint/rules/$RULE/main.tf"
+          fi
+          status=0
+          output="$(tflint --chdir="tests/fixtures/terraform-lint/rules/$RULE" --config="$preset" "${flags[@]}" --format=compact --no-color)" || status=$?
+          echo "$output"
+          if [ "$status" -eq 0 ] || ! grep -q "($RULE)$" <<< "$output"; then
+            echo "::error::Expected the preset to report $RULE on its fixture; exit status was $status."
+            exit 1
+          fi
+
   action-tests:
     name: Test composite actions
     runs-on: ubuntu-latest
@@ -124,7 +174,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, action-tests]
     if: always()
     steps:
       - name: Check out the repository

@@ -23,3 +23,5 @@ output "name" {
   description = "The name, read back through a resource."
   value       = terraform_data.echo.output
 }
+
+provider "webbpulse" {}

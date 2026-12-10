@@ -70,6 +70,15 @@ on:
         type: boolean
         required: false
         default: true
+      allowlist:
+        description: >-
+          Path, relative to the repository root, of the TOML allowlist of tflint
+          disables. Every tflint-ignore annotation, and every rule or plugin a local
+          tflint config sets to enabled = false, needs an [[allow]] entry naming the
+          rule, a path glob, a ticket and an expiry date. A missing file means none.
+        type: string
+        required: false
+        default: ".github/terraform-lint.toml"
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose actions/terraform-lint and tflint preset run.
@@ -80,7 +89,7 @@ on:
         default: "v3"
     outputs:
       failed-gates:
-        description: "The gates that failed, separated by spaces: any of fmt, validate and tflint."
+        description: "The gates that failed, separated by spaces: any of fmt, validate, tflint and tflint-disables."
         value: ${{ jobs.terraform-lint.outputs.failed-gates }}
 
 permissions:
@@ -171,6 +180,7 @@ jobs:
           init-backend: ${{ inputs.init-backend }}
           registry-modules: ${{ inputs.registry-modules }}
           mirror-private-providers: ${{ inputs.mirror-private-providers }}
+          allowlist: ${{ inputs.allowlist }}
 
       - name: Save the Terraform provider cache
         if: ${{ !cancelled() && steps.provider-cache.outputs.cache-hit != 'true' }}
