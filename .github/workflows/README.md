@@ -52,6 +52,7 @@ from the project environment without a `uv run` prefix.
 | `Security` | `security-commands` non empty | |
 | `Tests (<domain>)` | one per discovered domain, after `domains-filter` | `fail-fast: false`, so a two-domain break needs one run, not two. |
 | `Tests (shared)` | `run-shared` is true | Everything outside the domain directories. Whole suite when there are none. |
+| `Coverage gate` | `coverage_min_lines` or `coverage_min_branches` non empty, and no shard failed | Combines every shard's coverage.py data, writes a job summary table of the line and branch totals, and fails below a threshold. Gated only when the whole suite ran: with `domains-filter` set or `run-shared` false it reports without failing. |
 | `all-checks-passed` | always | The context to require. See [Merging: auto-merge on green](#merging-auto-merge-on-green). |
 
 ### Domains are directories
@@ -162,6 +163,9 @@ needed to adopt this.
 | `pytest-args` | string | `""` | Appended to every pytest run. **Not for paths.** |
 | `pytest-workers` | string | `auto` | Value for xdist `-n`. Empty omits `-n` for a suite that is not xdist safe. |
 | `coverage-source` | string | `app` | Package measured by coverage. |
+| `coverage_min_lines` | string | `""` | Minimum combined line coverage, 0 to 100. At or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
+| `coverage_min_branches` | string | `""` | Minimum combined branch coverage, 0 to 100. Setting it adds `--cov-branch` to every shard. Empty turns the gate off. Since 3.60.0. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`tools/coverage-gate`](../../tools/coverage-gate/coverage_gate.py) the coverage gate runs, with coverage.py installed from its hashed `requirements.txt`. Empty uses the commit this workflow was called at (`job.workflow_sha`); see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Ignored on `WebbPulse/.github`, which uses the commit under test. |
 | `test-env-json` | string | `{}` | Env vars exported before pytest. Not for secrets: inputs appear in the log. |
 | `domains-filter` | string | `""` | JSON array intersected with the discovered domains. `[]` means no domain shards. Empty means no filtering. |
 | `run-shared` | boolean | `true` | False skips the `shared` shard. |
@@ -260,6 +264,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `format-check-command` | string | `""` | Empty skips the step. |
 | `typecheck-command` | string | `npm run type-check` | Empty skips the step. |
 | `test-command` | string | `npm test -- --run --coverage` | Empty skips the step. |
+| `coverage_min_lines` / `coverage_min_branches` | string | `""` | Minimum Vitest v8 line and branch coverage, 0 to 100, checked after the unit tests from `coverage/coverage-summary.json` (the `json-summary` reporter) or else `coverage/coverage-final.json` (the default `json` reporter) under `working-directory`. Writes a job summary table; at or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
 | `build-command` | string | `npm run build` | Empty skips the step. |
 | `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
 | `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `madge --circular --extensions ts,tsx`. madge 8.0.0 and its whole dependency tree are installed with `npm ci` from the hashed lockfile in [`tools/madge`](../../tools/madge/package-lock.json) of this repository at `tooling-ref`, outside the caller's tree. Empty skips the check. |
@@ -270,7 +275,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
-| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
