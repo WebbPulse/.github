@@ -50,6 +50,61 @@ on:
         type: string
         required: false
         default: "npm test -- --run --coverage"
+      coverage_min_lines:
+        description: >-
+          Minimum line coverage, a percentage from 0 to 100, for the coverage gate after the
+          unit tests. The gate reads the Vitest v8 report in working-directory's coverage
+          directory, coverage-summary.json from the json-summary reporter or else
+          coverage-final.json from the default json reporter, so test-command must run with
+          --coverage. It writes a job summary table of the line and branch totals and fails
+          when the total is below this value; at or above it passes. Empty, the default,
+          turns the gate off.
+        type: string
+        required: false
+        default: ""
+      coverage_min_branches:
+        description: >-
+          Minimum branch coverage, a percentage from 0 to 100, for the same coverage gate.
+          Empty, the default, leaves branch coverage unchecked.
+        type: string
+        required: false
+        default: ""
+      property_tests:
+        description: >-
+          Run the fast-check property tests in their own Property tests job, which
+          all-checks-passed requires. The job resolves a profile and seed, records them in
+          the log and job summary, and runs property_tests_command with
+          WEBBPULSE_PROPERTY_PROFILE, WEBBPULSE_PROPERTY_EXAMPLES and
+          WEBBPULSE_PROPERTY_SEED set; the project passes the last two to
+          fc.configureGlobal as numRuns and seed in its Vitest setup file. fast-check
+          prints the shrunk counterexample and its seed on failure. False, the default,
+          skips the job and changes nothing else.
+        type: boolean
+        required: false
+        default: false
+      property_tests_command:
+        description: >-
+          Command the property test job runs. The default runs the Vitest tests whose full
+          name contains @property.
+        type: string
+        required: false
+        default: "npx vitest run --testNamePattern @property"
+      property_tests_profile:
+        description: >-
+          Property test profile: ci runs 200 examples per property seeded from the commit
+          under test, deep runs 5000 seeded from the run id. Empty, the default, picks deep
+          for a schedule event and ci otherwise, so a nightly caller gets the deep profile
+          without setting this.
+        type: string
+        required: false
+        default: ""
+      property_tests_seed:
+        description: >-
+          Seed for the property tests, an integer from 0 to 4294967295, to replay a failure
+          with the seed its log recorded. Empty, the default, derives it from the profile.
+        type: string
+        required: false
+        default: ""
       audit-level:
         description: >-
           Minimum severity that fails the dependency audit: low, moderate, high or
@@ -120,11 +175,12 @@ on:
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/madge lockfile the circular-imports check
-          installs madge from, and whose actions/all-needs-passed gates the
-          all-checks-passed job. Empty, the default, uses the commit this workflow was
-          called at (job.workflow_sha), so a caller that pins uses: by SHA runs checker
-          code from that same SHA. Set it only to override that commit. On
-          WebbPulse/.github itself the commit under test is used instead.
+          installs madge from, whose tools/coverage-gate checks the coverage thresholds,
+          whose tools/property-tests resolves the property test settings, and whose actions/all-needs-passed gates the all-checks-passed job. Empty,
+          the default, uses the commit this workflow was called at (job.workflow_sha),
+          so a caller that pins uses: by SHA runs checker code from that same SHA. Set
+          it only to override that commit. On WebbPulse/.github itself the commit under
+          test is used instead.
         type: string
         required: false
         default: ""
@@ -308,7 +364,7 @@ jobs:
 
       - name: Resolve the tooling ref
         id: tooling-ref
-        if: inputs.circular-imports-path != ''
+        if: inputs.circular-imports-path != '' || (inputs.test-command != '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != ''))
         shell: bash
         env:
           TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
@@ -320,24 +376,31 @@ jobs:
           fi
           echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
 
-      - name: Check out the madge lockfile
-        if: inputs.circular-imports-path != ''
+      - name: Check out the check tooling
+        if: inputs.circular-imports-path != '' || (inputs.test-command != '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != ''))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
           ref: ${{ steps.tooling-ref.outputs.ref }}
           path: .typescript-ci-tooling
-          sparse-checkout: tools/madge
+          sparse-checkout: |
+            tools/madge
+            tools/coverage-gate
           persist-credentials: false
 
-      - name: Install madge from its lockfile
-        if: inputs.circular-imports-path != ''
+      - name: Move the check tooling out of the workspace
+        if: inputs.circular-imports-path != '' || (inputs.test-command != '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != ''))
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           mv .typescript-ci-tooling/tools/madge "$RUNNER_TEMP/madge"
+          mv .typescript-ci-tooling/tools/coverage-gate "$RUNNER_TEMP/coverage-gate"
           rm -rf .typescript-ci-tooling
-          npm ci --prefix "$RUNNER_TEMP/madge" --ignore-scripts --no-audit --no-fund
+
+      - name: Install madge from its lockfile
+        if: inputs.circular-imports-path != ''
+        working-directory: ${{ github.workspace }}
+        run: npm ci --prefix "$RUNNER_TEMP/madge" --ignore-scripts --no-audit --no-fund
 
       - name: Check circular imports
         if: inputs.circular-imports-path != ''
@@ -360,6 +423,20 @@ jobs:
       - name: Unit tests
         if: inputs.test-command != ''
         run: ${{ inputs.test-command }}
+
+      - name: Gate the unit test coverage
+        if: inputs.test-command != '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '')
+        env:
+          MIN_LINES: ${{ inputs.coverage_min_lines }}
+          MIN_BRANCHES: ${{ inputs.coverage_min_branches }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/coverage-gate/coverage_gate.py" \
+            --format vitest \
+            --report coverage \
+            --min-lines "$MIN_LINES" \
+            --min-branches "$MIN_BRANCHES" \
+            --title "TypeScript unit test coverage"
 
       - name: Apply the build environment
         if: inputs.build-command != ''
@@ -522,11 +599,176 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  property-tests:
+    name: Property tests
+    if: inputs.property_tests
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable corepack for pnpm
+        if: inputs.package-manager == 'pnpm'
+        run: corepack enable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || format('{0}/{1}', inputs.working-directory, inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json') }}
+
+      - name: Validate the CodeArtifact inputs
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          AWS_REGION_INPUT: ${{ inputs.aws-region }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -n "$CODEARTIFACT_REPOSITORY" ] || MISSING="$MISSING codeartifact-repository"
+          [ -n "$AWS_REGION_INPUT" ] || MISSING="$MISSING aws-region"
+          if [ -n "$MISSING" ]; then
+            echo "codeartifact-domain is set, so these inputs are required too:$MISSING"
+            exit 1
+          fi
+          if [ -z "$CODEARTIFACT_NAMESPACE" ]; then
+            echo "::error::codeartifact-namespace is empty. Pass the npm scope to bind, for example @webbpulse. Without it the npm login rewrites the default registry and proxies the whole public npm registry through CodeArtifact."
+            exit 1
+          fi
+          case "$CODEARTIFACT_NAMESPACE" in
+            @*) ;;
+            *)
+              echo "::error::codeartifact-namespace must start with @, got $CODEARTIFACT_NAMESPACE."
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+          else
+            echo "Reading CodeArtifact through this repository's CI role."
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials for CodeArtifact
+        if: inputs.codeartifact-domain != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+      - name: Log in to CodeArtifact for npm
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          aws codeartifact login \
+            --tool npm \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --repository "$CODEARTIFACT_REPOSITORY" \
+            --namespace "$CODEARTIFACT_NAMESPACE"
+
+      - name: Install dependencies
+        env:
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          if [ -n "$INSTALL_COMMAND" ]; then
+            eval "$INSTALL_COMMAND"
+          elif [ "$PACKAGE_MANAGER" = "pnpm" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          else
+            npm ci --no-progress
+          fi
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the property test tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .typescript-ci-property-tooling
+          sparse-checkout: tools/property-tests
+          persist-credentials: false
+
+      - name: Move the property test tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .typescript-ci-property-tooling/tools/property-tests "$RUNNER_TEMP/property-tests"
+          rm -rf .typescript-ci-property-tooling
+
+      - name: Resolve the property test settings
+        env:
+          PROFILE_INPUT: ${{ inputs.property_tests_profile }}
+          SEED_INPUT: ${{ inputs.property_tests_seed }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 "$RUNNER_TEMP/property-tests/property_settings.py"
+
+      - name: Run the property tests
+        run: ${{ inputs.property_tests_command }}
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
-    needs: [typescript-ci, playwright]
+    needs: [typescript-ci, playwright, property-tests]
     if: always()
     steps:
       - name: Resolve the tooling ref

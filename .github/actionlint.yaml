@@ -1,4 +1,4 @@
 paths:
-  .github/workflows/{dependency-pins,standards,terraform-lint,typescript-ci,workflow-lint}.yml:
+  .github/workflows/{dependency-pins,python-ci,standards,terraform-lint,typescript-ci,workflow-lint}.yml:
     ignore:
       - 'property "workflow_sha" is not defined in object type'
