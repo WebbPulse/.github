@@ -1,0 +1,7 @@
+description = "Changeset-shaped markdown is banned in a repository that does not track .changeset/config.json."
+expect = [
+  ".changeset/brave-owls-sing.md:1: markdown",
+]
+
+[head]
+".changeset/brave-owls-sing.md" = "---\n\"@webbpulse/ui\": minor\n---\n\nAdd a button.\n"

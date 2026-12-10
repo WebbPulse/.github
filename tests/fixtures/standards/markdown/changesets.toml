@@ -1,0 +1,12 @@
+description = "A repository that tracks the Changesets config may track pending .changeset/*.md entries, and only those."
+expect = [
+  ".changeset/nested/entry.md:1: markdown",
+  "packages/ui/.changeset/entry.md:1: markdown",
+]
+
+[head]
+".changeset/config.json" = "{\"changelog\": \"@changesets/cli/changelog\", \"baseBranch\": \"main\"}\n"
+".changeset/brave-owls-sing.md" = "---\n\"@webbpulse/ui\": minor\n---\n\nAdd a button.\n"
+".changeset/quiet-foxes-run.md" = "---\n\"@webbpulse/tsconfig\": patch\n---\n\nFix a path.\n"
+".changeset/nested/entry.md" = "nested\n"
+"packages/ui/.changeset/entry.md" = "not at the root\n"
