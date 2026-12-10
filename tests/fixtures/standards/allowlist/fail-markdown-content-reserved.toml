@@ -1,0 +1,20 @@
+description = "Content directories may not be .github or .claude, or under them."
+expect = [
+  ".claude/notes/plan.md:1: markdown",
+  ".github/standards.toml:1: allowlist",
+  ".github/standards.toml:1: allowlist",
+  ".github/standards.toml:1: allowlist",
+]
+expect_messages = [
+  "`[markdown] content` entry `.github` may not be under `.github` or `.claude`",
+  "`[markdown] content` entry `.claude` may not be under `.github` or `.claude`",
+  "`[markdown] content` entry `.claude/notes` may not be under `.github` or `.claude`",
+]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = [".github", ".claude", ".claude/notes"]
+decision = "PLAT-411"
+'''
+".claude/notes/plan.md" = "plan\n"

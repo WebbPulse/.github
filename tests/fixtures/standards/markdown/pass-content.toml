@@ -1,0 +1,11 @@
+description = "Markdown under a declared content directory, at any depth, is content rather than a document."
+expect = []
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = ["content/posts"]
+decision = "PLAT-411"
+'''
+"content/posts/hello.md" = "post\n"
+"content/posts/2026/12/launch.md" = "post\n"

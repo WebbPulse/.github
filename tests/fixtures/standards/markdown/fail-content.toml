@@ -1,0 +1,17 @@
+description = "A content directory exempts only the markdown beneath it."
+expect = [
+  "content/drafts/idea.md:1: markdown",
+  "content/posts.md:1: markdown",
+  "docs/design.md:1: markdown",
+]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = ["content/posts"]
+decision = "PLAT-411"
+'''
+"content/posts/hello.md" = "post\n"
+"content/posts.md" = "not under the directory\n"
+"content/drafts/idea.md" = "sibling directory\n"
+"docs/design.md" = "a design\n"

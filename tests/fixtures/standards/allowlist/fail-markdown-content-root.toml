@@ -1,0 +1,22 @@
+description = "The repository root cannot be a content directory."
+expect = [
+  ".github/standards.toml:1: allowlist",
+  ".github/standards.toml:1: allowlist",
+  ".github/standards.toml:1: allowlist",
+  "content/hello.md:1: markdown",
+  "notes.md:1: markdown",
+]
+expect_messages = [
+  "`[markdown] content` entry `.` must be a directory below the repository root",
+  "`[markdown] content` entry `/` must be a directory below the repository root",
+  "`[markdown] content` entry `./content` must be a plain repository-relative path",
+]
+
+[head]
+".github/standards.toml" = '''
+[markdown]
+content = [".", "/", "./content"]
+decision = "PLAT-411"
+'''
+"notes.md" = "notes\n"
+"content/hello.md" = "post\n"
