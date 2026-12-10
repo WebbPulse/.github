@@ -14,8 +14,19 @@ on:
         description: >-
           Client id of the GitHub App that creates the release branch and opens the pull
           request. Its installation needs Contents and Pull requests write on the caller.
+          Empty reads the RELEASE_APP_CLIENT_ID variable of the caller or of the environment.
         type: string
-        required: true
+        required: false
+        default: ""
+      environment:
+        description: >-
+          GitHub Environment to bind the job to, `release` in practice. A caller using a
+          reusable workflow cannot declare one itself, so it is passed here. The job then
+          reads the App key from that Environment's RELEASE_APP_PRIVATE_KEY secret, which only
+          the Environment's deployment branches can reach.
+        type: string
+        required: false
+        default: ""
       staging-branch:
         description: "Branch the release is cut from. The sha must be on it."
         type: string
@@ -54,9 +65,16 @@ on:
         required: false
         default: false
     secrets:
+      RELEASE_APP_PRIVATE_KEY:
+        description: >-
+          Private key of the GitHub App. Normally not passed: it is read from the secret of the
+          same name in the environment input's Environment, which takes precedence.
+        required: false
       app-private-key:
-        description: "Private key of the GitHub App named by app-client-id."
-        required: true
+        description: >-
+          Private key of the GitHub App, passed by the caller. Kept for callers that predate
+          the environment input; RELEASE_APP_PRIVATE_KEY wins when both are set.
+        required: false
     outputs:
       result:
         description: "One of `opened`, `existing`, `nothing-to-release`."
@@ -83,6 +101,7 @@ jobs:
     name: Cut the release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    environment: ${{ inputs.environment }}
     permissions:
       contents: read
       checks: read
@@ -93,6 +112,34 @@ jobs:
       branch: ${{ steps.open.outputs.branch || steps.resolve.outputs.branch }}
       pull-request: ${{ steps.open.outputs.pull-request || steps.resolve.outputs.pull-request }}
     steps:
+      - name: Check the release App credentials
+        id: credentials
+        env:
+          CLIENT_ID: ${{ inputs.app-client-id || vars.RELEASE_APP_CLIENT_ID }}
+          HAS_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' || secrets.app-private-key != '' }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$ENVIRONMENT" ]; then
+            WHERE="the '${ENVIRONMENT}' Environment"
+          else
+            WHERE="an Environment named by the environment input (none is set)"
+          fi
+          FAILED=0
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::error::No release App private key. Set the RELEASE_APP_PRIVATE_KEY secret in ${WHERE}, or pass the app-private-key secret."
+            FAILED=1
+          fi
+          if [ -z "$CLIENT_ID" ]; then
+            echo "::error::No release App client id. Set the RELEASE_APP_CLIENT_ID variable on the repository or in ${WHERE}, or pass the app-client-id input."
+            FAILED=1
+          fi
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
+          echo "client-id=${CLIENT_ID}" >> "$GITHUB_OUTPUT"
+
       - name: Pick and verify the commit
         id: resolve
         env:
@@ -197,8 +244,8 @@ jobs:
         if: steps.resolve.outputs.result == 'release'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ inputs.app-client-id }}
-          private-key: ${{ secrets.app-private-key }}
+          client-id: ${{ steps.credentials.outputs.client-id }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY || secrets.app-private-key }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.resolve.outputs.repository-name }}
           permission-contents: write

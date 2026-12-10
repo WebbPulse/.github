@@ -585,15 +585,108 @@ def test_open_closes_and_deletes_the_superseded_release(tmp_path: Path) -> None:
 
 
 def test_the_interface_is_callable_from_a_schedule() -> None:
-    """Only the App client id and key are required, so a schedule can call it with no sha."""
+    """Nothing is required, so a schedule can call it with no sha and no secrets passed."""
     document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     call = document[True]["workflow_call"]
     required = sorted(
         name for name, spec in call["inputs"].items() if spec.get("required")
     )
-    assert required == ["app-client-id"]
+    assert required == []
     assert call["inputs"]["sha"]["default"] == ""
-    assert call["secrets"]["app-private-key"]["required"] is True
+    assert call["inputs"]["app-client-id"]["default"] == ""
+    assert {name: spec["required"] for name, spec in call["secrets"].items()} == {
+        "RELEASE_APP_PRIVATE_KEY": False,
+        "app-private-key": False,
+    }
+
+
+def test_the_job_binds_to_the_environment_input() -> None:
+    """The job runs in the caller-named Environment, unbound by default."""
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert document[True]["workflow_call"]["inputs"]["environment"]["default"] == ""
+    assert document["jobs"]["release"]["environment"] == "${{ inputs.environment }}"
+
+
+def test_the_environment_key_wins_over_the_caller_passed_one() -> None:
+    """The token reads the Environment secret first and falls back to the caller's."""
+    token = step("token")
+    assert token["with"]["private-key"] == (
+        "${{ secrets.RELEASE_APP_PRIVATE_KEY || secrets.app-private-key }}"
+    )
+    assert token["with"]["client-id"] == "${{ steps.credentials.outputs.client-id }}"
+    assert step("credentials")["env"]["CLIENT_ID"] == (
+        "${{ inputs.app-client-id || vars.RELEASE_APP_CLIENT_ID }}"
+    )
+
+
+def test_credentials_are_checked_before_any_api_call() -> None:
+    """A missing key fails the run first, not after the commit search."""
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    ids = [entry.get("id") for entry in document["jobs"]["release"]["steps"]]
+    assert ids.index("credentials") == 0
+
+
+def test_present_credentials_pass_the_client_id_on(tmp_path: Path) -> None:
+    """With a key and a client id the check passes and outputs the id for the token."""
+    result = run_step(
+        tmp_path,
+        "credentials",
+        {},
+        CLIENT_ID="Iv23example",
+        HAS_KEY="true",
+        ENVIRONMENT="release",
+    )
+    assert result.process.returncode == 0, result.log
+    assert result.outputs == {"client-id": "Iv23example"}
+    assert result.calls == []
+
+
+def test_a_missing_key_names_the_environment_secret(tmp_path: Path) -> None:
+    """With no key from either source the run fails and says where to put it."""
+    result = run_step(
+        tmp_path,
+        "credentials",
+        {},
+        CLIENT_ID="Iv23example",
+        HAS_KEY="false",
+        ENVIRONMENT="release",
+    )
+    assert result.process.returncode == 1
+    assert "RELEASE_APP_PRIVATE_KEY secret in the 'release' Environment" in result.log
+    assert "app-private-key" in result.log
+    assert "client-id" not in result.outputs
+
+
+def test_a_missing_key_without_an_environment_points_at_the_input(
+    tmp_path: Path,
+) -> None:
+    """With no environment input the error says one is needed for the secret."""
+    result = run_step(
+        tmp_path,
+        "credentials",
+        {},
+        CLIENT_ID="Iv23example",
+        HAS_KEY="false",
+        ENVIRONMENT="",
+    )
+    assert result.process.returncode == 1
+    assert "named by the environment input (none is set)" in result.log
+
+
+def test_a_missing_client_id_is_reported_with_a_missing_key(tmp_path: Path) -> None:
+    """Both missing pieces are reported in one run."""
+    result = run_step(
+        tmp_path,
+        "credentials",
+        {},
+        CLIENT_ID="",
+        HAS_KEY="false",
+        ENVIRONMENT="release",
+    )
+    assert result.process.returncode == 1
+    assert "No release App private key" in result.log
+    assert "No release App client id" in result.log
+    assert "RELEASE_APP_CLIENT_ID variable" in result.log
 
 
 def test_the_job_reads_with_the_default_token_and_writes_only_with_the_app() -> None:
