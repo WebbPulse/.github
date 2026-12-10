@@ -8,7 +8,14 @@ every finding:
   preset, in that order of preference. Each distinct config is initialised once.
 * `terraform init` then `terraform validate`. Init runs with `-backend=false` unless
   the caller opts in for root directories, and with `-lockfile=readonly` wherever a
-  `.terraform.lock.hcl` exists.
+  `.terraform.lock.hcl` exists. Providers go through `TF_PLUGIN_CACHE_DIR`, and an init
+  that fails on a registry or network error is retried after 10 then 30 seconds, so
+  three attempts in all. An init that fails for any other reason is not retried.
+
+Terraform asks the registry for a provider's versions even when the locked version is
+already in the plugin cache, so a locked public provider whose cached copy matches one
+of the lock file's `h1:` hashes is served from the cache as a filesystem mirror and
+init does not contact its registry at all.
 
 The private registry at terraform.webbpulse.com needs a token, so before init the
 script can repoint registry module sources at the public git repository at the
@@ -24,13 +31,16 @@ error. The failed gates are written to `$GITHUB_OUTPUT` as `failed-gates`.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,12 +76,37 @@ LOCK_PROVIDER = re.compile(
     r"(?P<body>.*?)^\}",
     re.MULTILINE | re.DOTALL,
 )
+LOCK_ANY_PROVIDER = re.compile(
+    r'^provider[ \t]+"(?P<address>[^"/]+/[^"/]+/[^"/]+)"[ \t]*\{(?P<body>.*?)^\}',
+    re.MULTILINE | re.DOTALL,
+)
+LOCK_DIRECTORY_HASH = re.compile(r'"(?P<hash>h1:[A-Za-z0-9+/=]+)"')
 LOCK_VERSION = re.compile(r'^\s*version\s*=\s*"(?P<version>[^"]+)"', re.MULTILINE)
 LOCK_ZIP_HASH = re.compile(r'"zh:(?P<digest>[0-9a-f]{64})"')
 VERSION_TEXT = re.compile(
     r"^v?(?P<core>\d+(?:\.\d+){0,2})(?:-(?P<pre>[0-9A-Za-z.-]+))?$"
 )
 CONSTRAINT_TERM = re.compile(r"^(?P<operator>~>|>=|<=|!=|>|<|=)?\s*(?P<version>\S+)$")
+INIT_BACKOFF_SECONDS: tuple[float, ...] = (10.0, 30.0)
+TRANSIENT_INIT_ERROR = re.compile(
+    r"request failed after \d+ attempts"
+    r"|could not connect to"
+    r"|connection (?:refused|reset|timed out)"
+    r"|no such host"
+    r"|could not resolve host"
+    r"|temporary failure in name resolution"
+    r"|i/o timeout"
+    r"|tls handshake timeout"
+    r"|context deadline exceeded"
+    r"|client\.timeout exceeded"
+    r"|unexpected eof"
+    r"|too many requests"
+    r"|internal server error"
+    r"|bad gateway"
+    r"|service unavailable"
+    r"|gateway timeout",
+    re.IGNORECASE,
+)
 
 
 class UsageError(Exception):
@@ -252,6 +287,8 @@ class Settings:
         git_base: The base URL that `<namespace>/terraform-<provider>-<name>.git` joins.
         release_base: The base URL that provider release downloads join.
         environment: The environment every terraform and tflint command runs with.
+        init_backoff: Seconds to wait before each retry of an init that failed on a
+            registry or network error; one more attempt than there are delays.
     """
 
     root: Path
@@ -263,6 +300,7 @@ class Settings:
     git_base: str
     release_base: str
     environment: dict[str, str]
+    init_backoff: tuple[float, ...] = INIT_BACKOFF_SECONDS
 
 
 def relative(root: Path, directory: Path) -> str:
@@ -372,6 +410,49 @@ def run(
     print(output, end="" if output.endswith("\n") or not output else "\n")
     print("::endgroup::")
     return completed.returncode, output
+
+
+def is_transient_init_failure(output: str) -> bool:
+    """Say whether a failed init's output shows a registry or network error.
+
+    Args:
+        output: The combined output of the failed `terraform init`.
+
+    Returns:
+        True when a retry could succeed, False for configuration and other errors.
+    """
+    return TRANSIENT_INIT_ERROR.search(output) is not None
+
+
+def init_with_retry(
+    command: Sequence[str],
+    directory: Path,
+    environment: dict[str, str],
+    backoff: Sequence[float],
+) -> tuple[int, str]:
+    """Run `terraform init`, retrying only when it fails on a registry or network error.
+
+    Args:
+        command: The init command.
+        directory: The directory to initialise.
+        environment: The full environment.
+        backoff: Seconds to wait before each retry; one more attempt than delays.
+
+    Returns:
+        The exit status and output of the last attempt.
+    """
+    delays: list[float | None] = [*backoff, None]
+    status, output = 0, ""
+    for attempt, delay in enumerate(delays, start=1):
+        status, output = run(command, directory, environment)
+        if status == 0 or delay is None or not is_transient_init_failure(output):
+            break
+        print(
+            f"terraform init attempt {attempt} of {len(delays)} hit a registry or "
+            f"network error; retrying in {delay:g}s"
+        )
+        time.sleep(delay)
+    return status, output
 
 
 def last_line(output: str) -> str:
@@ -673,26 +754,83 @@ def mirror_providers(
     return count
 
 
-def cli_config(mirror: Path) -> str:
-    """Render a Terraform CLI config that installs private providers from the mirror.
+def directory_hash(directory: Path) -> str:
+    """Compute Terraform's `h1:` hash of an unpacked provider directory.
 
     Args:
-        mirror: The filesystem mirror's root.
+        directory: The provider's directory for one version and platform.
+
+    Returns:
+        The hash, as a lock file records it.
+    """
+    files = sorted(
+        path.relative_to(directory).as_posix()
+        for path in directory.rglob("*")
+        if path.is_file()
+    )
+    summary = "".join(
+        f"{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}\n"
+        for name in files
+    )
+    digest = hashlib.sha256(summary.encode("utf-8")).digest()
+    return "h1:" + base64.b64encode(digest).decode("ascii")
+
+
+def cached_providers(directory: Path, cache: Path, platform: str) -> list[str]:
+    """List the locked public providers the plugin cache already holds intact.
+
+    Args:
+        directory: The directory about to be initialised.
+        cache: The plugin cache directory.
+        platform: The platform terraform runs on, such as `linux_amd64`.
+
+    Returns:
+        The addresses, such as `registry.terraform.io/hashicorp/aws`, whose locked
+        version is cached for this platform with an `h1:` hash the lock file lists.
+    """
+    lock = directory / ".terraform.lock.hcl"
+    if not lock.is_file():
+        return []
+    addresses: list[str] = []
+    for entry in LOCK_ANY_PROVIDER.finditer(lock.read_text(encoding="utf-8")):
+        address, body = entry.group("address"), entry.group("body")
+        version = LOCK_VERSION.search(body)
+        if address.startswith(f"{REGISTRY_HOST}/") or version is None:
+            continue
+        cached = cache / address / version.group("version") / platform
+        allowed = {match.group("hash") for match in LOCK_DIRECTORY_HASH.finditer(body)}
+        if cached.is_dir() and directory_hash(cached) in allowed:
+            addresses.append(address)
+    return addresses
+
+
+def cli_config(mirrors: Sequence[tuple[Path, Sequence[str]]]) -> str:
+    """Render a Terraform CLI config that installs some providers from mirrors.
+
+    Args:
+        mirrors: Each filesystem mirror's root with the provider patterns it serves.
+            Every other provider is installed directly from its registry.
 
     Returns:
         The config file's contents.
     """
-    pattern = f"{REGISTRY_HOST}/*/*"
+    blocks: list[str] = []
+    excluded: list[str] = []
+    for path, patterns in mirrors:
+        blocks.append(
+            "  filesystem_mirror {\n"
+            f"    path    = {json.dumps(str(path))}\n"
+            f"    include = {json.dumps(list(patterns))}\n"
+            "  }\n"
+        )
+        excluded.extend(patterns)
     return (
         "provider_installation {\n"
-        "  filesystem_mirror {\n"
-        f"    path    = {json.dumps(str(mirror))}\n"
-        f'    include = ["{pattern}"]\n'
-        "  }\n"
-        "  direct {\n"
-        f'    exclude = ["{pattern}"]\n'
-        "  }\n"
-        "}\n"
+        + "".join(blocks)
+        + "  direct {\n"
+        + f"    exclude = {json.dumps(excluded)}\n"
+        + "  }\n"
+        + "}\n"
     )
 
 
@@ -816,6 +954,7 @@ def run_validate(
         Path(environment.get("RUNNER_TEMP") or tempfile.gettempdir()) / "terraform-lint"
     )
     mirror = scratch / "provider-mirror"
+    plugin_cache = environment.get("TF_PLUGIN_CACHE_DIR")
     platform: str | None = None
     is_root = dict.fromkeys(modules, False) | dict.fromkeys(roots, True)
     for directory, root_module in is_root.items():
@@ -823,13 +962,28 @@ def run_validate(
         originals: dict[Path, str] = {}
         try:
             originals = repoint_modules(directory, settings, tag_cache)
-            if settings.mirror_private_providers:
+            mirrors: list[tuple[Path, Sequence[str]]] = []
+            has_lock = (directory / ".terraform.lock.hcl").is_file()
+            if has_lock and (settings.mirror_private_providers or plugin_cache):
                 platform = platform or terraform_platform(environment)
+            if settings.mirror_private_providers and platform:
                 if mirror_providers(directory, settings, mirror, platform):
-                    config_file = scratch / "terraformrc"
-                    config_file.parent.mkdir(parents=True, exist_ok=True)
-                    config_file.write_text(cli_config(mirror), encoding="utf-8")
-                    environment["TF_CLI_CONFIG_FILE"] = str(config_file)
+                    mirrors.append((mirror, [f"{REGISTRY_HOST}/*/*"]))
+            if plugin_cache and platform:
+                cached = cached_providers(directory, Path(plugin_cache), platform)
+                if cached:
+                    mirrors.append((Path(plugin_cache), cached))
+            if mirrors:
+                config_file = scratch / "terraformrc"
+                config_file.parent.mkdir(parents=True, exist_ok=True)
+                config_file.write_text(cli_config(mirrors), encoding="utf-8")
+                environment["TF_CLI_CONFIG_FILE"] = str(config_file)
+            elif "TF_CLI_CONFIG_FILE" in settings.environment:
+                environment["TF_CLI_CONFIG_FILE"] = settings.environment[
+                    "TF_CLI_CONFIG_FILE"
+                ]
+            else:
+                environment.pop("TF_CLI_CONFIG_FILE", None)
         except SetupError as error:
             restore(originals)
             report.fail("validate", name, str(error))
@@ -840,7 +994,9 @@ def run_validate(
                 init.append("-backend=false")
             if (directory / ".terraform.lock.hcl").is_file():
                 init.append("-lockfile=readonly")
-            status, output = run(init, directory, environment)
+            status, output = init_with_retry(
+                init, directory, environment, settings.init_backoff
+            )
             if status != 0:
                 report.fail(
                     "validate", name, f"terraform init failed: {last_line(output)}"
@@ -899,6 +1055,33 @@ def parse_flag(value: str, name: str) -> bool:
     return value == "true"
 
 
+def parse_backoff(value: str) -> tuple[float, ...]:
+    """Parse the init retry delays, in seconds, separated by whitespace.
+
+    Args:
+        value: The delays, such as `10 30`; empty means no retry.
+
+    Returns:
+        The delays.
+
+    Raises:
+        UsageError: When a delay is not a non-negative number.
+    """
+    delays: list[float] = []
+    for word in value.split():
+        try:
+            delay = float(word)
+        except ValueError:
+            delay = math.nan
+        if not math.isfinite(delay) or delay < 0:
+            message = (
+                f'init backoff "{word}" is not a finite, non-negative number of seconds'
+            )
+            raise UsageError(message)
+        delays.append(delay)
+    return tuple(delays)
+
+
 def build_settings(arguments: argparse.Namespace) -> Settings:
     """Turn parsed arguments into settings, checking each one.
 
@@ -949,6 +1132,12 @@ def build_settings(arguments: argparse.Namespace) -> Settings:
             "TERRAFORM_LINT_RELEASE_BASE", "https://github.com"
         ).rstrip("/"),
         environment=environment,
+        init_backoff=parse_backoff(
+            os.environ.get(
+                "TERRAFORM_LINT_INIT_BACKOFF",
+                " ".join(f"{delay:g}" for delay in INIT_BACKOFF_SECONDS),
+            )
+        ),
     )
 
 

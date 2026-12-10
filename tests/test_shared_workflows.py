@@ -612,6 +612,34 @@ def test_terraform_lint_installs_pinned_and_verified_tools() -> None:
     assert tflint["checksums"] == "${{ inputs.tflint-checksums }}"
 
 
+def test_terraform_lint_caches_providers_keyed_on_lock_files() -> None:
+    """Providers are restored before lint and saved after, keyed on every lock file."""
+    steps = load_steps(terraform_lint_job())
+    names = [str(step.get("name")) for step in steps]
+    restore = steps[names.index("Restore the Terraform provider cache")]
+    lint = steps[names.index("Run terraform fmt, validate and tflint")]
+    save = steps[names.index("Save the Terraform provider cache")]
+    assert names.index(str(restore["name"])) < names.index(str(lint["name"]))
+    assert names.index(str(lint["name"])) < names.index(str(save["name"]))
+    cache_dir = "${{ runner.temp }}/terraform-plugin-cache"
+    for step, action in ((restore, "restore"), (save, "save")):
+        name, reference = str(step["uses"]).split("@", 1)
+        assert name == f"actions/cache/{action}"
+        assert len(reference.split()[0]) == 40
+        with_ = step["with"]
+        assert isinstance(with_, dict)
+        assert with_["path"] == cache_dir
+    restore_with = restore["with"]
+    assert isinstance(restore_with, dict)
+    assert "hashFiles('**/.terraform.lock.hcl')" in str(restore_with["key"])
+    assert "restore-keys" not in restore_with
+    env = lint["env"]
+    assert isinstance(env, dict)
+    assert env["TF_PLUGIN_CACHE_DIR"] == cache_dir
+    assert "!cancelled()" in str(save["if"])
+    assert "cache-hit != 'true'" in str(save["if"])
+
+
 def test_tflint_preset_pins_its_plugin_version() -> None:
     """The org preset names an exact aws ruleset version."""
     text = TFLINT_PRESET.read_text(encoding="utf-8")
