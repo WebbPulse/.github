@@ -1233,7 +1233,8 @@ Three passes, in this order, so a deploy is never briefly broken:
 2. **Entry files** (`index.html` and anything else unhashed), `no-cache`, still no
    `--delete`. Once this lands the edge serves the new HTML, and both the new and the
    previous asset sets are present, so no request can miss.
-3. **Prune**, `--delete` over the whole tree with no filters.
+3. **Prune**, `--delete` over the whole tree. Its only filters are the
+   `delete-exclude` globs, empty by default.
 
 Between passes two and three, `.well-known/apple-app-site-association`, when the build
 output has one, is uploaded on its own with `Content-Type: application/json` and the
@@ -1251,6 +1252,15 @@ filtered pass would therefore never prune what that pass filtered out, so stale 
 assets would accumulate in the bucket forever. Pass three uploads nothing new, because
 the first two passes already uploaded every source file, so the cache headers set
 above are preserved.
+
+`delete-exclude` keeps objects that something other than the build writes into the
+bucket, such as a Lambda that renders `pages/<id>/status.json` next to a status page SPA.
+Each line is one glob, relative to `s3-prefix`, passed as `--exclude` to pass three only,
+so a glob may contain spaces; blank lines are ignored. The same AWS CLI rule that makes
+the separate pass necessary is what protects these keys: an excluded destination key is
+never deleted. Passes one and two ignore the input, so a build that does produce a file
+under an excluded glob still uploads it, and pass three never removes it once the build
+stops shipping it. Since 3.63.0 (PLAT-436).
 
 `/index.html` and `/` are always invalidated: `/` is what a visitor requests and
 `/index.html` is what the origin serves for it. Hashed assets never need invalidating,
@@ -1294,6 +1304,7 @@ and the role is assumed after the build, exactly as before.
 | `invalidate-cloudfront` | boolean | `true` | `false` skips the invalidation even when a distribution id is set. The right value for a distribution whose entry files carry `no-cache` under a minimum TTL of a second or less. |
 | `invalidation-paths` | string | `""` | Space separated **extra** paths. `/index.html` and `/` are always invalidated. Ignored when `invalidate-cloudfront` is `false`. |
 | `immutable-asset-globs` | string | `assets/*` | Files treated as content hashed. |
+| `delete-exclude` | string | `""` | Newline separated globs, relative to `s3-prefix`, that the prune pass never deletes, for objects a runtime writes into the bucket. Empty prunes everything the build did not produce. Since 3.63.0. |
 | `aws-region` | string | required | |
 | `environment` | string | `""` | GitHub Environment. Empty with `s3-bucket` empty resolves it from the branch. |
 | `production-branch` | string | `main` | Branch that resolves to `production-environment`. |
