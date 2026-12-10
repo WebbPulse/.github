@@ -131,6 +131,9 @@ jobs:
           if [ "$RULE" = terraform_standard_module_structure ]; then
             flags+=("--enable-rule=$RULE")
           fi
+          if [ "$RULE" = terraform_comment_syntax ]; then
+            printf '%s\n' '// Wrong comment syntax, written at run time.' >> "tests/fixtures/terraform-lint/rules/$RULE/main.tf"
+          fi
           status=0
           output="$(tflint --chdir="tests/fixtures/terraform-lint/rules/$RULE" --config="$preset" "${flags[@]}" --format=compact --no-color)" || status=$?
           echo "$output"
