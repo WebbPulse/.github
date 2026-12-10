@@ -15,7 +15,8 @@ Rules over a pull request only:
 * `comment`: no new comment on a line the pull request adds, found with a tokenizer
   per language. Docstrings, TSDoc, Go doc comments, tool directives, a line-1 shebang,
   the declared license header, the `# vX.Y.Z` trailer after a SHA-pinned `uses:`, and a
-  line whose old counterpart in the same hunk already had a comment are exempt.
+  line whose old counterpart in the same hunk already had a comment are exempt. Files
+  a tool writes, such as `.terraform.lock.hcl` and `pnpm-lock.yaml`, are not scanned.
 * `directive-scope`: no added directive that disables checks for a whole file or block,
   or for every rule on a line.
 * `pr-title`: the title is `KEY-N: Capitalised sentence`, at most 100 characters; a
@@ -159,6 +160,7 @@ UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 SHELLCHECK_FILE_SCOPE = re.compile(r"shellcheck\s+disable=")
 SHELL_SUFFIXES = frozenset({".sh", ".bash"})
+GENERATED_FILES = frozenset({".terraform.lock.hcl", "pnpm-lock.yaml"})
 
 
 @dataclass(frozen=True)
@@ -443,6 +445,8 @@ class DiffScan:
             f"{self.merge_base}...{self.head}",
         )
         for change in parse_diff(diff):
+            if change.path.name in GENERATED_FILES:
+                continue
             text = self.show(self.head, change.path)
             if text is None:
                 continue
