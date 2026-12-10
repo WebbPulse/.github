@@ -341,7 +341,9 @@ def test_push_owns_the_suite_with_a_warning_when_an_expected_deploy_never_starts
     assert gate.process.returncode == 0, gate.log
     assert gate.outputs["run"] == "true"
     assert "::warning::No run of Deploy Backend started" in gate.log
-    assert gate.calls.count(ON_COMMIT + "&per_page=100") == 21
+    env = decide_step()["env"]
+    assert isinstance(env, dict)
+    assert gate.calls.count(ON_COMMIT + "&per_page=100") == int(env["START_ATTEMPTS"]) + 1
 
 
 @pytest.mark.parametrize(
@@ -495,12 +497,159 @@ def test_gate_budget_fits_inside_its_timeout() -> None:
     assert isinstance(jobs, dict)
     gate = jobs["gate"]
     assert isinstance(gate, dict)
-    longest = (
+    longest_push = (
         int(env["START_POLL_SECONDS"]) * int(env["START_ATTEMPTS"])
         + int(env["GRACE_SECONDS"])
         + int(env["SETTLE_POLL_SECONDS"]) * int(env["SETTLE_ATTEMPTS"])
     )
-    assert longest < int(gate["timeout-minutes"]) * 60 - 300
+    longest_deploy = int(env["DEPLOY_POLL_SECONDS"]) * int(env["DEPLOY_ATTEMPTS"])
+    assert max(longest_push, longest_deploy) < int(gate["timeout-minutes"]) * 60 - 300
+
+
+def test_gate_polls_deploy_runs_no_more_than_every_two_minutes() -> None:
+    """Every loop that lists deploy runs sleeps at least two minutes, sparing the shared REST budget."""
+    env = decide_step()["env"]
+    assert isinstance(env, dict)
+    for name in ("START_POLL_SECONDS", "SETTLE_POLL_SECONDS", "DEPLOY_POLL_SECONDS"):
+        assert int(env[name]) >= 120, name
+
+
+def deployed(name: str, conclusion: str | None, *, run_id: int, finished: str, attempt: int = 1) -> dict[str, object]:
+    """Build a deploy run on the verified commit.
+
+    Args:
+        name: The deploy workflow's name.
+        conclusion: The run's conclusion, or None while it is still running.
+        run_id: The run's id.
+        finished: The run's updated_at timestamp.
+        attempt: The run's attempt number.
+
+    Returns:
+        The run mapping.
+    """
+    return run(
+        {
+            "id": run_id,
+            "name": name,
+            "run_attempt": attempt,
+            "status": "in_progress" if conclusion is None else "completed",
+            "conclusion": conclusion,
+            "updated_at": finished,
+        }
+    )
+
+
+def run_deploy_gate(tmp_path: Path, listings: list[object], *, run_id: int, attempt: int = 1) -> Gate:
+    """Run the gate for a workflow_run event a staging deploy triggered.
+
+    Args:
+        tmp_path: A scratch directory.
+        listings: The runs listings on the deployed commit, served in turn.
+        run_id: The triggering deploy run's id.
+        attempt: The triggering deploy run's attempt.
+
+    Returns:
+        The finished gate.
+    """
+    return run_gate(
+        tmp_path,
+        {ON_COMMIT: listings},
+        EVENT_NAME="workflow_run",
+        HEAD_SHA=SHA,
+        HEAD_BRANCH="staging",
+        THIS_RUN_ID=str(run_id),
+        THIS_RUN_ATTEMPT=str(attempt),
+        FALLBACK_BRANCH="main",
+        GITHUB_SHA=OTHER_SHA,
+    )
+
+
+def test_deploy_trigger_waits_for_its_sibling_then_the_last_green_owns_the_suite(tmp_path: Path) -> None:
+    """The check waits for every deploy on the staging commit and lands on that commit, not main's head."""
+    backend_running = deployed("Deploy Backend", None, run_id=1, finished="2026-12-09T10:00:00Z")
+    backend_green = deployed("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:20:00Z")
+    frontend_green = deployed("Frontend Deploy", "success", run_id=2, finished="2026-12-09T10:05:00Z")
+    listings: list[object] = [runs(backend_running, frontend_green), runs(backend_green, frontend_green)]
+    (tmp_path / "backend").mkdir()
+    (tmp_path / "frontend").mkdir()
+    owner = run_deploy_gate(tmp_path / "backend", listings, run_id=1)
+    assert owner.process.returncode == 0, owner.log
+    assert "Waiting for Deploy Backend" in owner.log
+    assert owner.outputs == {"run": "true", "sha": SHA, "environment": "staging", "read-only": "false", "failed": ""}
+    sibling = run_deploy_gate(tmp_path / "frontend", listings, run_id=2)
+    assert sibling.outputs["run"] == "false"
+    assert sibling.outputs["failed"] == ""
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_a_deploy_that_did_not_succeed_fails_the_check_on_its_commit(tmp_path: Path, conclusion: str) -> None:
+    """A failed deploy publishes a failed check on the deployed commit instead of none at all."""
+    failed = deployed("Deploy Backend", conclusion, run_id=1, finished="2026-12-09T10:20:00Z")
+    gate = run_deploy_gate(tmp_path, [runs(failed)], run_id=1)
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["sha"] == SHA
+    assert gate.outputs["environment"] == "staging"
+    assert gate.outputs["failed"] == f"Deploy Backend run 1 attempt 1 concluded {conclusion}"
+    assert "::error::Deploy Backend run 1" in gate.log
+
+
+def test_a_failed_sibling_fails_the_check_without_waiting_on_a_running_one(tmp_path: Path) -> None:
+    """Any failed deploy settles the commit as failed, even while another deploy is still running."""
+    backend_running = deployed("Deploy Backend", None, run_id=1, finished="2026-12-09T10:00:00Z")
+    frontend_failed = deployed("Frontend Deploy", "failure", run_id=2, finished="2026-12-09T10:05:00Z")
+    gate = run_deploy_gate(tmp_path, [runs(backend_running, frontend_failed)], run_id=1)
+    assert gate.outputs["failed"] == "Frontend Deploy run 2 attempt 1 concluded failure"
+    assert "Waiting for" not in gate.log
+    assert len(gate.calls) == 2
+
+
+def test_a_deploy_re_run_to_green_owns_the_suite(tmp_path: Path) -> None:
+    """The re-run attempt that turned green runs the suite, replacing the failed check."""
+    backend = deployed("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:40:00Z", attempt=2)
+    frontend = deployed("Frontend Deploy", "success", run_id=2, finished="2026-12-09T10:05:00Z")
+    gate = run_deploy_gate(tmp_path, [runs(backend, frontend)], run_id=1, attempt=2)
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["failed"] == ""
+
+
+def test_a_skipped_deploy_counts_as_green(tmp_path: Path) -> None:
+    """A deploy whose jobs all skipped deployed nothing wrong, so it does not fail the commit."""
+    skipped = deployed("Deploy Backend", "skipped", run_id=1, finished="2026-12-09T10:20:00Z")
+    gate = run_deploy_gate(tmp_path, [runs(skipped)], run_id=1)
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["failed"] == ""
+
+
+def test_deploys_still_running_after_the_budget_yield_with_a_warning(tmp_path: Path) -> None:
+    """A gate that runs out of polls leaves the check to the run the last deploy triggers."""
+    running = deployed("Deploy Backend", None, run_id=1, finished="2026-12-09T10:00:00Z")
+    gate = run_deploy_gate(tmp_path, [runs(running)], run_id=2)
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == ""
+    assert "::warning::The deploy workflows on" in gate.log
+
+
+def test_gate_publishes_the_failed_deploy_on_the_deployed_commit() -> None:
+    """The failure check carries the suite's check name and lands on the gate's commit."""
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    gate = jobs["gate"]
+    assert isinstance(gate, dict)
+    assert gate["permissions"] == {"contents": "read", "actions": "read", "checks": "write"}
+    outputs = gate["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["failed"] == "${{ steps.decide.outputs.failed }}"
+    step = next(step for step in gate_steps() if step.get("name") == "Publish the failed deploy as the check run")
+    assert step["if"] == "steps.decide.outputs.failed != ''"
+    assert re.fullmatch(r"actions/github-script@[0-9a-f]{40}", str(step["uses"]))
+    env = step["env"]
+    assert isinstance(env, dict)
+    assert env["TARGET_SHA"] == "${{ steps.decide.outputs.sha }}"
+    assert "format('e2e ({0})', steps.decide.outputs.environment)" in str(env["CHECK_NAME"])
+    script = step["with"]["script"]
+    assert 'conclusion: "failure"' in script
+    assert "head_sha: process.env.TARGET_SHA" in script
 
 
 def load_template() -> dict[object, object]:

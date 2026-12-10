@@ -306,6 +306,22 @@ def test_an_auto_apply_run_is_waited_through_and_a_later_hold_still_fails(tmp_pa
     assert "Waited" not in wait.log
 
 
+@pytest.mark.parametrize(("conclusion", "title"), [("failure", "Run errored"), ("cancelled", "Run cancelled")])
+def test_e2e_fails_when_a_workspace_run_did_not_apply(tmp_path: Path, conclusion: str, title: str) -> None:
+    """A workspace run that errored or was cancelled fails the check instead of testing a stale environment."""
+    wait = run_e2e_wait(tmp_path, [listing(check_run("completed", conclusion, title))])
+    assert wait.process.returncode == 1, wait.log
+    assert f"::error::The run on {WORKSPACE} ended {conclusion} ({title})" in wait.log
+    assert "Waited" not in wait.log
+
+
+def test_e2e_proceeds_when_a_workspace_run_was_discarded(tmp_path: Path) -> None:
+    """A discarded run reports neutral, which leaves the environment as it was and does not fail."""
+    wait = run_e2e_wait(tmp_path, [listing(check_run("completed", "neutral", "Run discarded"))])
+    assert wait.process.returncode == 0, wait.log
+    assert "::error::" not in wait.log
+
+
 def test_readme_gates_production_on_the_pull_request_plan() -> None:
     readme = README.read_text(encoding="utf-8")
     flowed = " ".join(readme.split())

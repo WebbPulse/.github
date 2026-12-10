@@ -1553,7 +1553,7 @@ environment it targets.
   commit. Patterns follow GitHub's filter syntax: `*`, `**`, `?`, `+`, character classes and
   ordered `!` negations.
 - When a listed workflow's filters match, its run is expected, so the gate polls for it every
-  15 seconds for up to 5 minutes and yields as soon as it appears. When no listed workflow's
+  2 minutes for up to 6 minutes and yields as soon as it appears. When no listed workflow's
   filters match, nothing deploys this commit: the gate waits 30 seconds, looks once more for a
   run in case a deploy has a trigger it could not see, and otherwise owns the suite, which
   verifies what is already deployed. A green no-op is never published, because the deployed
@@ -1563,29 +1563,37 @@ environment it targets.
   `yq` on the runner, a listed name with no workflow file, a file that does not parse, or a
   workflow with a `workflow_run` trigger. An expected deploy that never starts leaves a
   warning, and the push run owns the suite, so the commit still gets its check run.
-- Before owning the suite the gate waits, every 30 seconds for up to 20 minutes, until no
+- Before owning the suite the gate waits, every 2 minutes for up to 20 minutes, until no
   listed deploy is still queued or running on the branch for another commit, so the suite
   verifies a settled environment rather than one an earlier merge is half way through
   deploying. If one is still running after that, a warning says so and the suite runs anyway.
 - A deploy can still be queued after the push run's gate decided. The suite job therefore
   looks again once the `terraform-workspaces` wait has finished, and if a listed deploy now
   has a run on the commit it yields the same way, skipping the suite and the check run.
-- On `workflow_run` the triggering deploy must have concluded `success`, otherwise the suite
-  is skipped. The commit is the deploy's `head_sha`, and the environment is `production` when
-  the deploy's branch equals `production-branch` and `staging` otherwise. An explicit
-  `environment` input wins over the derivation.
-- Each name in `deploy-workflows` is then polled on that commit, every 30 seconds for up to
-  30 minutes. A name with **no run on the commit** was path filtered and is ignored. A name
-  still running is waited for. A name that completed **without** success skips the suite,
-  since there is nothing sound to verify.
-- Ownership is deterministic: once every name is green, the deploy whose latest successful
+- On `workflow_run` the commit is the deploy's `head_sha`, and the environment is
+  `production` when the deploy's branch equals `production-branch` and `staging` otherwise.
+  An explicit `environment` input wins over the derivation.
+- Each name in `deploy-workflows` is then polled on that commit, every 2 minutes for up to
+  30 minutes, which keeps the gate inside the repository's shared REST budget. A name with
+  **no run on the commit** was path filtered and is ignored. A name still running is waited
+  for. A run that concluded `success`, `neutral` or `skipped` is green.
+- A name whose every run on the commit concluded anything else (`failure`, `cancelled`,
+  `timed_out`, `startup_failure`) means the environment does not hold the commit. The gate
+  stops waiting at once, skips the suite, and publishes `e2e (<environment>)` as a
+  **failure** on that commit, naming the deploy run and its conclusion. Whichever e2e run
+  sees the failure first publishes it, so a sibling deploy that finishes later may add a
+  second, identical failure. A cancellation counts: on a busy staging branch a deploy that a
+  newer commit superseded leaves a red check on the superseded commit, which is accurate,
+  and the branch head always carries its own deploy's result.
+- If the deploys are still running after 30 minutes the gate warns and yields; the e2e run
+  that the last deploy's completion triggers decides the check.
+- Ownership is deterministic: once every name is green, the deploy whose latest green
   run finished **last** (the run's `updated_at`) owns the suite, and list order breaks a tie.
   Only the e2e run triggered by that exact run id and attempt runs the suite; every other
   triggering run yields, so two green deploys on one commit produce exactly one suite run
   rather than two.
 - A deploy that failed and is re-run to green is therefore the last to turn green, so its own
-  e2e run owns the suite. The earlier gates had already skipped on the failure, so the commit
-  still gets exactly one suite. Earlier releases let the first listed deploy always own the suite,
+  e2e run owns the suite, and its check run replaces the failure published earlier. Earlier releases let the first listed deploy always own the suite,
   and a re-run of any other deploy yielded to a gate that had already skipped, leaving the
   commit unverified.
 - The gate does not look for an earlier e2e run that ran the suite instead. A `workflow_run`
@@ -1620,8 +1628,10 @@ those check runs on the deployed commit with the job's own `github.token`, which
   speculative plan on the pull request is the only gate, so a held run means the workspace
   is not set to auto-apply. The error names it; set auto-apply on it in
   WebbPulse-Platform, discard the held run, and re-run the job.
-- A run that finished counts as done whatever its conclusion. A failed or cancelled run
-  adds a warning, and the suite still runs.
+- A run that concluded `success` or `neutral` (a discarded run) counts as done. A run that
+  errored or was cancelled means the environment does not hold the commit: once nothing is
+  active the job fails with an error naming the workspace, the suite does not start, and the
+  published `e2e (<environment>)` check is a failure.
 - Once nothing is active the step waits until `terraform-settle-seconds` have passed since
   the newest finished run, which is usually less than the full window by the time the deploy
   is done.
