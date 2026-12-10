@@ -325,3 +325,57 @@ def test_this_repository_passes(capsys: pytest.CaptureFixture[str]) -> None:
         ]
     )
     assert status == 0, capsys.readouterr().out
+
+
+def test_absolute_allowlist_reports_like_a_relative_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An absolute `--allowlist` yields the same findings and matches as a relative one.
+
+    Args:
+        tmp_path: The pytest temporary directory.
+        capsys: The pytest output capture fixture.
+
+    """
+    repository = tmp_path / "repo"
+    repository.mkdir()
+    fixture = Fixture(
+        name="absolute-allowlist",
+        expect=[],
+        expect_messages=[],
+        event=None,
+        base={},
+        head={
+            ".github/standards.toml": (
+                '[[allow]]\nrule = "floor"\npath = ".github/standards.toml"\n'
+                'ticket = "PLAT-416"\nexpires = 2027-01-15\n'
+            ),
+            ".webbpulse/ruff.toml": '[lint]\nselect = ["ALL"]\n',
+            "ruff.toml": 'extend = ".webbpulse/ruff.toml"\n',
+            "docs/design.md": "a design\n",
+        },
+    )
+    build(repository, fixture)
+    outputs: list[str] = []
+    statuses: list[int] = []
+    for allowlist in (
+        standards.DEFAULT_ALLOWLIST,
+        str(repository / standards.DEFAULT_ALLOWLIST),
+    ):
+        statuses.append(
+            standards.main(
+                [
+                    "--repo-root",
+                    str(repository),
+                    "--today",
+                    TODAY,
+                    "--allowlist",
+                    allowlist,
+                ]
+            )
+        )
+        outputs.append(capsys.readouterr().out)
+    relative, absolute = outputs
+    assert absolute == relative
+    assert reported(relative) == ["docs/design.md:1: markdown"], relative
+    assert statuses == [1, 1]
