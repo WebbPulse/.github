@@ -3297,6 +3297,114 @@ jobs:
 
 ---
 
+## `release-tag.yml`
+
+Cuts a library's `vX.Y.Z` tag and GitHub release as the **WebbPulse Release** GitHub App.
+Since 3.70.0 (PLAT-141). A library calls it on every push to `main`; it does nothing unless
+the pushed commit is a release commit.
+
+### Why an App cuts the tags
+
+Each library's `release-tags` ruleset blocks creating, moving and deleting `v*` tags for
+everyone, and the WebbPulse Release App is its only bypass actor. Before this workflow a
+release tag could only be pushed by an administrator bypassing that ruleset. Now nobody
+bypasses anything: the tag is created through the API by the App, from a run on `main`,
+for a commit that already landed through a pull request. A tag created with an App
+installation token triggers `push: tags` workflows, which is intended: a library's
+`publish.yml` runs on the new `v*` tag and publishes to CodeArtifact.
+
+### The flow
+
+1. The run must be a `push` (or a `workflow_dispatch`) on the repository's default
+   branch; anything else fails.
+2. The commit subject decides whether it is a release. A release pull request's title ends
+   in `, release X.Y.Z` and the squash merge appends ` (#N)`, so the subject must match
+   `, release (\d+\.\d+\.\d+)( \(#\d+\))?$`, for example
+   `PLAT-457: Version packages, release 0.51.0 (#157)`. Anything else is `not-a-release`
+   and the run ends green without reading the App key or minting a token.
+3. If `vX.Y.Z` already exists and points (peeled) at the commit, the result is
+   `already-tagged` and the run only finishes what is missing: the major tag and the
+   GitHub release. If it points anywhere else, the run fails: a release tag never moves.
+4. Otherwise the App creates an annotated tag object, message `vX.Y.Z`, and the
+   `refs/tags/vX.Y.Z` ref.
+5. With `major-tag: true` it also points `vMAJOR`, such as `v3`, at a new annotated tag
+   object for the same commit, creating it or force-updating it. It only moves forward: a
+   `vMAJOR` at a commit the release does not descend from is left alone with a warning, so
+   a rerun of an old release cannot drag it back.
+6. With `create-release: true`, the default, it runs
+   `gh release create vX.Y.Z --verify-tag --generate-notes` unless a release exists.
+
+The detection runs in its own job with only the default read token, outside any
+Environment, so an ordinary push to `main` records no deployment and never exposes the key.
+Every tag and release write uses the App token; the default token only reads.
+
+### Where the App key lives
+
+The key goes in a `release-tag` GitHub Environment on the library repository, as the secret
+`RELEASE_TAG_APP_PRIVATE_KEY`. The Environment's only deployment branch is `main`, so no
+other branch can mint a token that may write tags. The caller must pass `secrets: inherit`:
+GitHub gives a called job its Environment's secrets only then. The App's client id is not
+secret; it comes from the `app-client-id` input or a `RELEASE_TAG_APP_CLIENT_ID` variable on
+the repository or the Environment. Before minting a token the job checks both and fails
+with an error naming what is missing and where to set it.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `environment` | string | `release-tag` | Environment holding the key. Its secrets reach the job only with `secrets: inherit`. |
+| `app-client-id` | string | `""` | Client id of the App. Empty reads `vars.RELEASE_TAG_APP_CLIENT_ID`. |
+| `major-tag` | boolean | `false` | Also move `vMAJOR` forward to the release commit. |
+| `create-release` | boolean | `true` | Create a GitHub release with generated notes, unless one exists. |
+
+| Secret | Notes |
+| --- | --- |
+| `RELEASE_TAG_APP_PRIVATE_KEY` | Optional. Normally not passed by name: the caller passes `secrets: inherit` and the key is read from the `environment` input's Environment. |
+
+| Output | Values |
+| --- | --- |
+| `result` | `tagged`, `already-tagged`, `not-a-release` |
+| `tag` | The `vX.Y.Z` tag, empty when the commit is not a release. |
+
+### The caller
+
+```yaml
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('release-{0}', github.ref) }}
+  cancel-in-progress: false
+
+jobs:
+  release-tag:
+    name: Release tag
+    permissions:
+      contents: read
+    uses: WebbPulse/.github/.github/workflows/release-tag.yml@v3
+    secrets: inherit
+```
+
+This repository calls it from `.github/workflows/release.yml` with `major-tag: true`, so
+merging a `, release X.Y.Z` pull request tags `vX.Y.Z` and moves `v3`.
+
+### What the repository must accept
+
+- The WebbPulse Release App is installed on the repository with Contents write and is the
+  bypass actor on the `release-tags` ruleset.
+- A `release-tag` Environment exists with `RELEASE_TAG_APP_PRIVATE_KEY` set and `main` as
+  its only deployment branch, and `RELEASE_TAG_APP_CLIENT_ID` is set as a repository or
+  Environment variable. WebbPulse-Platform declares the Environment and the variable; the
+  key is set from 1Password on stdin and never enters Terraform.
+
+---
+
 ## Merging: auto-merge on green
 
 Every repository in the organisation has `allow_auto_merge` and `delete_branch_on_merge`
@@ -3400,12 +3508,10 @@ The release approach is a moving major tag:
 - A breaking change to any input, secret or output means a new major tag (`v4`), and
   `v3` stops moving. Callers migrate deliberately.
 
-```bash
-git tag -a v3.4.0 -m "Describe the change"
-git push origin v3.4.0
-git tag -f v3          # move the major tag
-git push -f origin v3
-```
+Since 3.70.0 (PLAT-141) nobody pushes these tags by hand. Merging a pull request whose
+title ends in `, release X.Y.Z` runs `.github/workflows/release.yml`, which calls
+[`release-tag.yml`](#release-tagyml) to create `vX.Y.Z` and move `v3` as the WebbPulse
+Release App, the only bypass actor on the `release-tags` ruleset.
 
 A caller that wants no moving target at all pins the SHA instead, with the tag in a
 comment, exactly as this repository pins third party actions:
