@@ -22,7 +22,9 @@ on:
         description: >-
           Comma separated names of the caller's deploy workflows, for example "Deploy
           Backend, Frontend Deploy". Every name with a run on the deployed commit is waited
-          for. Once all are green, the deploy whose successful run finished last owns the
+          for, polling every two minutes. When any of them ends in failure, cancellation or
+          a timeout, the check is published as a failure on that commit and the suite does
+          not run. Once all are green, the deploy whose successful run finished last owns the
           suite and the others yield, so a deploy re-run to green still gets its suite. List
           order breaks a tie. On a push to staging or main, a run of any listed name on
           github.sha makes the push run yield to the deploy-triggered run. With none yet, the
@@ -204,7 +206,8 @@ on:
           Comma separated WebbPulse Terraform plane workspace names whose runs on the deployed
           commit must finish before the suite starts, for example "CarModPicker-staging". The
           wait reads the `webbpulse-terraform/<workspace>` check runs the plane publishes on
-          the commit, so it needs no plane credential. Empty skips the wait.
+          the commit, so it needs no plane credential. A run that errored or was cancelled
+          fails the check without running the suite. Empty skips the wait.
         type: string
         required: false
         default: ""
@@ -251,11 +254,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+      checks: write
     outputs:
       run: ${{ steps.decide.outputs.run }}
       sha: ${{ steps.decide.outputs.sha }}
       environment: ${{ steps.decide.outputs.environment }}
       read-only: ${{ steps.decide.outputs.read-only }}
+      failed: ${{ steps.decide.outputs.failed }}
     steps:
       - name: Check out the pushed commit's workflow definitions
         if: github.event_name == 'push' && inputs.deploy-workflows != ''
@@ -274,15 +279,15 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
           WORKFLOWS_DIR: ${{ github.workspace }}/.e2e-gate/.github/workflows
-          START_POLL_SECONDS: "15"
-          START_ATTEMPTS: "20"
+          START_POLL_SECONDS: "120"
+          START_ATTEMPTS: "3"
           GRACE_SECONDS: "30"
-          SETTLE_POLL_SECONDS: "30"
-          SETTLE_ATTEMPTS: "40"
+          SETTLE_POLL_SECONDS: "120"
+          SETTLE_ATTEMPTS: "10"
+          DEPLOY_POLL_SECONDS: "120"
+          DEPLOY_ATTEMPTS: "15"
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
-          THIS_WORKFLOW: ${{ github.event.workflow_run.name }}
           THIS_RUN_ID: ${{ github.event.workflow_run.id }}
           THIS_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
@@ -318,6 +323,7 @@ jobs:
               echo "sha=$2"
               echo "environment=$3"
               echo "read-only=$READ_ONLY"
+              echo "failed=${4:-}"
             } >> "$GITHUB_OUTPUT"
           }
 
@@ -350,7 +356,7 @@ jobs:
 
           runs_for() {
             gh api "repos/${REPOSITORY}/actions/runs?head_sha=${SHA}&per_page=100" \
-              --jq "[.workflow_runs[] | select(.name == \"$1\")]"
+              | jq -c --arg name "$1" '[.workflow_runs[] | select(.name == $name)]'
           }
 
           if [ "$EVENT_NAME" = "push" ]; then
@@ -501,20 +507,16 @@ jobs:
             exit 0
           fi
 
-          if [ "$CONCLUSION" != "success" ]; then
-            echo "${THIS_WORKFLOW} concluded ${CONCLUSION}, so there is nothing sound to verify."
-            emit false "" ""
-            exit 0
-          fi
-
           SHA="${INPUT_SHA:-$HEAD_SHA}"
           ENVIRONMENT=$(derive_environment "$HEAD_BRANCH")
           echo "Verifying ${ENVIRONMENT} at ${SHA}."
 
-          for ATTEMPT in $(seq 1 60); do
+          GREEN='["success","neutral","skipped"]'
+
+          for ATTEMPT in $(seq 1 "$DEPLOY_ATTEMPTS"); do
             PENDING_NAME=""
             SEEN=""
-            FAILED_NAME=""
+            FAILED=""
             OWNER=""
             OWNER_ID=""
             OWNER_ATTEMPT=""
@@ -533,17 +535,17 @@ jobs:
 
               UNFINISHED=$(echo "$RUNS" | jq '[.[] | select(.status != "completed")] | length')
               if [ "$UNFINISHED" -gt 0 ]; then
-                PENDING_NAME="$NAME"
-                break
+                PENDING_NAME="${PENDING_NAME:-$NAME}"
+                continue
               fi
 
-              SUCCEEDED=$(echo "$RUNS" | jq '[.[] | select(.conclusion == "success")] | length')
+              SUCCEEDED=$(echo "$RUNS" | jq --argjson green "$GREEN" '[.[] | select(.conclusion as $conclusion | $green | index($conclusion))] | length')
               if [ "$SUCCEEDED" -eq 0 ]; then
-                FAILED_NAME="$NAME"
+                FAILED=$(echo "$RUNS" | jq -r --arg name "$NAME" 'sort_by(.updated_at, .id) | last | "\($name) run \(.id) attempt \(.run_attempt) concluded \(.conclusion)"')
                 break
               fi
 
-              LATEST=$(echo "$RUNS" | jq -c '[.[] | select(.conclusion == "success")] | sort_by(.updated_at, .id) | last')
+              LATEST=$(echo "$RUNS" | jq -c --argjson green "$GREEN" '[.[] | select(.conclusion as $conclusion | $green | index($conclusion))] | sort_by(.updated_at, .id) | last')
               FINISHED=$(echo "$LATEST" | jq -r '.updated_at')
               if [ -z "$OWNER" ] || [[ "$FINISHED" > "$OWNER_FINISHED" ]]; then
                 OWNER="$NAME"
@@ -553,15 +555,15 @@ jobs:
               fi
             done
 
-            if [ -n "$FAILED_NAME" ]; then
-              echo "${FAILED_NAME} did not succeed on ${SHA}; the suite has nothing sound to run against."
-              emit false "$SHA" "$ENVIRONMENT"
+            if [ -n "$FAILED" ]; then
+              echo "::error::${FAILED} on ${SHA}, so ${ENVIRONMENT} does not hold this commit and the suite does not run. This run publishes the failed check on ${SHA}."
+              emit false "$SHA" "$ENVIRONMENT" "$FAILED"
               exit 0
             fi
 
             if [ -n "$PENDING_NAME" ]; then
-              echo "Waiting for ${PENDING_NAME} on ${SHA} (attempt ${ATTEMPT}/60)."
-              sleep 30
+              echo "Waiting for ${PENDING_NAME} on ${SHA} (attempt ${ATTEMPT}/${DEPLOY_ATTEMPTS})."
+              sleep "$DEPLOY_POLL_SECONDS"
               continue
             fi
 
@@ -571,19 +573,50 @@ jobs:
               exit 0
             fi
 
-            echo "Every deploy on ${SHA} is green. ${OWNER} run ${OWNER_ID} attempt ${OWNER_ATTEMPT} turned green last, at ${OWNER_FINISHED}, so it owns the suite."
+            echo "Every deploy on ${SHA} finished green. ${OWNER} run ${OWNER_ID} attempt ${OWNER_ATTEMPT} finished last, at ${OWNER_FINISHED}, so it owns the suite."
             if [ "$THIS_RUN_ID" = "$OWNER_ID" ] && [ "$THIS_RUN_ATTEMPT" = "$OWNER_ATTEMPT" ]; then
-              echo "This run was triggered by ${THIS_WORKFLOW} run ${THIS_RUN_ID} attempt ${THIS_RUN_ATTEMPT}, which is the owner."
+              echo "This run was triggered by run ${THIS_RUN_ID} attempt ${THIS_RUN_ATTEMPT}, which is the owner."
               emit true "$SHA" "$ENVIRONMENT"
             else
-              echo "This run was triggered by ${THIS_WORKFLOW} run ${THIS_RUN_ID} attempt ${THIS_RUN_ATTEMPT}, so it yields."
+              echo "This run was triggered by run ${THIS_RUN_ID} attempt ${THIS_RUN_ATTEMPT}, so it yields."
               emit false "$SHA" "$ENVIRONMENT"
             fi
             exit 0
           done
 
-          echo "::error::The deploy workflows on ${SHA} did not all finish within 30 minutes."
+          echo "::warning::The deploy workflows on ${SHA} did not all finish within $(( DEPLOY_ATTEMPTS * DEPLOY_POLL_SECONDS / 60 )) minutes. The e2e run that ${PENDING_NAME}'s completion triggers decides the check instead."
           emit false "$SHA" "$ENVIRONMENT"
+
+      - name: Publish the failed deploy as the check run
+        if: steps.decide.outputs.failed != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_SHA: ${{ steps.decide.outputs.sha }}
+          CHECK_NAME: ${{ inputs.check-name != '' && inputs.check-name || format('e2e ({0})', steps.decide.outputs.environment) }}
+          FAILED: ${{ steps.decide.outputs.failed }}
+        with:
+          script: |
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const summary = [
+              `[View the workflow run](${runUrl})`,
+              "",
+              `${process.env.FAILED}, so the environment does not hold this commit and the suite did not run.`,
+              "",
+              "Re-run the deploy to green; the e2e run its completion triggers publishes a fresh check.",
+            ].join("\n");
+            await github.rest.checks.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: process.env.CHECK_NAME,
+              head_sha: process.env.TARGET_SHA,
+              status: "completed",
+              conclusion: "failure",
+              output: {
+                title: `${process.env.CHECK_NAME}: failure (deploy did not succeed)`,
+                summary,
+              },
+            });
+            core.summary.addRaw(summary).write();
 
   e2e:
     name: e2e
@@ -668,6 +701,7 @@ jobs:
             WAITING=""
             LATEST_DONE=0
             REPORT=()
+            FAILED=()
 
             if ! AGGREGATE=$(newest_check "$PLANE_CHECK"); then
               WAITING="the GitHub API, which refused the ${PLANE_CHECK} check run read"
@@ -700,7 +734,7 @@ jobs:
                 fi
                 REPORT+=("${NAME}: ${CONCLUSION} (${TITLE}).")
                 if [ "$CONCLUSION" != "success" ] && [ "$CONCLUSION" != "neutral" ]; then
-                  echo "::warning::The run on ${NAME} ended ${CONCLUSION} (${TITLE}), so the suite runs against whatever it left in place."
+                  FAILED+=("${NAME} ended ${CONCLUSION} (${TITLE})")
                 fi
               done
             fi
@@ -722,6 +756,13 @@ jobs:
           done
 
           printf '%s\n' "${REPORT[@]}"
+
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            for ENTRY in "${FAILED[@]}"; do
+              echo "::error::The run on ${ENTRY} at ${TARGET_SHA}, so the environment does not hold this commit. The suite did not start."
+            done
+            exit 1
+          fi
 
           if [ "$LATEST_DONE" -eq 0 ]; then
             echo "No named workspace ran on this commit, so no settle window applies."
@@ -1008,7 +1049,7 @@ jobs:
             }
 
             if (process.env.TERRAFORM_OUTCOME === "failure") {
-              lines.push("The Terraform wait failed, so the suite never started. The job log names the workspace run it was still waiting on.");
+              lines.push("The Terraform wait failed: a workspace run on this commit did not succeed, or the wait timed out. The suite never started. The job log names the workspace run.");
               lines.push("");
             }
 
