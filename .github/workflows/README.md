@@ -2594,7 +2594,7 @@ and runs [`actions/dependency-pins`](../../actions/dependency-pins/action.yml), 
    | Rule | Fails on |
    | --- | --- |
    | `python-lock` | a `pyproject.toml` with dependencies and no `uv.lock` in its directory or above, or a registry package in `uv.lock` without a hash |
-   | `python-install` | `uv sync` without `--locked` or `--frozen` (or `UV_FROZEN`/`UV_LOCKED` set in the file), `uv lock --upgrade`/`--upgrade-package`, `uv add`, and `pip install` or `uv pip install` of anything but a hashed requirements file (`--require-hashes`, or a tracked `-r` file carrying `--hash=`); a local project installed by pip must add `--no-deps` |
+   | `python-install` | `uv sync` without `--locked` or `--frozen` (or `UV_FROZEN`/`UV_LOCKED` set in the file), `uv lock --upgrade`/`--upgrade-package`, `uv add`, and `pip install` or `uv pip install` of anything but a hashed requirements file (`--require-hashes`, or a tracked `-r` file carrying `--hash=`); a local project installed by pip must add `--no-deps`, unless `--no-index` is passed without `--index-url`, `--extra-index-url` or `--find-links`, so no dependency can be fetched |
    | `node-lock` | a `package.json` with dependencies and no committed lockfile, a `package-lock.json` entry without `integrity`, lockfile version 1, or a `pnpm-lock.yaml` resolution without `integrity` |
    | `node-install` | `npm install`, `npm update`, `pnpm install` without `--frozen-lockfile`, `pnpm add`, `pnpm update` |
    | `npx` | `npx`, `npm exec` or `pnpm dlx` of a package that is not a dependency or bin of the repository's own lockfile; an exact version such as `npx madge@8.0.0` still fails, because the package's own dependencies resolve with no lockfile. `npx --no` always passes, and `pnpm dlx` never does |
