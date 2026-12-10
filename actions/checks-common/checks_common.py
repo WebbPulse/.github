@@ -87,7 +87,7 @@ class AllowEntry:
     expires: datetime.date
     line: int
 
-    def matches(self, finding: Finding[str]) -> bool:
+    def matches[RuleT: str](self, finding: Finding[RuleT]) -> bool:
         """Tell whether the entry excuses a finding.
 
         Args:
@@ -247,7 +247,9 @@ def load_allowlist[RuleT: str](  # noqa: PLR0913
             continue
         problems = entry_problems(raw, allowable, today, max_days)
         if problems:
-            findings.append(Finding(relative, line, allowlist_rule, "; ".join(problems)))
+            findings.append(
+                Finding(relative, line, allowlist_rule, "; ".join(problems))
+            )
             continue
         rule = str(raw["rule"])
         ticket = str(raw["ticket"])
@@ -274,7 +276,9 @@ def load_allowlist[RuleT: str](  # noqa: PLR0913
                 line=line,
             )
         )
-    return Allowlist(entries=tuple(entries), findings=tuple(findings), document=document)
+    return Allowlist(
+        entries=tuple(entries), findings=tuple(findings), document=document
+    )
 
 
 def discover(root: Path) -> list[PurePosixPath]:
@@ -394,7 +398,9 @@ def write_summary[RuleT: str](
             for finding in findings[:SUMMARY_ROW_LIMIT]
         ]
         if len(findings) > SUMMARY_ROW_LIMIT:
-            lines.append(f"\n{len(findings) - SUMMARY_ROW_LIMIT} more are in the job log.")
+            lines.append(
+                f"\n{len(findings) - SUMMARY_ROW_LIMIT} more are in the job log."
+            )
         lines.append("")
     if outcome.allowed:
         lines += [

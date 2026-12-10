@@ -146,7 +146,13 @@ def line_at(starts: list[int], offset: int) -> int:
 
 
 def make_comment(
-    text: str, starts: list[int], offset: int, stop: int, body: str, *, doc: bool = False
+    text: str,
+    starts: list[int],
+    offset: int,
+    stop: int,
+    body: str,
+    *,
+    doc: bool = False,
 ) -> Comment:
     """Build a comment from its span in the file.
 
@@ -337,7 +343,9 @@ class JavaScriptScanner:
                 position += 1
                 break
             position += 1
-        while position < len(text) and (text[position].isalnum() or text[position] == "_"):
+        while position < len(text) and (
+            text[position].isalnum() or text[position] == "_"
+        ):
             position += 1
         return position
 
@@ -647,7 +655,9 @@ def shell_comments(text: str) -> list[Comment]:
         if character == "\n":
             position += 1
             for delimiter, indented in pending:
-                position = skip_heredoc_body(text, position, delimiter, indented=indented)
+                position = skip_heredoc_body(
+                    text, position, delimiter, indented=indented
+                )
                 position = min(position + 1, len(text))
             pending = []
         elif character == "\\":
@@ -663,7 +673,9 @@ def shell_comments(text: str) -> list[Comment]:
             position = skip_shell_braces(text, position)
         elif text.startswith("$#", position):
             position += 2
-        elif character == "#" and (position == 0 or text[position - 1] in SHELL_WORD_BREAKS):
+        elif character == "#" and (
+            position == 0 or text[position - 1] in SHELL_WORD_BREAKS
+        ):
             comment, position = line_comment(text, starts, position, "#")
             found.append(comment)
         elif text.startswith("<<", position) and not text.startswith("<<<", position):

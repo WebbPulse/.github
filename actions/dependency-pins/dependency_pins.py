@@ -51,7 +51,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Literal, get_args
+from typing import Literal, TypeAlias, get_args
 
 import tomllib
 import yaml
@@ -78,7 +78,7 @@ Rule = Literal[
 ]
 RULES: frozenset[str] = frozenset(get_args(Rule))
 ALLOWABLE_RULES: frozenset[str] = RULES - {"allowlist"}
-Finding = checks_common.Finding[Rule]
+Finding: TypeAlias = checks_common.Finding[Rule]  # noqa: UP040
 REPORT = Report(
     tool="dependency-pins",
     heading="Dependency pins",
@@ -2318,7 +2318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     root: Path = arguments.repo_root
     today: datetime.date = arguments.today
     repository = Repository(root=root, files=tuple(discover(root)))
-    allowlist = load_allowlist(
+    allowlist: checks_common.Allowlist[Rule] = load_allowlist(
         root,
         arguments.allowlist,
         today,

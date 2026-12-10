@@ -43,14 +43,14 @@ import sys
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Literal, get_args
+from typing import Literal, TypeAlias, get_args
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checks-common"))
 
-import checks_common  # noqa: E402
-import floor  # noqa: E402
-from checks_common import Allowlist, Report, discover, load_allowlist, publish  # noqa: E402
-from comments import Comment, Language, find_comments, language_of  # noqa: E402
+import checks_common
+import floor
+from checks_common import Allowlist, Report, discover, load_allowlist, publish
+from comments import Comment, Language, find_comments, language_of
 
 Rule = Literal[
     "markdown",
@@ -66,7 +66,7 @@ RULES: frozenset[str] = frozenset(get_args(Rule))
 ALLOWABLE_RULES: frozenset[str] = frozenset(
     {"markdown", "comment", "directive-scope", "floor", "shellcheck"}
 )
-Finding = checks_common.Finding[Rule]
+Finding: TypeAlias = checks_common.Finding[Rule]  # noqa: UP040
 REPORT = Report(
     tool="standards",
     heading="Standards",
@@ -92,7 +92,9 @@ VERSION_TRAILER = re.compile(r"v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?")
 AI_TOOLS = r"(?:claude|anthropic|copilot|chatgpt|openai|gpt-\d|gemini|cursor|codex|devin|aider|windsurf)"
 ATTRIBUTION = (
     re.compile(rf"^\s*co-authored-by:.*\b{AI_TOOLS}\b", re.IGNORECASE | re.MULTILINE),
-    re.compile(r"^\s*co-authored-by:.*noreply@anthropic\.com", re.IGNORECASE | re.MULTILINE),
+    re.compile(
+        r"^\s*co-authored-by:.*noreply@anthropic\.com", re.IGNORECASE | re.MULTILINE
+    ),
     re.compile(
         rf"generated\s+(?:with|by|using)\s+\[?(?:{AI_TOOLS}|an?\s+ai\b)", re.IGNORECASE
     ),
@@ -129,8 +131,10 @@ UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (
         re.compile(r"eslint-disable(?![-\w])"),
-        "a block eslint-disable turns rules off for the rest of the file; use "
-        "eslint-disable-next-line with one rule",
+        (
+            "a block eslint-disable turns rules off for the rest of the file; use "
+            "eslint-disable-next-line with one rule"
+        ),
     ),
     (
         re.compile(r"eslint-disable-(?:next-)?line\s*$"),
@@ -220,7 +224,9 @@ def text_field(table: Mapping[str, object], *keys: str) -> str:
     return current if isinstance(current, str) else ""
 
 
-def pull_request_of(event_name: str, payload: Mapping[str, object]) -> PullRequest | None:
+def pull_request_of(
+    event_name: str, payload: Mapping[str, object]
+) -> PullRequest | None:
     """Read the pull request from an event payload.
 
     Args:
@@ -261,7 +267,7 @@ def git(root: Path, *arguments: str) -> str:
         subprocess.CalledProcessError: When git fails.
 
     """
-    return subprocess.run(
+    return subprocess.run(  # noqa: S603
         ["git", "-c", "core.quotePath=false", *arguments],  # noqa: S607
         cwd=root,
         check=True,
@@ -324,7 +330,9 @@ def commented_lines(comments: Sequence[Comment]) -> set[int]:
         The 1-based lines.
 
     """
-    return {line for comment in comments for line in range(comment.start, comment.end + 1)}
+    return {
+        line for comment in comments for line in range(comment.start, comment.end + 1)
+    }
 
 
 def license_lines(document: Mapping[str, object]) -> tuple[str, ...]:
@@ -362,7 +370,9 @@ def is_license(comment: Comment, header: tuple[str, ...]) -> bool:
     return bool(words) and all(word in header for word in words)
 
 
-def is_version_trailer(language: Language, comment: Comment, lines: Sequence[str]) -> bool:
+def is_version_trailer(
+    language: Language, comment: Comment, lines: Sequence[str]
+) -> bool:
     """Tell whether a YAML comment is the version trailer on a SHA-pinned `uses:`.
 
     Args:
@@ -450,7 +460,9 @@ class DiffScan:
                 if old_text is not None
                 else set()
             )
-            yield from self.file_findings(change, language, text, comments, old_commented)
+            yield from self.file_findings(
+                change, language, text, comments, old_commented
+            )
 
     def file_findings(
         self,
@@ -477,7 +489,9 @@ class DiffScan:
         first_code = first_code_line(language, lines)
         for comment in comments:
             touched = sorted(
-                line for line in range(comment.start, comment.end + 1) if line in change.added
+                line
+                for line in range(comment.start, comment.end + 1)
+                if line in change.added
             )
             if not touched:
                 continue
@@ -570,7 +584,9 @@ def markdown_findings(files: Sequence[PurePosixPath]) -> Iterator[Finding]:
         if parts[0] == ".github":
             continue
         if any(
-            part == ".claude" and index + 1 < len(parts) - 1 and parts[index + 1] in {"agents", "skills"}
+            part == ".claude"
+            and index + 1 < len(parts) - 1
+            and parts[index + 1] in {"agents", "skills"}
             for index, part in enumerate(parts)
         ):
             continue
@@ -624,7 +640,9 @@ def shellcheck_binary() -> str | None:
     return shutil.which("shellcheck")
 
 
-def shellcheck_findings(root: Path, files: Sequence[PurePosixPath]) -> Iterator[Finding]:
+def shellcheck_findings(
+    root: Path, files: Sequence[PurePosixPath]
+) -> Iterator[Finding]:
     """Run shellcheck over every tracked shell script.
 
     Args:
@@ -690,9 +708,7 @@ def title_findings(pull: PullRequest) -> Iterator[Finding]:
         shape = "`KEY-N: Capitalised sentence`"
         if release:
             shape += " or `Release YYYY-MM-DD: ...`"
-        yield Finding(
-            "", 0, "pr-title", f"the title `{pull.title}` must be {shape}"
-        )
+        yield Finding("", 0, "pr-title", f"the title `{pull.title}` must be {shape}")
     if len(pull.title) > TITLE_LIMIT:
         yield Finding(
             "",
@@ -717,7 +733,9 @@ def attribution_findings(root: Path, pull: PullRequest) -> Iterator[Finding]:
     sources = [
         (f"commit {sha[:12]}", message)
         for sha, _, message in (
-            entry.strip("\n").partition("\0") for entry in log.split("\x1e") if entry.strip()
+            entry.strip("\n").partition("\0")
+            for entry in log.split("\x1e")
+            if entry.strip()
         )
     ]
     sources.append(("the pull request body", pull.body))
@@ -750,7 +768,10 @@ def config_findings(allowlist: Allowlist[Rule], relative: str) -> Iterator[Findi
     presets = floor.as_table(document.get("presets")) or {}
     if "python" in presets and (version is None or not VERSION.fullmatch(version)):
         yield Finding(
-            relative, 1, "allowlist", "`[presets] python` must be a version such as 0.126.0"
+            relative,
+            1,
+            "allowlist",
+            "`[presets] python` must be a version such as 0.126.0",
         )
     license_table = floor.as_table(document.get("license")) or {}
     if "header" in license_table and not isinstance(license_table["header"], str):
@@ -905,7 +926,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     """
     options = parse_options(argv)
-    allowlist = load_allowlist(
+    allowlist: Allowlist[Rule] = load_allowlist(
         options.root,
         options.allowlist,
         options.today,
@@ -915,7 +936,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_days=MAX_EXCEPTION_DAYS,
     )
     findings, count = check(options, allowlist)
-    return publish(REPORT, findings, allowlist, options.allowlist, f"{count} tracked files")
+    return publish(
+        REPORT, findings, allowlist, options.allowlist, f"{count} tracked files"
+    )
 
 
 if __name__ == "__main__":

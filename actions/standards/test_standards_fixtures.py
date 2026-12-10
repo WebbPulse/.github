@@ -113,8 +113,8 @@ def git(root: Path, *arguments: str) -> str:
         The standard output, stripped.
 
     """
-    return subprocess.run(
-        ["git", "-c", "commit.gpgsign=false", *arguments],
+    return subprocess.run(  # noqa: S603
+        ["git", "-c", "commit.gpgsign=false", *arguments],  # noqa: S607
         cwd=root,
         check=True,
         capture_output=True,
@@ -236,7 +236,9 @@ def plain_output(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GITHUB_EVENT_PATH", raising=False)
 
 
-@pytest.mark.parametrize("path", fixture_paths(), ids=lambda path: f"{path.parent.name}/{path.stem}")
+@pytest.mark.parametrize(
+    "path", fixture_paths(), ids=lambda path: f"{path.parent.name}/{path.stem}"
+)
 def test_fixture(
     path: Path,
     tmp_path: Path,
@@ -312,6 +314,13 @@ def test_this_repository_passes(capsys: pytest.CaptureFixture[str]) -> None:
 
     """
     status = standards.main(
-        ["--repo-root", str(ROOT), "--today", TODAY, "--tflint-preset", str(TFLINT_PRESET)]
+        [
+            "--repo-root",
+            str(ROOT),
+            "--today",
+            TODAY,
+            "--tflint-preset",
+            str(TFLINT_PRESET),
+        ]
     )
     assert status == 0, capsys.readouterr().out

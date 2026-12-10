@@ -295,7 +295,9 @@ def ruff_ignores(tables: RuffTables) -> tuple[set[str], set[tuple[str, str]]]:
     return ignored, per_file
 
 
-def ruff_preset_ignores(canonical: bytes | None) -> tuple[set[str], set[tuple[str, str]]]:
+def ruff_preset_ignores(
+    canonical: bytes | None,
+) -> tuple[set[str], set[tuple[str, str]]]:
     """Collect the ignores the published ruff preset already carries.
 
     Args:
@@ -311,7 +313,9 @@ def ruff_preset_ignores(canonical: bytes | None) -> tuple[set[str], set[tuple[st
         document = tomllib.loads(canonical.decode("utf-8"))
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
         return set(), set()
-    return ruff_ignores(RuffTables(top=document, lint=as_table(document.get("lint")) or {}))
+    return ruff_ignores(
+        RuffTables(top=document, lint=as_table(document.get("lint")) or {})
+    )
 
 
 def ruff_findings(
@@ -331,7 +335,9 @@ def ruff_findings(
     """
     where = str(path)
     extend = tables.top.get("extend")
-    if not isinstance(extend, str) or not resolves_to_vendored(path, extend, RUFF_PRESET):
+    if not isinstance(extend, str) or not resolves_to_vendored(
+        path, extend, RUFF_PRESET
+    ):
         yield FloorFinding(
             where,
             line_of(text, "extend") if isinstance(extend, str) else 1,
@@ -398,7 +404,9 @@ def pyright_findings(
             line_of(text, "typeCheckingMode"),
             f"pyright typeCheckingMode {mode} is below standard",
         )
-    preset = load_jsonc(canonical.decode("utf-8", errors="replace")) if canonical else None
+    preset = (
+        load_jsonc(canonical.decode("utf-8", errors="replace")) if canonical else None
+    )
     for key, value in table.items():
         if not key.startswith("report") or value not in PYRIGHT_DOWNGRADES:
             continue
@@ -467,7 +475,12 @@ class PythonFloor:
         for path in sorted(self.tree.files):
             if VENDOR_DIRECTORY in path.parts[:-1]:
                 continue
-            if path.name in {"pyproject.toml", "ruff.toml", ".ruff.toml", PYRIGHT_PRESET}:
+            if path.name in {
+                "pyproject.toml",
+                "ruff.toml",
+                ".ruff.toml",
+                PYRIGHT_PRESET,
+            }:
                 yield path, self.tree.read(path)
 
     def findings(self, standards_path: str) -> Iterator[FloorFinding]:
@@ -529,20 +542,28 @@ class PythonFloor:
         if path.name == PYRIGHT_PRESET:
             table = load_jsonc(text)
             if table is None:
-                return True, [FloorFinding(str(path), 1, "pyrightconfig.json is not valid JSON")]
+                return True, [
+                    FloorFinding(str(path), 1, "pyrightconfig.json is not valid JSON")
+                ]
             return True, list(
                 pyright_findings(path, text, table, self.canonical(PYRIGHT_PRESET))
             )
         try:
             document = tomllib.loads(text)
         except tomllib.TOMLDecodeError as error:
-            return True, [FloorFinding(str(path), 1, f"{path.name} is not valid TOML: {error}")]
+            return True, [
+                FloorFinding(str(path), 1, f"{path.name} is not valid TOML: {error}")
+            ]
         findings: list[FloorFinding] = []
         tables = ruff_tables(path, document)
         if tables is not None:
-            findings.extend(ruff_findings(path, text, tables, self.canonical(RUFF_PRESET)))
+            findings.extend(
+                ruff_findings(path, text, tables, self.canonical(RUFF_PRESET))
+            )
         tool = as_table(document.get("tool")) or {}
-        pyright = as_table(tool.get("pyright")) if path.name == "pyproject.toml" else None
+        pyright = (
+            as_table(tool.get("pyright")) if path.name == "pyproject.toml" else None
+        )
         if pyright is not None:
             findings.extend(
                 pyright_findings(path, text, pyright, self.canonical(PYRIGHT_PRESET))
@@ -727,7 +748,9 @@ def tflint_findings(tree: Tree, preset: Path | None) -> Iterator[FloorFinding]:
         return
     required = {
         key
-        for key, (enabled, _) in enabled_blocks(preset.read_text(encoding="utf-8")).items()
+        for key, (enabled, _) in enabled_blocks(
+            preset.read_text(encoding="utf-8")
+        ).items()
         if enabled
     }
     for path in sorted(tree.files):
