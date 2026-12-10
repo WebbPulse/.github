@@ -4,7 +4,9 @@ Rules over the whole tree:
 
 * `markdown`: no tracked `*.md` beyond README, CHANGELOG, CONTRIBUTING, SECURITY,
   CODE_OF_CONDUCT and LICENSE at any depth, `.github/**`, `CLAUDE.md` at any depth, and
-  `.claude/agents/**` and `.claude/skills/**`.
+  `.claude/agents/**` and `.claude/skills/**`. A Terraform provider, one with a
+  `terraform-registry-manifest.json` at its root, may also track the registry docs
+  tfplugindocs generates: `docs/index.md` and `docs/<kind>/*.md`.
 * `floor`: the repository's ruff, pyright, ESLint, tsconfig and tflint configs do not
   drop below the shared presets; see `floor.py`.
 * `shellcheck`: every tracked `*.sh` or `*.bash` file, and every file with a shell
@@ -82,6 +84,18 @@ PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
 EXEMPT_AUTHORS = frozenset({"dependabot[bot]", "github-actions[bot]"})
 ALLOWED_MARKDOWN = frozenset(
     {"README", "CHANGELOG", "CONTRIBUTING", "SECURITY", "CODE_OF_CONDUCT", "LICENSE"}
+)
+REGISTRY_MANIFEST = PurePosixPath("terraform-registry-manifest.json")
+REGISTRY_DOC_KINDS = frozenset(
+    {
+        "actions",
+        "data-sources",
+        "ephemeral-resources",
+        "functions",
+        "guides",
+        "list-resources",
+        "resources",
+    }
 )
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 TITLE = re.compile(r"[A-Z][A-Z0-9]+-\d+: [A-Z]")
@@ -565,6 +579,25 @@ def unscoped(language: Language, comment: Comment, first_code: int) -> str | Non
     return None
 
 
+def is_registry_doc(path: PurePosixPath) -> bool:
+    """Tell whether a path is in the Terraform registry docs layout tfplugindocs writes.
+
+    Args:
+        path: A tracked markdown file.
+
+    Returns:
+        True for `docs/index.md` and `docs/<kind>/<name>.md` with a registry kind.
+
+    """
+    match path.parts:
+        case ("docs", "index.md"):
+            return True
+        case ("docs", kind, _):
+            return kind in REGISTRY_DOC_KINDS
+        case _:
+            return False
+
+
 def markdown_findings(files: Sequence[PurePosixPath]) -> Iterator[Finding]:
     """Flag every tracked markdown file outside the standard repository documents.
 
@@ -575,11 +608,14 @@ def markdown_findings(files: Sequence[PurePosixPath]) -> Iterator[Finding]:
         One finding per disallowed markdown file.
 
     """
+    provider = REGISTRY_MANIFEST in files
     for path in files:
         if path.suffix.lower() != ".md":
             continue
         parts = path.parts
         if path.stem.upper() in ALLOWED_MARKDOWN or path.name == "CLAUDE.md":
+            continue
+        if provider and is_registry_doc(path):
             continue
         if parts[0] == ".github":
             continue

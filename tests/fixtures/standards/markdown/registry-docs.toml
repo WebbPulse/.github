@@ -1,0 +1,20 @@
+description = "A Terraform provider may track the registry docs tfplugindocs generates, and only those."
+expect = [
+  "docs/design.md:1: markdown",
+  "docs/resources/nested/thing.md:1: markdown",
+  "notes/resources/thing.md:1: markdown",
+]
+
+[head]
+"terraform-registry-manifest.json" = "{\"version\": 1, \"metadata\": {\"protocol_versions\": [\"6.0\"]}}\n"
+"docs/index.md" = "provider\n"
+"docs/resources/workspace.md" = "resource\n"
+"docs/data-sources/workspace.md" = "data source\n"
+"docs/ephemeral-resources/token.md" = "ephemeral resource\n"
+"docs/functions/parse.md" = "function\n"
+"docs/guides/getting-started.md" = "guide\n"
+"examples/README.md" = "examples\n"
+"examples/resources/webbpulse_workspace/README.md" = "example\n"
+"docs/design.md" = "a design\n"
+"docs/resources/nested/thing.md" = "nested\n"
+"notes/resources/thing.md" = "not docs\n"
