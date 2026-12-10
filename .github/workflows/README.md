@@ -1901,6 +1901,83 @@ be usable over plain http, so the identity cookie has to be non secure with `sam
 
 ---
 
+## `mutation.yml`
+
+Weekly mutation testing. It runs mutmut for a Python project or Stryker for a TypeScript
+project, records the mutation score, compares it with the previous run's score, and, when
+the score falls by more than `max-drop` percentage points, files exactly one Standupless
+ticket in the team's triage listing the surviving mutants. No drop files nothing. Mutation
+runs are too slow for every pull request, so the job runs only when the caller was started
+by `schedule` or `workflow_dispatch`; called from any other event it is skipped.
+
+The score is the percentage of valid mutants the tests detected: killed and timed out
+mutants count as detected, survived and uncovered ones as undetected, and compile errors and
+ignored mutants are left out. Each run uploads its score, with the surviving mutants, as the
+`baseline-artifact` artifact (90 day retention), and the next run on the same branch
+downloads the newest unexpired one. The first run only sets the baseline. The baseline
+always moves to the latest score, so a drop is reported once rather than every week.
+
+mutmut and Stryker install from hash-pinned lockfiles in this repository's `tools/mutmut`
+and `tools/stryker` at `tooling-ref`. mutmut is installed into the project's uv environment
+after `install-command`; Stryker is installed under `node_modules/.mutation-stryker` without
+its peer dependencies, so the Vitest or Jest runner resolves the project's own test runner.
+Configure what is mutated in the project: `[tool.mutmut]` in `pyproject.toml`, or a
+`stryker.config.*` file or `stryker-args`.
+
+| Input | Default | Purpose |
+|---|---|---|
+| `language` | required | `python` or `typescript` |
+| `working-directory` | `.` | Directory holding `pyproject.toml` or `package.json` |
+| `install-command` | `uv sync --locked` or `npm ci` | Installs the project and its tests |
+| `python-version`, `node-version` | `3.13`, `22` | Toolchain versions |
+| `stryker-test-runner` | `vitest` | `vitest` or `jest` |
+| `stryker-args` | `""` | Extra `stryker run` arguments |
+| `max-drop` | `2` | Largest fall in percentage points that files nothing |
+| `baseline-artifact` | `mutation-baseline` | Artifact carrying the score between runs |
+| `file-ticket` | `false` | File a Standupless triage ticket on a drop |
+| `standupless-api-url`, `standupless-workspace-id`, `standupless-team-id` | `""` | Where the ticket goes; required with `file-ticket` |
+| `timeout-minutes` | `120` | Job timeout |
+| `codeartifact-*`, `aws-region` | as in the CI workflows | CodeArtifact login for private packages |
+| `tooling-ref` | `v3` | Ref of this repository the tools install from |
+
+Secrets: `standupless-api-key`, a Standupless workspace API key allowed to create issues in
+the team, required with `file-ticket` (store it as the repository secret
+`STANDUPLESS_API_KEY`); `role-to-assume` and `codeartifact-domain-owner` as in the CI
+workflows. Outputs: `score`, `baseline-score` and `dropped`. With `file-ticket` off a drop
+still writes a warning and the job summary. The caller grants `contents: read`,
+`actions: read` (to find the previous artifact) and `id-token: write` (for CodeArtifact).
+
+```yaml
+name: Mutation testing
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mutation:
+    uses: WebbPulse/.github/.github/workflows/mutation.yml@v3
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    with:
+      language: python
+      max-drop: 2
+      file-ticket: true
+      standupless-api-url: ${{ vars.STANDUPLESS_API_URL }}
+      standupless-workspace-id: ${{ vars.STANDUPLESS_WORKSPACE_ID }}
+      standupless-team-id: ${{ vars.STANDUPLESS_TEAM_ID }}
+    secrets:
+      standupless-api-key: ${{ secrets.STANDUPLESS_API_KEY }}
+```
+
+---
+
 ## `codeartifact-publish-python.yml` and `codeartifact-publish-npm.yml`
 
 Build a shared package and publish it to CodeArtifact through OIDC into a role in

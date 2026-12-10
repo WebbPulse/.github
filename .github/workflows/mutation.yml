@@ -1,0 +1,446 @@
+name: Mutation testing
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "python runs mutmut, typescript runs Stryker."
+        type: string
+        required: true
+      working-directory:
+        description: "Directory holding the project's pyproject.toml or package.json."
+        type: string
+        required: false
+        default: "."
+      install-command:
+        description: >-
+          Installs the project and its test dependencies in working-directory. Empty uses
+          `uv sync --locked` for python and `npm ci` for typescript.
+        type: string
+        required: false
+        default: ""
+      python-version:
+        description: "Python version for a python run."
+        type: string
+        required: false
+        default: "3.13"
+      node-version:
+        description: "Node.js version for a typescript run."
+        type: string
+        required: false
+        default: "22"
+      stryker-test-runner:
+        description: "Stryker test runner for a typescript run: vitest or jest."
+        type: string
+        required: false
+        default: "vitest"
+      stryker-args:
+        description: >-
+          Extra arguments for `stryker run`, for example `--mutate 'src/**/*.ts'`. The
+          project's own stryker.config.* is read as well.
+        type: string
+        required: false
+        default: ""
+      max-drop:
+        description: >-
+          Largest fall in mutation score, in percentage points below the previous run, that
+          files nothing. A bigger fall files one ticket.
+        type: number
+        required: false
+        default: 2
+      baseline-artifact:
+        description: "Name of the artifact that carries the score from one run to the next."
+        type: string
+        required: false
+        default: "mutation-baseline"
+      file-ticket:
+        description: >-
+          File a Standupless triage ticket when the score drops. Needs the
+          standupless-api-key secret and the three standupless-* inputs. Off, a drop only
+          fails nothing and writes a warning and the job summary.
+        type: boolean
+        required: false
+        default: false
+      standupless-api-url:
+        description: "Standupless API origin the ticket is filed through."
+        type: string
+        required: false
+        default: ""
+      standupless-workspace-id:
+        description: "Standupless workspace that owns the team."
+        type: string
+        required: false
+        default: ""
+      standupless-team-id:
+        description: "Standupless team whose triage receives the ticket."
+        type: string
+        required: false
+        default: ""
+      timeout-minutes:
+        description: "Timeout for the mutation job."
+        type: number
+        required: false
+        default: 120
+      runs-on:
+        description: "Runner label."
+        type: string
+        required: false
+        default: "ubuntu-latest"
+      codeartifact-domain:
+        description: "CodeArtifact domain. Leave empty to skip the CodeArtifact auth step."
+        type: string
+        required: false
+        default: ""
+      codeartifact-index:
+        description: "uv index the CodeArtifact token authenticates, for a python run."
+        type: string
+        required: false
+        default: "codeartifact"
+      codeartifact-repository:
+        description: "CodeArtifact repository the npm scope resolves through, for a typescript run."
+        type: string
+        required: false
+        default: ""
+      codeartifact-namespace:
+        description: "npm scope bound to CodeArtifact, for a typescript run. Must start with @."
+        type: string
+        required: false
+        default: "@webbpulse"
+      aws-region:
+        description: "AWS region for CodeArtifact."
+        type: string
+        required: false
+        default: ""
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/ the run installs mutmut or Stryker and the
+          score script from. Leave it at the moving major. On WebbPulse/.github itself the
+          commit under test is used instead.
+        type: string
+        required: false
+        default: "v3"
+    secrets:
+      standupless-api-key:
+        description: >-
+          Standupless workspace API key allowed to create issues in standupless-team-id.
+          Callers store it as the repository secret STANDUPLESS_API_KEY.
+        required: false
+      role-to-assume:
+        description: "IAM role ARN assumed via OIDC to read from CodeArtifact."
+        required: false
+      codeartifact-domain-owner:
+        description: "AWS account id that owns the CodeArtifact domain."
+        required: false
+    outputs:
+      score:
+        description: "This run's mutation score in percent, empty when no mutant was valid."
+        value: ${{ jobs.mutation.outputs.score }}
+      baseline-score:
+        description: "The previous run's score, empty on the first run."
+        value: ${{ jobs.mutation.outputs.baseline-score }}
+      dropped:
+        description: "true when the score fell by more than max-drop."
+        value: ${{ jobs.mutation.outputs.dropped }}
+
+permissions:
+  contents: read
+
+jobs:
+  mutation:
+    name: Mutation testing
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      score: ${{ steps.measure.outputs.score }}
+      baseline-score: ${{ steps.compare.outputs.baseline-score }}
+      dropped: ${{ steps.compare.outputs.dropped }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Validate the inputs
+        working-directory: ${{ github.workspace }}
+        env:
+          LANGUAGE: ${{ inputs.language }}
+          TEST_RUNNER: ${{ inputs.stryker-test-runner }}
+          FILE_TICKET: ${{ inputs.file-ticket }}
+          API_URL: ${{ inputs.standupless-api-url }}
+          WORKSPACE_ID: ${{ inputs.standupless-workspace-id }}
+          TEAM_ID: ${{ inputs.standupless-team-id }}
+          HAS_API_KEY: ${{ secrets.standupless-api-key != '' }}
+        run: |
+          set -euo pipefail
+          case "$LANGUAGE" in
+            python | typescript) ;;
+            *)
+              echo "::error::language must be python or typescript, got $LANGUAGE."
+              exit 1
+              ;;
+          esac
+          case "$TEST_RUNNER" in
+            vitest | jest) ;;
+            *)
+              echo "::error::stryker-test-runner must be vitest or jest, got $TEST_RUNNER."
+              exit 1
+              ;;
+          esac
+          if [ "$FILE_TICKET" = "true" ]; then
+            MISSING=""
+            [ -n "$API_URL" ] || MISSING="$MISSING standupless-api-url"
+            [ -n "$WORKSPACE_ID" ] || MISSING="$MISSING standupless-workspace-id"
+            [ -n "$TEAM_ID" ] || MISSING="$MISSING standupless-team-id"
+            [ "$HAS_API_KEY" = "true" ] || MISSING="$MISSING standupless-api-key"
+            if [ -n "$MISSING" ]; then
+              echo "::error::file-ticket is on, so these are required too:$MISSING"
+              exit 1
+            fi
+          fi
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the mutation tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref }}
+          path: .mutation-tooling
+          sparse-checkout: |
+            tools/mutation
+            tools/mutmut
+            tools/stryker
+          persist-credentials: false
+
+      - name: Move the tooling out of the checkout
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .mutation-tooling/tools "$RUNNER_TEMP/mutation-tools"
+          rm -rf .mutation-tooling
+
+      - name: Set up uv
+        if: inputs.language == 'python'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: ${{ inputs.python-version }}
+          enable-cache: true
+          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
+
+      - name: Set up Node.js
+        if: inputs.language == 'typescript'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials for CodeArtifact
+        if: inputs.codeartifact-domain != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+      - name: Authenticate the CodeArtifact index for uv
+        if: inputs.codeartifact-domain != '' && inputs.language == 'python'
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
+        run: |
+          set -euo pipefail
+          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
+          INDEX=${INDEX%_}
+          TOKEN=$(aws codeartifact get-authorization-token \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --query authorizationToken \
+            --output text)
+          echo "::add-mask::$TOKEN"
+          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
+          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
+
+      - name: Log in to CodeArtifact for npm
+        if: inputs.codeartifact-domain != '' && inputs.language == 'typescript'
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          case "$CODEARTIFACT_NAMESPACE" in
+            @*) ;;
+            *)
+              echo "::error::codeartifact-namespace must start with @, got $CODEARTIFACT_NAMESPACE."
+              exit 1
+              ;;
+          esac
+          aws codeartifact login \
+            --tool npm \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --repository "$CODEARTIFACT_REPOSITORY" \
+            --namespace "$CODEARTIFACT_NAMESPACE"
+
+      - name: Install the project
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command != '' && inputs.install-command || (inputs.language == 'python' && 'uv sync --locked' || 'npm ci') }}
+        run: bash -euo pipefail -c "$INSTALL_COMMAND"
+
+      - name: Install mutmut from its lockfile
+        if: inputs.language == 'python'
+        run: uv pip install --require-hashes -r "$RUNNER_TEMP/mutation-tools/mutmut/requirements.txt"
+
+      - name: Install Stryker from its lockfile
+        if: inputs.language == 'typescript'
+        run: |
+          set -euo pipefail
+          mv "$RUNNER_TEMP/mutation-tools/stryker" node_modules/.mutation-stryker
+          npm ci --prefix node_modules/.mutation-stryker --ignore-scripts --no-audit --no-fund
+
+      - name: Run mutmut
+        if: inputs.language == 'python'
+        run: |
+          set -euo pipefail
+          uv run --no-sync mutmut run
+          uv run --no-sync mutmut export-cicd-stats
+          uv run --no-sync mutmut results > "$RUNNER_TEMP/mutmut-results.txt"
+          cp mutants/mutmut-cicd-stats.json "$RUNNER_TEMP/mutation-report.json"
+
+      - name: Run Stryker
+        if: inputs.language == 'typescript'
+        env:
+          TEST_RUNNER: ${{ inputs.stryker-test-runner }}
+          STRYKER_ARGS: ${{ inputs.stryker-args }}
+        run: |
+          set -euo pipefail
+          read -r -a EXTRA <<< "$STRYKER_ARGS"
+          node_modules/.mutation-stryker/node_modules/.bin/stryker run \
+            --testRunner "$TEST_RUNNER" \
+            --reporters json,clear-text,progress \
+            "${EXTRA[@]}"
+          cp reports/mutation/mutation.json "$RUNNER_TEMP/mutation-report.json"
+
+      - name: Measure the score
+        id: measure
+        env:
+          LANGUAGE: ${{ inputs.language }}
+        run: |
+          set -euo pipefail
+          RESULTS=""
+          mkdir -p "$RUNNER_TEMP/mutation-score"
+          if [ "$LANGUAGE" = "python" ]; then
+            RESULTS="$RUNNER_TEMP/mutmut-results.txt"
+          fi
+          python3 "$RUNNER_TEMP/mutation-tools/mutation/mutation_score.py" measure \
+            --language "$LANGUAGE" \
+            --report "$RUNNER_TEMP/mutation-report.json" \
+            --results "$RESULTS" \
+            --output "$RUNNER_TEMP/mutation-score/score.json"
+
+      - name: Download the previous baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          ARTIFACT: ${{ inputs.baseline-artifact }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mutation-baseline"
+          ID=$(gh api "repos/$REPOSITORY/actions/artifacts?name=$ARTIFACT&per_page=100" \
+            --jq "[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == \"$BRANCH\")][0].id // empty")
+          if [ -z "$ID" ]; then
+            echo "No $ARTIFACT artifact on $BRANCH yet, so this run sets the first baseline."
+            exit 0
+          fi
+          gh api "repos/$REPOSITORY/actions/artifacts/$ID/zip" > "$RUNNER_TEMP/mutation-baseline.zip"
+          unzip -o -q "$RUNNER_TEMP/mutation-baseline.zip" -d "$RUNNER_TEMP/mutation-baseline"
+
+      - name: Compare with the baseline
+        id: compare
+        env:
+          MAX_DROP: ${{ inputs.max-drop }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TEAM_ID: ${{ inputs.standupless-team-id }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/mutation-tools/mutation/mutation_score.py" compare \
+            --current "$RUNNER_TEMP/mutation-score/score.json" \
+            --baseline "$RUNNER_TEMP/mutation-baseline/score.json" \
+            --max-drop "$MAX_DROP" \
+            --repository "$REPOSITORY" \
+            --run-url "$RUN_URL" \
+            --team-id "$TEAM_ID" \
+            --ticket "$RUNNER_TEMP/mutation-ticket.json"
+
+      - name: Store this run's score as the next baseline
+        if: steps.measure.outputs.score != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.baseline-artifact }}
+          path: ${{ runner.temp }}/mutation-score/score.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Summarise the run
+        env:
+          SCORE: ${{ steps.measure.outputs.score }}
+          BASELINE: ${{ steps.compare.outputs.baseline-score }}
+          DROPPED: ${{ steps.compare.outputs.dropped }}
+          SURVIVORS: ${{ steps.measure.outputs.survivors }}
+          MAX_DROP: ${{ inputs.max-drop }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Mutation score"
+            echo ""
+            echo "Score: ${SCORE:-unavailable}%. Previous: ${BASELINE:-none}%. Surviving mutants: $SURVIVORS."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DROPPED" = "true" ]; then
+            echo "::warning::Mutation score fell from $BASELINE% to $SCORE%, more than the allowed $MAX_DROP points."
+          fi
+
+      - name: File the drop in Standupless triage
+        if: steps.compare.outputs.dropped == 'true' && inputs.file-ticket
+        env:
+          STANDUPLESS_API_KEY: ${{ secrets.standupless-api-key }}
+          API_URL: ${{ inputs.standupless-api-url }}
+          WORKSPACE_ID: ${{ inputs.standupless-workspace-id }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/mutation-tools/mutation/mutation_score.py" file \
+            --ticket "$RUNNER_TEMP/mutation-ticket.json" \
+            --api-url "$API_URL" \
+            --workspace-id "$WORKSPACE_ID"
