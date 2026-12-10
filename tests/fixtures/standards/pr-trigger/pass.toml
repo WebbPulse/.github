@@ -1,0 +1,29 @@
+description = "An unfiltered pull_request trigger passes; push filters and other workflows are not checked."
+expect = []
+
+[head]
+".github/workflows/ci.yml" = '''
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, staging]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+'''
+".github/workflows/deploy.yml" = '''
+name: Deploy
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+'''

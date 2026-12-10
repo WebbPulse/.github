@@ -52,6 +52,8 @@ from the project environment without a `uv run` prefix.
 | `Security` | `security-commands` non empty | |
 | `Tests (<domain>)` | one per discovered domain, after `domains-filter` | `fail-fast: false`, so a two-domain break needs one run, not two. |
 | `Tests (shared)` | `run-shared` is true | Everything outside the domain directories. Whole suite when there are none. |
+| `Coverage gate` | `coverage_min_lines` or `coverage_min_branches` non empty, and no shard failed | Combines every shard's coverage.py data, writes a job summary table of the line and branch totals, and fails below a threshold. Gated only when the whole suite ran: with `domains-filter` set or `run-shared` false it reports without failing. |
+| `Property tests` | `property_tests` is true | Runs the tests marked `property` with the `tools/property-tests` pytest plugin and `--hypothesis-seed` set to the seed in the log and job summary. Since 3.61.0. |
 | `all-checks-passed` | always | The context to require. See [Merging: auto-merge on green](#merging-auto-merge-on-green). |
 
 ### Domains are directories
@@ -162,6 +164,10 @@ needed to adopt this.
 | `pytest-args` | string | `""` | Appended to every pytest run. **Not for paths.** |
 | `pytest-workers` | string | `auto` | Value for xdist `-n`. Empty omits `-n` for a suite that is not xdist safe. |
 | `coverage-source` | string | `app` | Package measured by coverage. |
+| `coverage_min_lines` | string | `""` | Minimum combined line coverage, 0 to 100. At or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
+| `coverage_min_branches` | string | `""` | Minimum combined branch coverage, 0 to 100. Setting it adds `--cov-branch` to every shard. Empty turns the gate off. Since 3.60.0. |
+| `property_tests` / `property_tests_profile` / `property_tests_seed` | boolean / string / string | `false` / `""` / `""` | Runs the Hypothesis property tests (marked `property`; `hypothesis` must be a dev dependency) in a `Property tests` job. Profile `ci` runs 200 examples seeded from the commit, `deep` 5000 seeded from the run id; empty picks `deep` on `schedule` and `ci` otherwise. A seed replays a logged failure. Since 3.61.0. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`tools/coverage-gate`](../../tools/coverage-gate/coverage_gate.py) the coverage gate runs, with coverage.py installed from its hashed `requirements.txt`. Empty uses the commit this workflow was called at (`job.workflow_sha`); see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Ignored on `WebbPulse/.github`, which uses the commit under test. |
 | `test-env-json` | string | `{}` | Env vars exported before pytest. Not for secrets: inputs appear in the log. |
 | `domains-filter` | string | `""` | JSON array intersected with the discovered domains. `[]` means no domain shards. Empty means no filtering. |
 | `run-shared` | boolean | `true` | False skips the `shared` shard. |
@@ -260,6 +266,8 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `format-check-command` | string | `""` | Empty skips the step. |
 | `typecheck-command` | string | `npm run type-check` | Empty skips the step. |
 | `test-command` | string | `npm test -- --run --coverage` | Empty skips the step. |
+| `coverage_min_lines` / `coverage_min_branches` | string | `""` | Minimum Vitest v8 line and branch coverage, 0 to 100, checked after the unit tests from `coverage/coverage-summary.json` (the `json-summary` reporter) or else `coverage/coverage-final.json` (the default `json` reporter) under `working-directory`. Writes a job summary table; at or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
+| `property_tests` / `property_tests_command` / `property_tests_profile` / `property_tests_seed` | boolean / string / string / string | `false` / `npx vitest run --testNamePattern @property` / `""` / `""` | Runs `property_tests_command` in a `Property tests` job with `WEBBPULSE_PROPERTY_EXAMPLES` and `WEBBPULSE_PROPERTY_SEED` set; pass them to `fc.configureGlobal({ numRuns, seed })` in the Vitest setup file. Profiles and seeds as in python-ci. Since 3.61.0. |
 | `build-command` | string | `npm run build` | Empty skips the step. |
 | `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
 | `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `madge --circular --extensions ts,tsx`. madge 8.0.0 and its whole dependency tree are installed with `npm ci` from the hashed lockfile in [`tools/madge`](../../tools/madge/package-lock.json) of this repository at `tooling-ref`, outside the caller's tree. Empty skips the check. |
@@ -270,7 +278,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
-| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -2967,6 +2975,7 @@ files it reads are absent, so one caller snippet fits every repository. The rule
 | `ai-attribution` | pull request | an AI `Co-Authored-By` trailer, a `Generated with Claude Code`-style footer or a `Claude-Session:` line in any commit message of the pull request or in its body |
 | `floor` | tree | a config below the shared presets: a ruff config without `extend = ".webbpulse/ruff.toml"` or setting `select`; a pyright config without `"extends": ".webbpulse/pyrightconfig.json"` or with `typeCheckingMode` below `standard`; a vendored `.webbpulse/` preset that differs byte for byte from webbpulse-python's at the `[presets] python` version; an `eslint.config.*` that imports neither `@webbpulse/eslint-config` nor `@webbpulse/eslint-config/react`; a type-checking tsconfig that reaches none of `@webbpulse/tsconfig/{base,library,vite-app,node}.json` or sets `strict`, `noUncheckedIndexedAccess`, `noImplicitOverride` or `noFallthroughCasesInSwitch` to `false`; a `package.json` script running ESLint without `--max-warnings 0`; a `.tflint.hcl` disabling a rule or plugin `templates/tflint.hcl` enables, or setting `disabled_by_default`. A ruff ignore, pyright `report*` downgrade or ESLint rule turned off beyond the preset is also a finding, naming the rule so one exception can allow exactly it |
 | `shellcheck` | tree | any shellcheck diagnostic, at every severity, in a tracked `*.sh` or `*.bash` file or a file with a shell shebang |
+| `pr-trigger` | tree | since 3.62.0, a `branches` or `branches-ignore` filter on the `pull_request` trigger of `.github/workflows/ci.yml` or `ci.yaml`, which skips CI on a stacked pull request whose base is a `tw/` branch. `push` triggers and other workflows are not checked |
 | `allowlist` | tree | an exception that is malformed, names no ticket, expires more than 90 days out or has expired, a malformed `[presets]` or `[license]` table, and a `[markdown]` table whose `decision` is not a ticket key or whose `content` entry is a glob, the root, `.github` or `.claude` or under them, or not a tracked directory |
 
 The pull request rules read the `pull_request` event and compare its head with the merge
@@ -2975,8 +2984,8 @@ finding is an error annotation on its line, and the step summary lists every fin
 every exception that allowed one.
 
 The workflow has `permissions: contents: read`, a 15 minute timeout, and a `concurrency`
-group per caller workflow and ref that cancels superseded runs. shellcheck is installed
-from the hash-locked `shellcheck-py` wheel.
+group per caller workflow and ref that cancels superseded runs. shellcheck and PyYAML are
+installed from the hash-locked `shellcheck-py` and `pyyaml` wheels.
 
 ### Inputs
 
@@ -3180,9 +3189,10 @@ repository secret is readable by a run from any branch, so anyone who can push a
 could mint a write token. The Environment's deployment branch policy names `main` and
 `staging` exactly, so only a dispatch from those branches can read it. A `uses:` caller
 job cannot declare an Environment itself, so the caller passes `environment: release` and
-the workflow binds its job to it. GitHub then gives the job that Environment's secrets,
-ahead of any secret the caller passes; Environment secret names cannot contain hyphens,
-hence the underscore name.
+the workflow binds its job to it. The caller must also pass `secrets: inherit`: GitHub
+gives a called job its Environment's secrets only then, whether or not the called workflow
+declares the name, and without it the key reads as empty (PLAT-433). Environment secret
+names cannot contain hyphens, hence the underscore name.
 
 The App's client id is not secret. It comes from the `app-client-id` input, or else from a
 `RELEASE_APP_CLIENT_ID` variable on the repository or the Environment.
@@ -3197,7 +3207,7 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 | --- | --- | --- | --- |
 | `sha` | string | `""` | Full staging sha to release. Empty picks the newest green one. |
 | `app-client-id` | string | `""` | Client id of the App. Empty reads `vars.RELEASE_APP_CLIENT_ID`. |
-| `environment` | string | `""` | Environment to bind the job to, `release` in practice. Its secrets supply the key. |
+| `environment` | string | `""` | Environment to bind the job to, `release` in practice. Its secrets supply the key when the caller passes `secrets: inherit`. |
 | `staging-branch` | string | `staging` | The sha must be on it. |
 | `production-branch` | string | `main` | The pull request's base. |
 | `check-name` | string | `e2e (staging)` | Must have passed on the sha. |
@@ -3208,7 +3218,7 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 
 | Secret | Notes |
 | --- | --- |
-| `RELEASE_APP_PRIVATE_KEY` | Optional. Normally read from the `environment` input's Environment, not passed. |
+| `RELEASE_APP_PRIVATE_KEY` | Optional. Normally not passed by name: the caller passes `secrets: inherit` and the key is read from the `environment` input's Environment. Since 3.59.0 the missing-key error names `secrets: inherit`. |
 | `app-private-key` | Optional. The key passed by a caller that predates `environment`. |
 
 | Output | Values |
@@ -3221,8 +3231,8 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 ### The caller
 
 Every input is optional, so the same caller serves a person releasing a chosen sha by
-hand and a schedule releasing the newest green commit. It passes no secrets: the key comes
-from the `release` Environment.
+hand and a schedule releasing the newest green commit. It names no secrets but passes
+`secrets: inherit`, without which the job cannot see the `release` Environment's key.
 
 ```yaml
 name: Release
@@ -3248,6 +3258,7 @@ jobs:
     with:
       sha: ${{ inputs.sha }}
       environment: release
+    secrets: inherit
 ```
 
 ### What the repository must accept
