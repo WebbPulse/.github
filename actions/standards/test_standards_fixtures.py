@@ -34,6 +34,7 @@ RULE_DIRECTORIES = (
     "ai-attribution",
     "floor",
     "shellcheck",
+    "pr-trigger",
     "allowlist",
 )
 
