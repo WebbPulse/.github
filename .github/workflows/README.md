@@ -2956,6 +2956,7 @@ files it reads are absent, so one caller snippet fits every repository. The rule
 | `ai-attribution` | pull request | an AI `Co-Authored-By` trailer, a `Generated with Claude Code`-style footer or a `Claude-Session:` line in any commit message of the pull request or in its body |
 | `floor` | tree | a config below the shared presets: a ruff config without `extend = ".webbpulse/ruff.toml"` or setting `select`; a pyright config without `"extends": ".webbpulse/pyrightconfig.json"` or with `typeCheckingMode` below `standard`; a vendored `.webbpulse/` preset that differs byte for byte from webbpulse-python's at the `[presets] python` version; an `eslint.config.*` that imports neither `@webbpulse/eslint-config` nor `@webbpulse/eslint-config/react`; a type-checking tsconfig that reaches none of `@webbpulse/tsconfig/{base,library,vite-app,node}.json` or sets `strict`, `noUncheckedIndexedAccess`, `noImplicitOverride` or `noFallthroughCasesInSwitch` to `false`; a `package.json` script running ESLint without `--max-warnings 0`; a `.tflint.hcl` disabling a rule or plugin `templates/tflint.hcl` enables, or setting `disabled_by_default`. A ruff ignore, pyright `report*` downgrade or ESLint rule turned off beyond the preset is also a finding, naming the rule so one exception can allow exactly it |
 | `shellcheck` | tree | any shellcheck diagnostic, at every severity, in a tracked `*.sh` or `*.bash` file or a file with a shell shebang |
+| `pr-trigger` | tree | since 3.62.0, a `branches` or `branches-ignore` filter on the `pull_request` trigger of `.github/workflows/ci.yml` or `ci.yaml`, which skips CI on a stacked pull request whose base is a `tw/` branch. `push` triggers and other workflows are not checked |
 | `allowlist` | tree | an exception that is malformed, names no ticket, expires more than 90 days out or has expired, a malformed `[presets]` or `[license]` table, and a `[markdown]` table whose `decision` is not a ticket key or whose `content` entry is a glob, the root, `.github` or `.claude` or under them, or not a tracked directory |
 
 The pull request rules read the `pull_request` event and compare its head with the merge
@@ -2964,8 +2965,8 @@ finding is an error annotation on its line, and the step summary lists every fin
 every exception that allowed one.
 
 The workflow has `permissions: contents: read`, a 15 minute timeout, and a `concurrency`
-group per caller workflow and ref that cancels superseded runs. shellcheck is installed
-from the hash-locked `shellcheck-py` wheel.
+group per caller workflow and ref that cancels superseded runs. shellcheck and PyYAML are
+installed from the hash-locked `shellcheck-py` and `pyyaml` wheels.
 
 ### Inputs
 

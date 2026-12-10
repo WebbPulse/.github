@@ -1,0 +1,17 @@
+description = "branches-ignore is a branch filter too, and ci.yaml is checked like ci.yml."
+expect = [".github/workflows/ci.yaml:4: pr-trigger"]
+expect_messages = ["`on.pull_request.branches-ignore` skips CI on stacked pull requests"]
+
+[head]
+".github/workflows/ci.yaml" = '''
+name: CI
+on:
+  pull_request:
+    branches-ignore: ["tw/**"]
+    types: [opened, synchronize]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+'''
