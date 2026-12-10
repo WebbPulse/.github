@@ -1064,6 +1064,30 @@ class Options:
     tflint_preset: Path | None
 
 
+def repository_relative(root: Path, path: str) -> str:
+    """Express a command-line path relative to the repository root.
+
+    Findings and `[[allow]]` globs use repository paths, so a file named by an
+    absolute path must be reported by its repository path for entries to match it.
+
+    Args:
+        root: The repository root.
+        path: The path as given, absolute or relative to the root.
+
+    Returns:
+        The path relative to the root, or the path unchanged when it is relative
+        or lies outside the root.
+
+    """
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        return path
+    try:
+        return candidate.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path
+
+
 def parse_options(argv: Sequence[str] | None) -> Options:
     """Parse the command line.
 
@@ -1092,7 +1116,7 @@ def parse_options(argv: Sequence[str] | None) -> Options:
     arguments = parser.parse_args(argv)
     return Options(
         root=arguments.repo_root,
-        allowlist=arguments.allowlist,
+        allowlist=repository_relative(arguments.repo_root, arguments.allowlist),
         today=arguments.today,
         event_name=arguments.event_name,
         event_path=arguments.event_path,

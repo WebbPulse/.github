@@ -2992,7 +2992,7 @@ installed from the hash-locked `shellcheck-py` and `pyyaml` wheels.
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `allowlist` | `.github/standards.toml` | Path of the TOML standards file. A missing file means no exceptions and no Python presets. |
+| `allowlist` | `.github/standards.toml` | Path of the TOML standards file. A missing file means no exceptions and no Python presets. Since 3.69.0 (PLAT-416), an absolute path inside the repository, such as `--allowlist` in a local run, is reported by its repository path, so findings on the standards file and the `[[allow]]` entries that match them are the same as for the relative path. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/standards` runs. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller
