@@ -924,3 +924,68 @@ def test_this_repository_passes() -> None:
     """The org repository's own files meet the standard they enforce."""
     root = Path(__file__).resolve().parents[2]
     assert dependency_pins.main(["--repo-root", str(root), "--today", TODAY]) == 0
+
+
+TOOLING_CALLER = """\
+name: CI
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  standards:
+    uses: {uses}
+    with:
+      tooling-ref: {tooling_ref}
+"""
+
+
+@pytest.mark.parametrize(
+    ("uses", "tooling_ref", "flagged"),
+    [
+        (f"WebbPulse/.github/.github/workflows/standards.yml@{SHA}", "v3", True),
+        (f"WebbPulse/.github/.github/workflows/standards.yml@{SHA}", "main", True),
+        (f"webbpulse/.github/.github/workflows/standards.yml@{SHA}", "f1abd15", True),
+        (f"WebbPulse/.github/.github/workflows/standards.yml@{SHA}", SHA, False),
+        (f"WebbPulse/.github/.github/workflows/standards.yml@{SHA}", '""', False),
+        (
+            f"WebbPulse/.github/.github/workflows/standards.yml@{SHA}",
+            "${{ github.sha }}",
+            False,
+        ),
+        ("WebbPulse/.github/.github/workflows/standards.yml@v3", "v3", False),
+        (f"other/repo/.github/workflows/standards.yml@{SHA}", "v3", False),
+        ("./.github/workflows/standards.yml", "v3", False),
+    ],
+)
+def test_tooling_ref_must_not_float_under_a_sha_pinned_workflow(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    uses: str,
+    tooling_ref: str,
+    *,
+    flagged: bool,
+) -> None:
+    """A SHA-pinned shared workflow fails when its literal tooling-ref is not a SHA."""
+    text = TOOLING_CALLER.format(uses=uses, tooling_ref=tooling_ref)
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    status, lines = run(root, capsys)
+    expected = {(".github/workflows/ci.yml", 9, "tooling-ref")} if flagged else set()
+    assert rules(lines) == expected
+    assert status == (1 if flagged else 0)
+
+
+def test_sha_pinned_workflow_without_tooling_ref_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Leaving tooling-ref out lets the checker follow the pinned workflow commit."""
+    text = f"""\
+name: CI
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  standards:
+    uses: WebbPulse/.github/.github/workflows/standards.yml@{SHA}
+"""
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    assert run(root, capsys) == (0, [])

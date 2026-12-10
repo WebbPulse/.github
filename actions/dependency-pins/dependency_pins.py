@@ -30,6 +30,9 @@ Static checks over every tracked file, each one silent when its ecosystem is abs
   and CI sets `GOFLAGS=-mod=readonly`.
 * `tooling`: no `curl | sh`, no `go install` or `go get` of a moving ref, and no
   unpinned `uvx`, `pipx` or global `npm install`.
+* `tooling-ref`: a job that calls a WebbPulse/.github reusable workflow pinned by
+  commit SHA passes no `tooling-ref` other than a full commit SHA, so the checker code
+  it runs cannot float while the workflow is pinned.
 
 Exceptions come from a checked-in TOML allowlist. Each `[[allow]]` entry names a rule,
 a path glob, a ticket and an expiry date, and fails the check once it has expired.
@@ -74,6 +77,7 @@ Rule = Literal[
     "go-sum",
     "go-readonly",
     "tooling",
+    "tooling-ref",
     "allowlist",
 ]
 RULES: frozenset[str] = frozenset(get_args(Rule))
@@ -110,6 +114,9 @@ NODE_DEPENDENCY_KEYS = (
 
 IMAGE_DIGEST = re.compile(r"@sha256:[0-9a-f]{64}")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
+SHARED_WORKFLOW = re.compile(
+    r"webbpulse/\.github/\.github/workflows/[^@]+@(?P<ref>.+)", re.IGNORECASE
+)
 VERSION_TAG = re.compile(r"v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?")
 EXACT_VERSION = re.compile(r"=?\s*v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
 EXACT_NPM_VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?")
@@ -1371,6 +1378,41 @@ def input_image_defaults(path: str, inputs: Node | None) -> Iterator[Finding]:
             yield from yaml_image_findings(path, mapping_get(value, "default"))
 
 
+def tooling_ref_findings(path: str, job: Node | None) -> Iterator[Finding]:
+    """Check the `tooling-ref` a job passes to a SHA-pinned shared workflow.
+
+    Args:
+        path: The file, for the findings.
+        job: The job mapping.
+
+    Yields:
+        A finding when the job's `uses:` pins a WebbPulse/.github reusable workflow
+        to a full commit SHA but its literal `tooling-ref` is anything else, such as
+        a tag, a branch or a short SHA, which would let the checker code float while
+        the workflow stays pinned. Expressions are supplied at run time and pass.
+
+    """
+    uses = mapping_get(job, "uses")
+    if not isinstance(uses, ScalarNode):
+        return
+    shared = SHARED_WORKFLOW.fullmatch(uses.value.strip())
+    if shared is None or not FULL_SHA.fullmatch(shared["ref"]):
+        return
+    tooling_ref = mapping_get(mapping_get(job, "with"), "tooling-ref")
+    if not isinstance(tooling_ref, ScalarNode):
+        return
+    value = tooling_ref.value.strip()
+    if not value or "${{" in value or FULL_SHA.fullmatch(value):
+        return
+    yield Finding(
+        path,
+        tooling_ref.start_mark.line + 1,
+        "tooling-ref",
+        f"`tooling-ref: {value}` floats while `uses:` pins {shared['ref']}; drop "
+        "`tooling-ref` so the checker runs at the pinned commit",
+    )
+
+
 def steps_findings(
     repository: Repository, source: Source, steps: Node | None
 ) -> Iterator[Finding]:
@@ -1393,7 +1435,7 @@ def steps_findings(
 def workflow_findings(
     repository: Repository, source: Source, document: Node
 ) -> Iterator[Finding]:
-    """Check a workflow's scripts, command inputs and images.
+    """Check a workflow's scripts, command inputs, images and tooling refs.
 
     Args:
         repository: The repository.
@@ -1425,6 +1467,7 @@ def workflow_findings(
                 else mapping_get(service, "image"),
             )
         yield from with_commands(repository, source, mapping_get(job, "with"))
+        yield from tooling_ref_findings(path, job)
         yield from steps_findings(repository, source, mapping_get(job, "steps"))
 
 

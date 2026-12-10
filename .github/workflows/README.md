@@ -270,7 +270,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
-| `tooling-ref` | string | `v3` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -2609,7 +2609,7 @@ The workflow itself has `permissions: contents: read`, a 10 minute timeout, and 
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `trusted-owners` | `WebbPulse` | Owners, comma or whitespace separated, whose actions and reusable workflows may be referenced by tag or branch. |
-| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/workflow-lint` runs. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/workflow-lint` runs. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller
 
@@ -2629,8 +2629,8 @@ python -m pip install pyyaml==6.0.3
 python path/to/.github/actions/workflow-lint/workflow_lint.py --repo-root .
 ```
 
-The workflow checks the action out of `WebbPulse/.github` at `tooling-ref` into
-`.workflow-lint-tooling/`, which is untracked in the caller and so never linted. A step
+The workflow checks the action out of `WebbPulse/.github` at the commit it was called
+at, or at `tooling-ref` when one is passed, into `.workflow-lint-tooling/`, which is untracked in the caller and so never linted. A step
 `uses:` cannot be chosen at run time, and the runner resolves every step's action before
 any `if:` is read, so a checkout is the only way to switch the version. On
 `WebbPulse/.github` itself the checkout takes the commit under test, so a pull request
@@ -2660,6 +2660,7 @@ and runs [`actions/dependency-pins`](../../actions/dependency-pins/action.yml), 
    | `terraform-module` | a git module source without `?ref=` set to a version tag or 40 character SHA, a registry module without an exact `version`, or an archive URL |
    | `go-sum`, `go-readonly` | a `go.mod` with requirements and no `go.sum`, or no workflow or action setting `GOFLAGS` to `-mod=readonly` |
    | `tooling` | `curl` or `wget` piped into a shell or interpreter that runs it, `go install`/`go get` of `@latest` or a branch, `uvx`, `uv tool` or `pipx` without an exact version, and any global `npm install -g` |
+   | `tooling-ref` | a job that calls a `WebbPulse/.github` reusable workflow pinned to a 40 character SHA while passing a literal `tooling-ref` that is not one, such as `v3` or a short SHA, so the checker would float while the workflow is pinned. Leave `tooling-ref` out and the checker runs at the pinned SHA |
    | `allowlist` | an exception that is malformed, names no ticket, or has expired |
 
    Install commands are read from workflow and composite action `run:` steps, `*-command`
@@ -2686,7 +2687,7 @@ by [`workflow-lint.yml`](#workflow-lintyml), not here.
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `allowlist` | `.github/dependency-pins.toml` | Path of the TOML file of exceptions. A missing file means no exceptions. |
-| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/dependency-pins` runs. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/dependency-pins` runs. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller
 
@@ -2827,7 +2828,7 @@ group per caller workflow and ref that cancels superseded runs.
 | `registry-modules` | `git` | `git`, `checkout` or `none`: how registry module sources are installed. |
 | `mirror-private-providers` | `true` | Mirror `terraform.webbpulse.com` providers from their GitHub releases. |
 | `allowlist` | `.github/terraform-lint.toml` | TOML allowlist of tflint disables. A missing file means none. Since 3.49.0. |
-| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller
 
@@ -2893,7 +2894,7 @@ from the hash-locked `shellcheck-py` wheel.
 | Input | Default | Meaning |
 | --- | --- | --- |
 | `allowlist` | `.github/standards.toml` | Path of the TOML standards file. A missing file means no exceptions and no Python presets. |
-| `tooling-ref` | `v3` | Ref of `WebbPulse/.github` whose `actions/standards` runs. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/standards` runs. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller
 
@@ -3290,6 +3291,32 @@ Both forms are fine. `v3` is the moving major for every workflow in this reposit
 for the composite actions, so `@v3` is what a caller pins. `v2` and `v1` are frozen and no
 longer move. Pin a SHA where a repository needs a change to this repository to be an
 explicit, reviewed event.
+
+### Check tooling follows the pinned commit
+
+`workflow-lint.yml`, `dependency-pins.yml`, `standards.yml`, `terraform-lint.yml` and
+`typescript-ci.yml` each check a second copy of this repository out to run their checker
+code (`actions/*`, `templates/tflint.hcl`, `tools/madge`), because a step `uses:` cannot
+be chosen at run time. Since 3.56.0 that checkout defaults to `job.workflow_sha`, the
+commit of this repository the caller's `uses:` resolved to, so a caller that pins a SHA
+runs the checker from that same SHA and a caller on `@v3` runs it from the commit `v3`
+points at. Before 3.56.0 the checkout defaulted to the moving `v3` tag, so a SHA-pinned
+caller silently picked up new rules the moment `v3` moved.
+
+Pin the workflow and leave `tooling-ref` out:
+
+```yaml
+jobs:
+  standards:
+    name: Standards
+    uses: WebbPulse/.github/.github/workflows/standards.yml@<40 char sha> # v3.56.0
+```
+
+`tooling-ref` remains as an override, for example to run a newer checker against an older
+workflow. A caller that pins `uses:` by SHA but passes a tag or a short SHA as
+`tooling-ref` fails the `tooling-ref` rule of [`dependency-pins.yml`](#dependency-pinsyml).
+If the runner ever leaves `job.workflow_sha` empty, the checkout step fails and asks for
+an explicit `tooling-ref` rather than falling back to the default branch.
 
 ### v2 to v3 (Python workflows)
 
