@@ -1,11 +1,20 @@
 """Run terraform fmt, terraform validate and tflint over a repository's Terraform.
 
-Three gates run over every listed directory, each to completion so one run reports
+Four gates run over every listed directory, each to completion so one run reports
 every finding:
 
 * `terraform fmt -check -recursive -diff`.
 * `tflint`, with the caller's config, the directory's own `.tflint.hcl`, or the org
-  preset, in that order of preference. Each distinct config is initialised once.
+  preset, in that order of preference. Each distinct config is initialised once. A
+  directory linted with any config other than the preset is linted with the preset
+  as well, so a local config can add rules but not drop them. Module directories are
+  also held to `terraform_standard_module_structure`.
+* `tflint-disables`: every `tflint-ignore` annotation in the directory's `.tf` files,
+  and every `rule` or `plugin` block a non-preset config sets to `enabled = false`,
+  needs an unexpired `[[allow]]` entry in the TOML allowlist naming the rule, a path
+  glob, a ticket and an expiry date. An invalid or expired entry fails the gate too.
+  An allowlisted config disable of a terraform or aws rule is passed to the preset run
+  as `--disable-rule`.
 * `terraform init` then `terraform validate`. Init runs with `-backend=false` unless
   the caller opts in for root directories, and with `-lockfile=readonly` wherever a
   `.terraform.lock.hcl` exists. Providers go through `TF_PLUGIN_CACHE_DIR`, and an init
@@ -25,13 +34,16 @@ checking each archive against the lock file's `zh:` hashes. Rewritten files are
 restored once validate finishes.
 
 The exit status is 0 when every gate passed, 1 when any failed and 2 for a usage
-error. The failed gates are written to `$GITHUB_OUTPUT` as `failed-gates`.
+error. The failed gates are written to `$GITHUB_OUTPUT` as `failed-gates`, and every
+failure is listed in the step summary.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import datetime
+import fnmatch
 import hashlib
 import json
 import math
@@ -41,18 +53,32 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
-Gate = Literal["fmt", "validate", "tflint"]
+Gate = Literal["fmt", "validate", "tflint", "tflint-disables"]
 RegistryMode = Literal["git", "checkout", "none"]
 
-GATES: tuple[Gate, ...] = ("fmt", "validate", "tflint")
+GATES: tuple[Gate, ...] = ("fmt", "validate", "tflint", "tflint-disables")
+DEFAULT_ALLOWLIST = ".github/terraform-lint.toml"
+MODULE_STRUCTURE_RULE = "terraform_standard_module_structure"
+PRESET_RULE_PREFIXES: tuple[str, ...] = ("terraform_", "aws_")
+TICKET = re.compile(r"[A-Z][A-Z0-9]*-\d+")
+ALLOWABLE_RULE = re.compile(r"(?:plugin:)?[A-Za-z0-9_-]+")
+IGNORE_ANNOTATION = re.compile(
+    r"(?:#|//|/\*)[ \t]*tflint-ignore(?:-file)?:[ \t]*"
+    r"(?P<rules>[A-Za-z0-9_-]+(?:[ \t]*,[ \t]*[A-Za-z0-9_-]+)*)"
+)
+CONFIG_BLOCK = re.compile(
+    r'^[ \t]*(?P<kind>rule|plugin)[ \t]+"(?P<name>[^"]+)"[ \t]*\{', re.MULTILINE
+)
+DISABLED_LINE = re.compile(r"^[ \t]*enabled[ \t]*=[ \t]*false\b", re.MULTILINE)
 REGISTRY_HOST = "terraform.webbpulse.com"
 GLOB_CHARACTERS = frozenset("*?[")
 MODULE_BLOCK = re.compile(r'^[ \t]*module[ \t]+"[^"]*"[ \t]*\{', re.MULTILINE)
@@ -244,10 +270,12 @@ class Report:
     Attributes:
         annotate: Print GitHub Actions annotations instead of plain lines.
         failures: Each failed gate with the directory it failed in, in order.
+        messages: Each failure as `gate: directory: message`, in order.
     """
 
     annotate: bool
     failures: list[tuple[Gate, str]] = field(default_factory=list)
+    messages: list[str] = field(default_factory=list)
 
     def fail(self, gate: Gate, directory: str, message: str) -> None:
         """Record and print one failed gate.
@@ -258,6 +286,7 @@ class Report:
             message: What failed.
         """
         self.failures.append((gate, directory))
+        self.messages.append(f"{gate}: {directory}: {message}")
         if self.annotate:
             print(f"::error title=terraform-lint {gate}::{directory}: {message}")
         else:
@@ -289,6 +318,8 @@ class Settings:
         environment: The environment every terraform and tflint command runs with.
         init_backoff: Seconds to wait before each retry of an init that failed on a
             registry or network error; one more attempt than there are delays.
+        allowlist: The tflint disable allowlist, relative to the repository root.
+        today: The date allowlist expiry is judged against.
     """
 
     root: Path
@@ -301,6 +332,10 @@ class Settings:
     release_base: str
     environment: dict[str, str]
     init_backoff: tuple[float, ...] = INIT_BACKOFF_SECONDS
+    allowlist: str = DEFAULT_ALLOWLIST
+    today: datetime.date = field(
+        default_factory=lambda: datetime.datetime.now(tz=datetime.UTC).date()
+    )
 
 
 def relative(root: Path, directory: Path) -> str:
@@ -511,8 +546,21 @@ def module_block_spans(text: str) -> list[tuple[int, int]]:
     Returns:
         Start and end offsets, the end just past the closing brace.
     """
+    return block_spans(text, MODULE_BLOCK)
+
+
+def block_spans(text: str, header: re.Pattern[str]) -> list[tuple[int, int]]:
+    """Find the character span of every block whose header matches a pattern.
+
+    Args:
+        text: An HCL file's contents.
+        header: A pattern matching a block header up to and including its `{`.
+
+    Returns:
+        Start and end offsets, the end just past the closing brace.
+    """
     spans: list[tuple[int, int]] = []
-    for match in MODULE_BLOCK.finditer(text):
+    for match in header.finditer(text):
         depth = 0
         in_string = False
         index = match.end() - 1
@@ -834,6 +882,309 @@ def cli_config(mirrors: Sequence[tuple[Path, Sequence[str]]]) -> str:
     )
 
 
+@dataclass(frozen=True)
+class Disable:
+    """One place a repository switches a tflint rule or plugin off.
+
+    Attributes:
+        rule: The rule name, `all`, or `plugin:<name>` for a disabled plugin.
+        path: The file it is in, relative to the repository root.
+        line: The 1-based line of the annotation or block.
+        kind: `annotation` for a `tflint-ignore` comment, `config` for a config block.
+    """
+
+    rule: str
+    path: str
+    line: int
+    kind: Literal["annotation", "config"]
+
+    def describe(self) -> str:
+        """Say what the disable is, for a failure message.
+
+        Returns:
+            The location and what it switches off.
+        """
+        what = (
+            "tflint-ignore annotation"
+            if self.kind == "annotation"
+            else "enabled = false in a tflint config"
+        )
+        return f"{self.path}:{self.line}: {what} disables {self.rule}"
+
+
+@dataclass(frozen=True)
+class AllowEntry:
+    """One exception from the tflint disable allowlist.
+
+    Attributes:
+        rule: The rule the entry allows to be disabled.
+        path: A glob matched against the disable's repository-relative path.
+        ticket: The ticket that tracks removing the exception.
+        expires: The last day the entry is honoured.
+        line: The 1-based line of the entry in the allowlist file.
+    """
+
+    rule: str
+    path: str
+    ticket: str
+    expires: datetime.date
+    line: int
+
+    def matches(self, disable: Disable) -> bool:
+        """Say whether the entry allows a disable.
+
+        Args:
+            disable: A disable found in the repository.
+
+        Returns:
+            True when the rule and the path glob both match.
+        """
+        return disable.rule == self.rule and fnmatch.fnmatchcase(
+            disable.path, self.path
+        )
+
+
+@dataclass(frozen=True)
+class Allowlist:
+    """The parsed tflint disable allowlist.
+
+    Attributes:
+        entries: The valid entries that have not expired.
+        problems: Each invalid or expired entry, as its line and what is wrong.
+    """
+
+    entries: tuple[AllowEntry, ...]
+    problems: tuple[tuple[int, str], ...]
+
+    def allows(self, disable: Disable) -> AllowEntry | None:
+        """Find the entry that allows a disable.
+
+        Args:
+            disable: A disable found in the repository.
+
+        Returns:
+            The first matching entry, or None.
+        """
+        return next((entry for entry in self.entries if entry.matches(disable)), None)
+
+
+def parse_date(value: object) -> datetime.date | None:
+    """Read an allowlist expiry, written as a TOML date or an ISO date string.
+
+    Args:
+        value: The raw `expires` value.
+
+    Returns:
+        The date, or None when it is missing or malformed.
+    """
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    if isinstance(value, str):
+        try:
+            return datetime.date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
+def allow_entry(
+    raw: object, line: int, today: datetime.date
+) -> tuple[AllowEntry | None, str | None]:
+    """Check one `[[allow]]` table.
+
+    Args:
+        raw: The parsed table.
+        line: Its 1-based line in the allowlist.
+        today: The date expiry is judged against.
+
+    Returns:
+        The entry when it is valid and current, else None and what is wrong.
+    """
+    if not isinstance(raw, dict):
+        return None, "an [[allow]] entry must be a table"
+    rule = raw.get("rule")
+    glob = raw.get("path")
+    ticket = raw.get("ticket")
+    expires = parse_date(raw.get("expires"))
+    problems: list[str] = []
+    if not isinstance(rule, str) or not ALLOWABLE_RULE.fullmatch(rule):
+        problems.append("`rule` must name a tflint rule, `all` or `plugin:<name>`")
+    if not isinstance(glob, str) or not glob:
+        problems.append("`path` must be a glob of repository paths")
+    if not isinstance(ticket, str) or not TICKET.fullmatch(ticket):
+        problems.append(
+            "`ticket` must name the ticket that removes the exception, e.g. PLAT-123"
+        )
+    if expires is None:
+        problems.append("`expires` must be a date, e.g. 2027-01-31")
+    if (
+        problems
+        or not isinstance(rule, str)
+        or not isinstance(glob, str)
+        or not isinstance(ticket, str)
+        or expires is None
+    ):
+        return None, "; ".join(problems)
+    if expires < today:
+        return None, (
+            f"the exception for {ticket} expired on {expires.isoformat()}; remove "
+            "the disable or renew the entry with a new date"
+        )
+    return AllowEntry(
+        rule=rule, path=glob, ticket=ticket, expires=expires, line=line
+    ), None
+
+
+def load_allowlist(root: Path, relative_path: str, today: datetime.date) -> Allowlist:
+    """Parse the allowlist, collecting invalid and expired entries as problems.
+
+    Args:
+        root: The repository root.
+        relative_path: The allowlist path, relative to the root.
+        today: The date expiry is judged against.
+
+    Returns:
+        The usable entries and the problems with the file itself.
+    """
+    path = root / relative_path
+    if not path.is_file():
+        return Allowlist(entries=(), problems=())
+    text = path.read_text(encoding="utf-8")
+    try:
+        document = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        return Allowlist(
+            entries=(), problems=((1, f"the allowlist is not valid TOML: {error}"),)
+        )
+    raw_entries = document.get("allow", [])
+    entry_lines = [
+        text.count("\n", 0, match.start()) + 1
+        for match in re.finditer(r"^\s*\[\[allow\]\]", text, re.MULTILINE)
+    ]
+    entries: list[AllowEntry] = []
+    problems: list[tuple[int, str]] = []
+    for index, raw in enumerate(raw_entries if isinstance(raw_entries, list) else []):
+        line = entry_lines[index] if index < len(entry_lines) else 1
+        entry, problem = allow_entry(raw, line, today)
+        if entry is not None:
+            entries.append(entry)
+        if problem is not None:
+            problems.append((line, problem))
+    return Allowlist(entries=tuple(entries), problems=tuple(problems))
+
+
+def annotation_disables(root: Path, directory: Path) -> list[Disable]:
+    """Find every `tflint-ignore` and `tflint-ignore-file` annotation under a directory.
+
+    Args:
+        root: The repository root.
+        directory: The directory to search, skipping dot directories.
+
+    Returns:
+        One disable per rule each annotation names.
+    """
+    disables: list[Disable] = []
+    for path in terraform_files(root, directory):
+        text = path.read_text(encoding="utf-8")
+        for match in IGNORE_ANNOTATION.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            disables.extend(
+                Disable(
+                    rule=rule.strip(),
+                    path=relative(root, path),
+                    line=line,
+                    kind="annotation",
+                )
+                for rule in match.group("rules").split(",")
+            )
+    return disables
+
+
+def config_disables(root: Path, config: Path) -> list[Disable]:
+    """Find every `rule` and `plugin` block a tflint config sets to `enabled = false`.
+
+    Args:
+        root: The repository root.
+        config: The config file, under the root.
+
+    Returns:
+        One disable per disabled block; plugins are named `plugin:<name>`.
+    """
+    text = config.read_text(encoding="utf-8")
+    disables: list[Disable] = []
+    for start, end in block_spans(text, CONFIG_BLOCK):
+        header = CONFIG_BLOCK.match(text, start)
+        if header is None or not DISABLED_LINE.search(text, header.end(), end):
+            continue
+        name = header.group("name")
+        disables.append(
+            Disable(
+                rule=name if header.group("kind") == "rule" else f"plugin:{name}",
+                path=relative(root, config),
+                line=text.count("\n", 0, start) + 1,
+                kind="config",
+            )
+        )
+    return disables
+
+
+def check_disables(
+    directories: Sequence[Path], settings: Settings, report: Report
+) -> dict[Path, frozenset[str]]:
+    """Fail every tflint disable that no current allowlist entry allows.
+
+    Args:
+        directories: The directories being linted.
+        settings: The configs, root, allowlist path and date.
+        report: Where failures are recorded.
+
+    Returns:
+        For each directory, the rules its non-preset config disables with an
+        allowlist entry, which the preset run then disables too.
+    """
+    allowlist = load_allowlist(settings.root, settings.allowlist, settings.today)
+    for line, problem in allowlist.problems:
+        report.fail("tflint-disables", f"{settings.allowlist}:{line}", problem)
+    used: set[AllowEntry] = set()
+    seen: set[Disable] = set()
+    allowed_rules: dict[Path, frozenset[str]] = {}
+    for directory in directories:
+        config = tflint_config_for(directory, settings)
+        found = annotation_disables(settings.root, directory)
+        from_config: list[Disable] = []
+        if config != settings.default_tflint_config and config.is_relative_to(
+            settings.root
+        ):
+            from_config = config_disables(settings.root, config)
+        allowed: set[str] = set()
+        for disable in [*from_config, *found]:
+            entry = allowlist.allows(disable)
+            if entry is not None:
+                used.add(entry)
+                if disable.kind == "config":
+                    allowed.add(disable.rule)
+                continue
+            if disable in seen:
+                continue
+            seen.add(disable)
+            report.fail(
+                "tflint-disables",
+                relative(settings.root, directory),
+                f"{disable.describe()} with no unexpired [[allow]] entry in "
+                f"{settings.allowlist}",
+            )
+        allowed_rules[directory] = frozenset(allowed)
+    for entry in allowlist.entries:
+        if entry not in used:
+            print(
+                f"warning: {settings.allowlist}:{entry.line}: the exception for "
+                f"{entry.ticket} allows nothing; remove it"
+            )
+    return allowed_rules
+
+
 def tflint_config_for(directory: Path, settings: Settings) -> Path:
     """Choose the tflint config for a directory.
 
@@ -880,58 +1231,106 @@ def run_fmt(directories: Sequence[Path], settings: Settings, report: Report) -> 
             )
 
 
-def run_tflint(directories: Sequence[Path], settings: Settings, report: Report) -> None:
+def tflint_runs(
+    directory: Path,
+    is_module: bool,
+    allowed: frozenset[str],
+    settings: Settings,
+) -> list[tuple[Path, list[str], str]]:
+    """List the tflint runs a directory needs.
+
+    Args:
+        directory: The directory to lint.
+        is_module: Whether it was listed as a module directory.
+        allowed: Rules its config disables with an allowlist entry.
+        settings: The caller's config and the org preset.
+
+    Returns:
+        Each run's config, extra flags and failure message prefix: the directory's
+        config, then the preset when the config is anything else.
+    """
+    preset = settings.default_tflint_config
+    preset_flags = [
+        f"--disable-rule={rule}"
+        for rule in sorted(allowed)
+        if rule.startswith(PRESET_RULE_PREFIXES) and rule != MODULE_STRUCTURE_RULE
+    ]
+    if is_module and MODULE_STRUCTURE_RULE not in allowed:
+        preset_flags.insert(0, f"--enable-rule={MODULE_STRUCTURE_RULE}")
+    config = tflint_config_for(directory, settings)
+    if config == preset:
+        return [(preset, preset_flags, "")]
+    return [(config, [], ""), (preset, preset_flags, "org preset: ")]
+
+
+def run_tflint(
+    directories: Sequence[Path],
+    modules: Collection[Path],
+    allowed: Mapping[Path, frozenset[str]],
+    settings: Settings,
+    report: Report,
+) -> None:
     """Initialise each distinct tflint config once, then lint every directory.
 
     Args:
         directories: The directories to lint.
+        modules: The directories listed as modules.
+        allowed: For each directory, the rules its config disables with an
+            allowlist entry.
         settings: The configs, root and environment.
         report: Where failures are recorded.
     """
     initialised: dict[Path, bool] = {}
     for directory in directories:
-        config = tflint_config_for(directory, settings)
         name = relative(settings.root, directory)
-        if config not in initialised:
+        runs = tflint_runs(
+            directory,
+            directory in modules,
+            allowed.get(directory, frozenset()),
+            settings,
+        )
+        for config, flags, prefix in runs:
+            if config not in initialised:
+                status, output = run(
+                    ["tflint", "--init", f"--config={config}"],
+                    settings.root,
+                    settings.environment,
+                )
+                initialised[config] = status == 0
+                if status != 0:
+                    report.fail(
+                        "tflint",
+                        name,
+                        f"tflint --init failed for {config}: {last_line(output)}",
+                    )
+                    continue
+            if not initialised[config]:
+                report.fail("tflint", name, f"tflint --init failed for {config}")
+                continue
             status, output = run(
-                ["tflint", "--init", f"--config={config}"],
+                [
+                    "tflint",
+                    f"--chdir={directory}",
+                    f"--config={config}",
+                    *flags,
+                    "--format=compact",
+                    "--no-color",
+                ],
                 settings.root,
                 settings.environment,
             )
-            initialised[config] = status == 0
             if status != 0:
-                report.fail(
-                    "tflint",
-                    name,
-                    f"tflint --init failed for {config}: {last_line(output)}",
+                issues = [
+                    line
+                    for line in output.splitlines()
+                    if re.match(r"^\S+:\d+:\d+: ", line)
+                ]
+                detail = (
+                    f"{len(issues)} issue(s); first: {issues[0]}"
+                    if issues
+                    else last_line(output)
                 )
-                continue
-        if not initialised[config]:
-            report.fail("tflint", name, f"tflint --init failed for {config}")
-            continue
-        status, output = run(
-            [
-                "tflint",
-                f"--chdir={directory}",
-                f"--config={config}",
-                "--format=compact",
-                "--no-color",
-            ],
-            settings.root,
-            settings.environment,
-        )
-        if status != 0:
-            issues = [
-                line
-                for line in output.splitlines()
-                if re.match(r"^\S+:\d+:\d+: ", line)
-            ]
-            detail = (
-                f"{len(issues)} issue(s); first: {issues[0]}"
-                if issues
-                else last_line(output)
-            )
-            report.fail("tflint", name, detail)
+                report.fail("tflint", name, prefix + detail)
 
 
 def run_validate(
@@ -1025,13 +1424,19 @@ def write_outputs(report: Report, directories: Sequence[Path], root: Path) -> No
             handle.write(f"failed-gates={' '.join(report.failed_gates())}\n")
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
-        rows = ["| Directory | fmt | validate | tflint |", "| --- | --- | --- | --- |"]
+        rows = [
+            f"| Directory | {' | '.join(GATES)} |",
+            f"| --- |{' --- |' * len(GATES)}",
+        ]
         for directory in directories:
             name = relative(root, directory)
             marks = [
                 "fail" if (gate, name) in report.failures else "pass" for gate in GATES
             ]
             rows.append(f"| `{name}` | {' | '.join(marks)} |")
+        if report.messages:
+            rows.extend(["", "### Failures", ""])
+            rows.extend(f"- {message}" for message in report.messages)
         with Path(summary_path).open("a", encoding="utf-8") as handle:
             handle.write("## terraform-lint\n\n" + "\n".join(rows) + "\n")
 
@@ -1080,6 +1485,27 @@ def parse_backoff(value: str) -> tuple[float, ...]:
             raise UsageError(message)
         delays.append(delay)
     return tuple(delays)
+
+
+def parse_today(value: str) -> datetime.date:
+    """Parse the date allowlist expiry is judged against.
+
+    Args:
+        value: An ISO date, or empty for today in UTC.
+
+    Returns:
+        The date.
+
+    Raises:
+        UsageError: When the value is not an ISO date.
+    """
+    if not value:
+        return datetime.datetime.now(tz=datetime.UTC).date()
+    try:
+        return datetime.date.fromisoformat(value)
+    except ValueError:
+        message = f'today must be an ISO date such as 2027-01-31, not "{value}"'
+        raise UsageError(message) from None
 
 
 def build_settings(arguments: argparse.Namespace) -> Settings:
@@ -1138,6 +1564,8 @@ def build_settings(arguments: argparse.Namespace) -> Settings:
                 " ".join(f"{delay:g}" for delay in INIT_BACKOFF_SECONDS),
             )
         ),
+        allowlist=arguments.allowlist,
+        today=parse_today(arguments.today),
     )
 
 
@@ -1171,7 +1599,7 @@ def resolve_directories(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the three gates over the listed directories.
+    """Run the four gates over the listed directories.
 
     Args:
         argv: Command line arguments; defaults to `sys.argv[1:]`.
@@ -1192,6 +1620,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--init-backend", default="false")
     parser.add_argument("--registry-modules", default="git")
     parser.add_argument("--mirror-private-providers", default="true")
+    parser.add_argument("--allowlist", default=DEFAULT_ALLOWLIST)
+    parser.add_argument("--today", default="")
     arguments = parser.parse_args(argv)
     report = Report(annotate=os.environ.get("GITHUB_ACTIONS") == "true")
     try:
@@ -1206,7 +1636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     directories = [*roots, *modules]
     run_fmt(directories, settings, report)
-    run_tflint(directories, settings, report)
+    allowed = check_disables(directories, settings, report)
+    run_tflint(directories, set(modules), allowed, settings, report)
     run_validate(roots, modules, settings, report)
     write_outputs(report, directories, settings.root)
     failed = report.failed_gates()
