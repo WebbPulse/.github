@@ -3048,12 +3048,32 @@ sit blocked. The workflow therefore mints an installation token with
 Pull requests write and nothing else. The default token only reads: `contents`,
 `checks` and `pull-requests`, all `read`.
 
+### Where the App key lives
+
+The key goes in a `release` GitHub Environment on the product repository, as the secret
+`RELEASE_APP_PRIVATE_KEY`, never at repository or organisation level (SEC-30). A
+repository secret is readable by a run from any branch, so anyone who can push a branch
+could mint a write token. The Environment's deployment branch policy names `main` and
+`staging` exactly, so only a dispatch from those branches can read it. A `uses:` caller
+job cannot declare an Environment itself, so the caller passes `environment: release` and
+the workflow binds its job to it. GitHub then gives the job that Environment's secrets,
+ahead of any secret the caller passes; Environment secret names cannot contain hyphens,
+hence the underscore name.
+
+The App's client id is not secret. It comes from the `app-client-id` input, or else from a
+`RELEASE_APP_CLIENT_ID` variable on the repository or the Environment.
+
+The first step checks both before any API call and fails with an error naming what is
+missing and where to set it. Callers that still pass `app-private-key` keep working; when
+both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
+
 ### Inputs
 
 | Input | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `sha` | string | `""` | Full staging sha to release. Empty picks the newest green one. |
-| `app-client-id` | string | required | Client id of the App that creates the branch and pull request. |
+| `app-client-id` | string | `""` | Client id of the App. Empty reads `vars.RELEASE_APP_CLIENT_ID`. |
+| `environment` | string | `""` | Environment to bind the job to, `release` in practice. Its secrets supply the key. |
 | `staging-branch` | string | `staging` | The sha must be on it. |
 | `production-branch` | string | `main` | The pull request's base. |
 | `check-name` | string | `e2e (staging)` | Must have passed on the sha. |
@@ -3064,7 +3084,8 @@ Pull requests write and nothing else. The default token only reads: `contents`,
 
 | Secret | Notes |
 | --- | --- |
-| `app-private-key` | The App's private key. |
+| `RELEASE_APP_PRIVATE_KEY` | Optional. Normally read from the `environment` input's Environment, not passed. |
+| `app-private-key` | Optional. The key passed by a caller that predates `environment`. |
 
 | Output | Values |
 | --- | --- |
@@ -3075,8 +3096,9 @@ Pull requests write and nothing else. The default token only reads: `contents`,
 
 ### The caller
 
-Every input but the App's is optional, so the same caller serves a person releasing a
-chosen sha by hand and a schedule releasing the newest green commit.
+Every input is optional, so the same caller serves a person releasing a chosen sha by
+hand and a schedule releasing the newest green commit. It passes no secrets: the key comes
+from the `release` Environment.
 
 ```yaml
 name: Release
@@ -3101,9 +3123,7 @@ jobs:
     uses: WebbPulse/.github/.github/workflows/release-branch.yml@v3
     with:
       sha: ${{ inputs.sha }}
-      app-client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
-    secrets:
-      app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      environment: release
 ```
 
 ### What the repository must accept
@@ -3116,6 +3136,10 @@ jobs:
   `staging`, so creating the branch deploys nothing, and the merge to main deploys as
   before.
 - The App must be installed on the repository with Contents and Pull requests write.
+- A `release` Environment must exist with `RELEASE_APP_PRIVATE_KEY` set and a deployment
+  branch policy of exactly `main` and `staging`, and `RELEASE_APP_CLIENT_ID` must be set as
+  a repository or Environment variable. WebbPulse-Platform declares the Environment and the
+  variable; the key is set from 1Password on stdin and never enters Terraform.
 
 ---
 
