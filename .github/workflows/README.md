@@ -3225,6 +3225,7 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 | Input | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `sha` | string | `""` | Full staging sha to release. Empty picks the newest green one. |
+| `repository` | string | `""` | owner/name of the repository to release, in the caller's organisation. Empty is the caller. Since 3.73.0 (PLAT-378), for [`auto-release.yml`](#auto-releaseyml). |
 | `app-client-id` | string | `""` | Client id of the App. Empty reads `vars.RELEASE_APP_CLIENT_ID`. |
 | `environment` | string | `""` | Environment to bind the job to, `release` in practice. Its secrets supply the key when the caller passes `secrets: inherit`. |
 | `staging-branch` | string | `staging` | The sha must be on it. |
@@ -3402,6 +3403,68 @@ merging a `, release X.Y.Z` pull request tags `vX.Y.Z` and moves `v3`.
   its only deployment branch, and `RELEASE_TAG_APP_CLIENT_ID` is set as a repository or
   Environment variable. WebbPulse-Platform declares the Environment and the variable; the
   key is set from 1Password on stdin and never enters Terraform.
+
+---
+
+## `auto-release.yml`
+
+Since 3.73.0 (PLAT-378). Once a day, opens a release pull request for every product
+whose `staging` has been ahead of `main` for more than 12 hours, so no product sits on
+unreleased work until someone remembers to cut a release. It is not a reusable workflow:
+it runs here, in WebbPulse/.github, on a schedule (15:23 UTC), and needs nothing from the
+products. It opens pull requests only; the owning orchestrator merges them in its loop.
+
+### What it decides
+
+[`tools/auto-release/auto_release.py`](../../tools/auto-release/auto_release.py) judges
+each repository in [`tools/auto-release/repos.json`](../../tools/auto-release/repos.json),
+reading with the run's default token (every product repository is public):
+
+| Outcome | Meaning |
+| --- | --- |
+| `up-to-date` | `main` already has every `staging` commit. |
+| `not-due` | The oldest commit `main` lacks, by committer date, is under 12 hours old. There is no other wait. |
+| `release-open` | A `release/*` or `staging` pull request into `main` is already open, so no second one is opened. |
+| `no-green-commit` | None of the newest 30 `staging` commits that `main` lacks has a passing `e2e (staging)` run from GitHub Actions. |
+| `due` | The newest such commit is released under the title `<KEY-N>: Release <YYYY-MM-DD>`. |
+| `error`, `rate-limited` | A request failed. The run goes on with the other repositories and fails at the end. A rate limit refusal stops every later request at once, with no retry, so the run never spends the budget other workflows share. |
+
+A quiet day costs one compare call per repository; a due one adds the open pull requests,
+one commit listing, and one check-runs call per commit searched.
+
+### Releasing
+
+A due repository goes to [`release-branch.yml`](#release-branchyml) with its `repository`
+input (added in 3.73.0), the chosen `sha` and the title, bound to this repository's
+`release` Environment with `secrets: inherit`. That flow re-verifies the commit, pins a
+`release/<date>-<sha7>` branch at it and opens the pull request through the release App,
+exactly as a product's own Release workflow does. At most two repositories release at a
+time, and each gets its own `release-branch-<repository>` concurrency group.
+
+### Tracking issues
+
+Every title starts with a standing release-tracking issue in the owning team, one per
+product (`STUP-960`, `CAR-102`, `PORT-75`, `WEB-35`, `TF-284`, `OMNI-265`, `FLAG-44`,
+`UPTM-51`, `AUDIT-37`, `OBS-61`), declared in `repos.json` next to the repository. The
+workflow does not create issues: it has no Standupless credential, and a reused issue per
+team gives the same `KEY-N:` link without one. The planner refuses a config entry whose
+key is not in its own team.
+
+### Dry run and live mode
+
+| Trigger | Mode |
+| --- | --- |
+| `workflow_dispatch`, `dry-run` on (the default) | Dry run: the job summary lists each repository's outcome and the pull requests that would open. |
+| `workflow_dispatch`, `dry-run` off | Live. Fails at once when `RELEASE_APP_CLIENT_ID` is not set. |
+| `schedule` | Live once `RELEASE_APP_CLIENT_ID` is set on this repository, a dry run until then. |
+
+The `repositories` dispatch input narrows a run to a comma separated list of names.
+
+Live mode uses the `webbpulse-release-branch` App that product releases already use. It
+needs, on WebbPulse/.github, the `RELEASE_APP_CLIENT_ID` repository variable and a
+`release` Environment holding `RELEASE_APP_PRIVATE_KEY` with a deployment branch policy
+of `main`, and the App installed on every product repository with Contents and Pull
+requests write. Without the key, `release-branch.yml`'s first step fails naming it.
 
 ---
 

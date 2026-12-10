@@ -1,0 +1,86 @@
+name: Auto release
+
+on:
+  schedule:
+    - cron: "23 15 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: >-
+          List the repositories that would get a release pull request and open none. Off,
+          the run opens them through release-branch.yml, which needs the release App.
+        type: boolean
+        required: false
+        default: true
+      repositories:
+        description: >-
+          Comma separated repositories from tools/auto-release/repos.json, by name or
+          owner/name. Empty judges every one.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan the releases
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Judge every product repository
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || '' }}
+          ONLY: ${{ inputs.repositories }}
+          HAS_CLIENT_ID: ${{ vars.RELEASE_APP_CLIENT_ID != '' }}
+        run: |
+          set -euo pipefail
+          python -I tools/auto-release/auto_release.py \
+            --event "$EVENT" \
+            --dry-run-input "$DRY_RUN" \
+            --has-client-id "$HAS_CLIENT_ID" \
+            --only "$ONLY"
+
+  release:
+    name: Release ${{ matrix.repository }}
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.mode == 'live' && needs.plan.outputs.matrix != '[]' && needs.plan.outputs.matrix != '' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    uses: ./.github/workflows/release-branch.yml
+    with:
+      repository: ${{ matrix.repository }}
+      sha: ${{ matrix.sha }}
+      title: ${{ matrix.title }}
+      environment: release
+    secrets: inherit

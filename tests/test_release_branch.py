@@ -197,6 +197,7 @@ def run_step(
         "GH_STATE": str(state_path),
         "GITHUB_OUTPUT": str(output),
         "REPOSITORY": REPO,
+        "OWNER": "WebbPulse",
         "STAGING_BRANCH": "staging",
         "PRODUCTION_BRANCH": "main",
         "CHECK_NAME": "e2e (staging)",
@@ -737,3 +738,25 @@ def test_the_job_reads_with_the_default_token_and_writes_only_with_the_app() -> 
     assert token["with"]["permission-contents"] == "write"
     assert token["with"]["permission-pull-requests"] == "write"
     assert step("open")["env"]["GH_TOKEN"] == "${{ steps.token.outputs.token }}"
+
+
+def test_the_repository_input_targets_another_repository() -> None:
+    """Both API steps and the concurrency group follow the repository input when set."""
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert document[True]["workflow_call"]["inputs"]["repository"]["default"] == ""
+    target = "${{ inputs.repository || github.repository }}"
+    assert step("resolve")["env"]["REPOSITORY"] == target
+    assert step("open")["env"]["REPOSITORY"] == target
+    assert "inputs.repository || github.repository" in document["concurrency"]["group"]
+
+
+@pytest.mark.parametrize("repository", ["Elsewhere/Example", "WebbPulse", "WebbPulse/a b"])
+def test_a_repository_outside_the_owner_is_refused_before_any_call(
+    tmp_path: Path, repository: str
+) -> None:
+    """The App is installed in the caller's organisation only, so other owners are refused."""
+    result = resolve(tmp_path, green(), INPUT_SHA=SHA, REPOSITORY=repository)
+
+    assert result.process.returncode == 1
+    assert "repository must be owner/name in WebbPulse" in result.log
+    assert result.calls == []

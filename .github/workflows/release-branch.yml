@@ -10,6 +10,14 @@ on:
         type: string
         required: false
         default: ""
+      repository:
+        description: >-
+          Repository to release, as owner/name, in the caller's organisation. Empty releases
+          the calling repository. A central scheduler in WebbPulse/.github sets it to release
+          another product's staging.
+        type: string
+        required: false
+        default: ""
       app-client-id:
         description: >-
           Client id of the GitHub App that creates the release branch and opens the pull
@@ -95,7 +103,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ format('release-branch-{0}', github.repository) }}
+  group: ${{ format('release-branch-{0}', inputs.repository || github.repository) }}
   cancel-in-progress: false
 
 jobs:
@@ -146,7 +154,7 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
+          REPOSITORY: ${{ inputs.repository || github.repository }}
           INPUT_SHA: ${{ inputs.sha }}
           STAGING_BRANCH: ${{ inputs.staging-branch }}
           PRODUCTION_BRANCH: ${{ inputs.production-branch }}
@@ -154,9 +162,14 @@ jobs:
           CHECK_APP: ${{ inputs.check-app }}
           SEARCH_DEPTH: ${{ inputs.search-depth }}
           SUPERSEDE: ${{ inputs.supersede }}
+          OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
 
+          if ! [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [ "${REPOSITORY%%/*}" != "$OWNER" ]; then
+            echo "::error::repository must be owner/name in ${OWNER}, got '${REPOSITORY}'. The release App is installed in ${OWNER} only."
+            exit 1
+          fi
           if ! [[ "$SEARCH_DEPTH" =~ ^[0-9]+$ ]] || [ "$SEARCH_DEPTH" -lt 1 ] || [ "$SEARCH_DEPTH" -gt 100 ]; then
             echo "::error::search-depth must be a whole number from 1 to 100, got '${SEARCH_DEPTH}'."
             exit 1
@@ -258,7 +271,7 @@ jobs:
         if: steps.resolve.outputs.result == 'release'
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
-          REPOSITORY: ${{ github.repository }}
+          REPOSITORY: ${{ inputs.repository || github.repository }}
           SHA: ${{ steps.resolve.outputs.sha }}
           BRANCH: ${{ steps.resolve.outputs.branch }}
           AHEAD: ${{ steps.resolve.outputs.ahead }}

@@ -1,0 +1,14 @@
+{
+  "repositories": [
+    {"repository": "WebbPulse/Standupless", "team": "STUP", "tracking_issue": "STUP-960"},
+    {"repository": "WebbPulse/CarModPicker", "team": "CAR", "tracking_issue": "CAR-102"},
+    {"repository": "WebbPulse/WebbPulse-Portfolio", "team": "PORT", "tracking_issue": "PORT-75"},
+    {"repository": "WebbPulse/WebbPulse-Site", "team": "WEB", "tracking_issue": "WEB-35"},
+    {"repository": "WebbPulse/WebbPulse-Terraform", "team": "TF", "tracking_issue": "TF-284"},
+    {"repository": "WebbPulse/Omnissiah", "team": "OMNI", "tracking_issue": "OMNI-265"},
+    {"repository": "WebbPulse/Flagvane", "team": "FLAG", "tracking_issue": "FLAG-44"},
+    {"repository": "WebbPulse/Watchlamp", "team": "UPTM", "tracking_issue": "UPTM-51"},
+    {"repository": "WebbPulse/Waxtrail", "team": "AUDIT", "tracking_issue": "AUDIT-37"},
+    {"repository": "WebbPulse/Spanwake", "team": "OBS", "tracking_issue": "OBS-61"}
+  ]
+}
