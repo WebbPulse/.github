@@ -1,0 +1,11 @@
+{
+  "name": "webbpulse-stryker",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Stryker and its Vitest and Jest runners for mutation.yml, installed with npm ci from the committed lockfile. Peer dependencies are not installed, so the runners resolve the caller's own vitest or jest.",
+  "devDependencies": {
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/jest-runner": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1"
+  }
+}
