@@ -1,0 +1,24 @@
+description = "The list and scalar trigger shorthands, and types-only filters, carry no branch filter."
+expect = []
+
+[head]
+".github/workflows/ci.yml" = '''
+name: CI
+on: [pull_request, push]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+'''
+".github/workflows/ci.yaml" = '''
+name: CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+'''

@@ -61,6 +61,63 @@ on:
         type: string
         required: false
         default: "app"
+      coverage_min_lines:
+        description: >-
+          Minimum line coverage, a percentage from 0 to 100, for the coverage gate. The
+          coverage job combines the coverage data of every pytest shard with coverage.py,
+          writes a job summary table of the line and branch totals, and fails when the total
+          is below this value; at or above it passes. The gate is enforced only when the
+          whole suite ran, so a domains-filter or a skipped shared shard reports the totals
+          without gating them. Empty, the default, turns the gate and the job off.
+        type: string
+        required: false
+        default: ""
+      coverage_min_branches:
+        description: >-
+          Minimum branch coverage, a percentage from 0 to 100, for the same coverage gate.
+          Setting it also runs every shard with --cov-branch. Empty, the default, leaves
+          branch coverage unchecked and the pytest flags unchanged.
+        type: string
+        required: false
+        default: ""
+      property_tests:
+        description: >-
+          Run the Hypothesis property tests, the tests marked property, in their own
+          Property tests job, which all-checks-passed requires. The job loads the
+          tools/property-tests pytest plugin, which registers the property marker and a
+          Hypothesis profile with no deadline, runs with --hypothesis-seed set to the seed
+          recorded in the log and job summary, prints each shrunk counterexample with its
+          reproduction blob. The project must have hypothesis in its dev dependencies. False, the default, skips
+          the job and changes nothing else.
+        type: boolean
+        required: false
+        default: false
+      property_tests_profile:
+        description: >-
+          Property test profile: ci runs 200 examples per property seeded from the commit
+          under test, deep runs 5000 seeded from the run id. Empty, the default, picks deep
+          for a schedule event and ci otherwise, so a nightly caller gets the deep profile
+          without setting this.
+        type: string
+        required: false
+        default: ""
+      property_tests_seed:
+        description: >-
+          Seed for the property tests, an integer from 0 to 4294967295, to replay a failure
+          with the seed its log recorded. Empty, the default, derives it from the profile.
+        type: string
+        required: false
+        default: ""
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/coverage-gate the coverage job installs and
+          runs, and whose tools/property-tests the property test job loads. Empty, the default, uses the commit this workflow was called at
+          (job.workflow_sha), so a caller that pins uses: by SHA runs checker code from
+          that same SHA. Set it only to override that commit. On WebbPulse/.github itself
+          the commit under test is used instead.
+        type: string
+        required: false
+        default: ""
       test-env-json:
         description: >-
           JSON object of environment variables exported before pytest. Not for secrets, which
@@ -659,6 +716,8 @@ jobs:
 
       - name: Pytest for this domain
         env:
+          COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', matrix.domain) || '' }}
+          COV_BRANCH: ${{ inputs.coverage_min_branches != '' && '--cov-branch' || '' }}
           DOMAIN: ${{ matrix.domain }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
         run: |
@@ -687,7 +746,7 @@ jobs:
             PYTEST_WORKERS=""
           fi
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
-            --cov=${{ inputs.coverage-source }} \
+            --cov=${{ inputs.coverage-source }} ${COV_BRANCH:-} \
             --cov-report=term-missing \
             --cov-report=xml:coverage-$DOMAIN.xml \
             --junitxml=pytest-$DOMAIN.xml \
@@ -702,6 +761,7 @@ jobs:
           path: |
             ${{ inputs.working-directory }}/coverage-${{ matrix.domain }}.xml
             ${{ inputs.working-directory }}/pytest-${{ matrix.domain }}.xml
+            ${{ inputs.working-directory }}/coverage-${{ matrix.domain }}.data
           retention-days: 7
           if-no-files-found: ignore
 
@@ -816,6 +876,8 @@ jobs:
 
       - name: Pytest for everything outside the domain directories
         env:
+          COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', 'shared') || '' }}
+          COV_BRANCH: ${{ inputs.coverage_min_branches != '' && '--cov-branch' || '' }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
         run: |
           set -euo pipefail
@@ -845,7 +907,7 @@ jobs:
             PYTEST_WORKERS=""
           fi
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
-            --cov=${{ inputs.coverage-source }} \
+            --cov=${{ inputs.coverage-source }} ${COV_BRANCH:-} \
             --cov-report=term-missing \
             --cov-report=xml:coverage-shared.xml \
             --junitxml=pytest-shared.xml \
@@ -884,14 +946,301 @@ jobs:
           path: |
             ${{ inputs.working-directory }}/coverage-shared.xml
             ${{ inputs.working-directory }}/pytest-shared.xml
+            ${{ inputs.working-directory }}/coverage-shared.data
           retention-days: 7
           if-no-files-found: ignore
+
+  coverage-gate:
+    name: Coverage gate
+    needs: [domain-tests, shared-tests]
+    if: >-
+      always()
+      && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '')
+      && !contains(needs.*.result, 'failure')
+      && !contains(needs.*.result, 'cancelled')
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the coverage gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-coverage-tooling
+          sparse-checkout: tools/coverage-gate
+          persist-credentials: false
+
+      - name: Move the coverage gate out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-coverage-tooling/tools/coverage-gate "$RUNNER_TEMP/coverage-gate"
+          rm -rf .python-ci-coverage-tooling
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install coverage.py from its hashed lockfile
+        run: python -m pip install --disable-pip-version-check --quiet --require-hashes -r "$RUNNER_TEMP/coverage-gate/requirements.txt"
+
+      - name: Download the shard coverage data
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: coverage-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/coverage-shards
+
+      - name: Combine the shard coverage data
+        id: combine
+        env:
+          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shards=("$RUNNER_TEMP"/coverage-shards/coverage-*.data)
+          if [ "${#shards[@]}" -eq 0 ]; then
+            if [ "$PARTIAL_RUN" = "true" ]; then
+              echo "No pytest shard ran for this change, so there is no coverage to gate." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "combined=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::No pytest shard uploaded coverage data, so there is nothing to gate."
+            exit 1
+          fi
+          echo "Combining ${#shards[@]} shard(s): ${shards[*]##*/}"
+          python -m coverage combine --keep --data-file="$RUNNER_TEMP/coverage-total.data" "${shards[@]}"
+          python -m coverage json --data-file="$RUNNER_TEMP/coverage-total.data" -o "$RUNNER_TEMP/coverage-total.json"
+          echo "combined=true" >> "$GITHUB_OUTPUT"
+
+      - name: Gate the combined coverage
+        if: steps.combine.outputs.combined == 'true'
+        env:
+          MIN_LINES: ${{ inputs.coverage_min_lines }}
+          MIN_BRANCHES: ${{ inputs.coverage_min_branches }}
+          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared }}
+        run: |
+          set -euo pipefail
+          advisory=""
+          if [ "$PARTIAL_RUN" = "true" ]; then
+            advisory="--advisory"
+          fi
+          python "$RUNNER_TEMP/coverage-gate/coverage_gate.py" \
+            --format python \
+            --report "$RUNNER_TEMP/coverage-total.json" \
+            --min-lines "$MIN_LINES" \
+            --min-branches "$MIN_BRANCHES" \
+            --title "Python coverage (all shards combined)" \
+            ${advisory:+"$advisory"}
+
+  property-tests:
+    name: Property tests
+    if: inputs.property_tests
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: ${{ inputs.python-version }}
+          enable-cache: true
+          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
+
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+          else
+            echo "Reading CodeArtifact through this repository's CI role."
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials for CodeArtifact
+        if: inputs.codeartifact-domain != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+      - name: Authenticate the CodeArtifact index for uv
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
+        run: |
+          set -euo pipefail
+          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
+          INDEX=${INDEX%_}
+          TOKEN=$(aws codeartifact get-authorization-token \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --query authorizationToken \
+            --output text)
+          echo "::add-mask::$TOKEN"
+          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
+          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
+          echo "Authenticated the $CODEARTIFACT_INDEX index."
+
+      - name: Install dependencies
+        run: ${{ inputs.install-command }}
+
+      - name: Activate the project environment
+        run: |
+          set -euo pipefail
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+
+      - name: Apply the test environment
+        env:
+          TEST_ENV_JSON: ${{ inputs.test-env-json }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import uuid
+
+          values = json.loads(os.environ["TEST_ENV_JSON"] or "{}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              for key, value in values.items():
+                  delimiter = f"ghadelim_{uuid.uuid4().hex}"
+                  handle.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
+          print("Applied test environment keys: " + ", ".join(sorted(values)))
+          PY
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the property test tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-property-tooling
+          sparse-checkout: tools/property-tests
+          persist-credentials: false
+
+      - name: Move the property test tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-property-tooling/tools/property-tests "$RUNNER_TEMP/property-tests"
+          rm -rf .python-ci-property-tooling
+
+      - name: Resolve the property test settings
+        env:
+          PROFILE_INPUT: ${{ inputs.property_tests_profile }}
+          SEED_INPUT: ${{ inputs.property_tests_seed }}
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 "$RUNNER_TEMP/property-tests/property_settings.py"
+
+      - name: Run the property tests
+        run: |
+          set -euo pipefail
+          if ! python -c 'import hypothesis' 2>/dev/null; then
+            echo "::error::property_tests is on but hypothesis is not installed. Add it to this project's dev dependencies."
+            exit 1
+          fi
+          TEST_ROOT=$(python3 - <<'PY'
+          import pathlib
+          import tomllib
+
+          table = {}
+          path = pathlib.Path("pyproject.toml")
+          if path.is_file():
+              with path.open("rb") as handle:
+                  document = tomllib.load(handle)
+              table = document.get("tool", {}).get("webbpulse", {}).get("ci", {})
+          print(table.get("test-root", "tests"))
+          PY
+          )
+          status=0
+          PYTHONPATH="$RUNNER_TEMP/property-tests${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
+            -p webbpulse_hypothesis \
+            -m property \
+            --hypothesis-profile=webbpulse \
+            --hypothesis-seed="$WEBBPULSE_PROPERTY_SEED" \
+            --hypothesis-show-statistics \
+            "$TEST_ROOT" || status=$?
+          if [ "$status" -eq 5 ]; then
+            echo "::error::property_tests is on but no test under $TEST_ROOT is marked property."
+          fi
+          exit "$status"
 
   all-checks-passed:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
-    needs: [discover, lint, typecheck, security, domain-tests, shared-tests]
+    needs: [discover, lint, typecheck, security, domain-tests, shared-tests, coverage-gate, property-tests]
     if: always()
     steps:
       - name: Fail unless every upstream job succeeded or was skipped

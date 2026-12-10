@@ -12,6 +12,9 @@ Rules over the whole tree:
   drop below the shared presets; see `floor.py`.
 * `shellcheck`: every tracked `*.sh` or `*.bash` file, and every file with a shell
   shebang, passes shellcheck at every severity.
+* `pr-trigger`: the `pull_request` trigger of `.github/workflows/ci.yml` (or `ci.yaml`)
+  sets no `branches` or `branches-ignore` filter, so a stacked pull request whose base
+  is a feature branch still runs CI.
 
 Rules over a pull request only:
 
@@ -52,6 +55,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypeAlias, get_args
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "checks-common"))
 
 import checks_common
@@ -67,11 +72,12 @@ Rule = Literal[
     "ai-attribution",
     "floor",
     "shellcheck",
+    "pr-trigger",
     "allowlist",
 ]
 RULES: frozenset[str] = frozenset(get_args(Rule))
 ALLOWABLE_RULES: frozenset[str] = frozenset(
-    {"markdown", "comment", "directive-scope", "floor", "shellcheck"}
+    {"markdown", "comment", "directive-scope", "floor", "shellcheck", "pr-trigger"}
 )
 Finding: TypeAlias = checks_common.Finding[Rule]  # noqa: UP040
 REPORT = Report(
@@ -181,6 +187,13 @@ UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
 SHELLCHECK_FILE_SCOPE = re.compile(r"shellcheck\s+disable=")
 SHELL_SUFFIXES = frozenset({".sh", ".bash"})
 GENERATED_FILES = frozenset({".terraform.lock.hcl", "pnpm-lock.yaml"})
+CI_WORKFLOWS = frozenset(
+    {
+        PurePosixPath(".github/workflows/ci.yml"),
+        PurePosixPath(".github/workflows/ci.yaml"),
+    }
+)
+BRANCH_FILTERS = frozenset({"branches", "branches-ignore"})
 
 
 @dataclass(frozen=True)
@@ -859,6 +872,65 @@ def shellcheck_findings(
             )
 
 
+def mapping_entry(node: yaml.Node, key: str) -> yaml.Node | None:
+    """Find the value of a key in a composed YAML mapping.
+
+    Args:
+        node: A composed YAML node.
+        key: The scalar key to look up.
+
+    Returns:
+        The key's value node, or None when the node is not a mapping or lacks the key.
+
+    """
+    if not isinstance(node, yaml.MappingNode):
+        return None
+    for key_node, value_node in node.value:
+        if isinstance(key_node, yaml.ScalarNode) and key_node.value == key:
+            return value_node
+    return None
+
+
+def pr_trigger_findings(
+    root: Path, files: Sequence[PurePosixPath]
+) -> Iterator[Finding]:
+    """Flag a branch filter on the CI workflow's `pull_request` trigger.
+
+    A file that does not parse is left to workflow lint.
+
+    Args:
+        root: The repository root.
+        files: The tracked files.
+
+    Yields:
+        One finding per `branches` or `branches-ignore` key under `on.pull_request`.
+
+    """
+    for path in sorted(CI_WORKFLOWS.intersection(files)):
+        try:
+            document = yaml.compose((root / path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            continue
+        if document is None:
+            continue
+        triggers = mapping_entry(document, "on")
+        trigger = None if triggers is None else mapping_entry(triggers, "pull_request")
+        if not isinstance(trigger, yaml.MappingNode):
+            continue
+        for key_node, _ in trigger.value:
+            if (
+                isinstance(key_node, yaml.ScalarNode)
+                and key_node.value in BRANCH_FILTERS
+            ):
+                yield Finding(
+                    str(path),
+                    key_node.start_mark.line + 1,
+                    "pr-trigger",
+                    f"`on.pull_request.{key_node.value}` skips CI on stacked pull "
+                    "requests; drop the filter so CI runs against any base branch",
+                )
+
+
 def title_findings(pull: PullRequest) -> Iterator[Finding]:
     """Check the pull request title's shape.
 
@@ -1073,6 +1145,7 @@ def check(options: Options, allowlist: Allowlist[Rule]) -> tuple[list[Finding], 
         )
     )
     findings.extend(shellcheck_findings(root, files))
+    findings.extend(pr_trigger_findings(root, files))
     pull = pull_request_of(options.event_name, load_event(options.event_path))
     if pull is not None:
         findings.extend(

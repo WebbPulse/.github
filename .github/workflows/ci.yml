@@ -2,7 +2,6 @@ name: CI
 
 on:
   pull_request:
-    branches: [main]
 
 permissions:
   contents: read
@@ -159,7 +158,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install pytest, PyYAML and shellcheck
+      - name: Install pytest, PyYAML, shellcheck and coverage.py
         run: pip install --disable-pip-version-check --require-hashes -r requirements-ci.txt
 
       - name: Configure git for the fixture repositories

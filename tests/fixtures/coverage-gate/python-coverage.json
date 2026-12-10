@@ -1,0 +1,15 @@
+{
+  "meta": {"format": 3, "version": "7.18.0", "branch_coverage": true},
+  "files": {},
+  "totals": {
+    "covered_lines": 80,
+    "num_statements": 100,
+    "percent_covered": 77.85714285714286,
+    "missing_lines": 20,
+    "excluded_lines": 0,
+    "num_branches": 40,
+    "num_partial_branches": 4,
+    "covered_branches": 30,
+    "missing_branches": 10
+  }
+}

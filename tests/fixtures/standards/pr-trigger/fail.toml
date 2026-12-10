@@ -1,0 +1,20 @@
+description = "A branches or branches-ignore filter on the CI workflow's pull_request trigger fails."
+expect = [".github/workflows/ci.yml:5: pr-trigger"]
+expect_messages = ["`on.pull_request.branches` skips CI on stacked pull requests"]
+
+[head]
+".github/workflows/ci.yml" = '''
+name: CI
+
+on:
+  pull_request:
+    branches: [main, staging]
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+'''

@@ -23,7 +23,8 @@ on:
           GitHub Environment to bind the job to, `release` in practice. A caller using a
           reusable workflow cannot declare one itself, so it is passed here. The job then
           reads the App key from that Environment's RELEASE_APP_PRIVATE_KEY secret, which only
-          the Environment's deployment branches can reach.
+          the Environment's deployment branches can reach. GitHub hands a called job its
+          Environment's secrets only when the caller passes `secrets: inherit`.
         type: string
         required: false
         default: ""
@@ -67,8 +68,9 @@ on:
     secrets:
       RELEASE_APP_PRIVATE_KEY:
         description: >-
-          Private key of the GitHub App. Normally not passed: it is read from the secret of the
-          same name in the environment input's Environment, which takes precedence.
+          Private key of the GitHub App. Normally not passed: the caller passes
+          `secrets: inherit` and the key is read from the secret of the same name in the
+          environment input's Environment.
         required: false
       app-private-key:
         description: >-
@@ -128,7 +130,7 @@ jobs:
           fi
           FAILED=0
           if [ "$HAS_KEY" != "true" ]; then
-            echo "::error::No release App private key. Set the RELEASE_APP_PRIVATE_KEY secret in ${WHERE}, or pass the app-private-key secret."
+            echo "::error::No release App private key. Set the RELEASE_APP_PRIVATE_KEY secret in ${WHERE} and call this workflow with 'secrets: inherit', or pass the app-private-key secret. Without 'secrets: inherit' GitHub gives a called workflow none of the Environment's secrets."
             FAILED=1
           fi
           if [ -z "$CLIENT_ID" ]; then

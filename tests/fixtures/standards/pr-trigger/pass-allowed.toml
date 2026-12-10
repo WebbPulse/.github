@@ -1,0 +1,22 @@
+description = "An unexpired exception with a ticket allows a branch-filtered pull_request trigger."
+expect = []
+
+[head]
+".github/standards.toml" = '''
+[[allow]]
+rule = "pr-trigger"
+path = ".github/workflows/ci.yml"
+ticket = "PLAT-427"
+expires = 2027-01-15
+'''
+".github/workflows/ci.yml" = '''
+name: CI
+on:
+  pull_request:
+    branches: [main]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: "true"
+'''
