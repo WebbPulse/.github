@@ -697,6 +697,13 @@ and the update landing. Any other error fails the deploy immediately.
 Pass either `function-name` plus `image-uri`, or a `function-image-map` JSON object
 of function name to image URI. The map form is how a multi domain deploy fans out.
 
+**No deploy target fails the run.** The first step checks the target before any AWS
+call: an empty `role-to-assume` secret, or neither a map nor both single form inputs,
+fails with `::error::No deploy target: ...` naming what is empty and the environment to
+set it on (`AWS_DEPLOY_ROLE_ARN` by convention for the role). A caller that has not
+configured its environment yet sees a red deploy, not a green run that shipped nothing.
+`lambda-domains-deploy.yml` already fails the same way on an unset `role-arn-variable`.
+
 | Input | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `function-name` | string | `""` | Single function form. |
@@ -2249,6 +2256,8 @@ rulesets in WebbPulse-Platform require the check by the name `all-checks-passed`
 | --- | --- | --- |
 | `needs-json` | required | The caller's `needs` context, as `${{ toJSON(needs) }}`. |
 | `allow-skipped` | `"true"` | `"false"` also fails on a skipped job. |
+| `required-when-changed` | `""` | Lines of `job: area` or `job: area, area`. A listed job must succeed when any of its areas changed. |
+| `changes-job` | `"changes"` | The needed path-filter job whose outputs `required-when-changed` reads. |
 
 The step prints one `::error::` line per upstream job whose result is anything other
 than `success`, or `skipped` while skips are allowed, so `failure` and `cancelled`
@@ -2257,6 +2266,42 @@ nothing to fail. Input that is not a JSON object, or an `allow-skipped` other th
 `true` or `false`, fails the step rather than passing vacuously. Without `if: always()`
 the gate job is itself skipped when an upstream job fails, and a skipped required check
 counts as passing, so the caller must keep it.
+
+### A skipped job on a changed area fails
+
+A job whose `if:` reads a path-filter output skips both when its area did not change,
+which is a pass, and when its own condition is false although its area did change,
+which is not. Flagvane's backend job did the second for every backend PR while
+`CI_AWS_ROLE_ARN` was unset (FLAG-29), and the gate stayed green. `required-when-changed`
+tells the gate which area each job checks, read from the outputs of `changes-job`
+(`changes` by default, the dorny/paths-filter job every product runs). A mapped job
+whose area changed must finish `success`; skipped fails with an error naming the job and
+the area. The same job skipped on a docs-only PR still passes.
+
+```yaml
+  all-checks-passed:
+    name: all-checks-passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, backend, frontend, e2e-local, workflow-lint]
+    if: always()
+    steps:
+      - name: Fail unless every upstream job passed, and every job whose area changed ran
+        uses: WebbPulse/.github/actions/all-needs-passed@v3
+        with:
+          needs-json: ${{ toJSON(needs) }}
+          required-when-changed: |
+            backend: backend
+            frontend: frontend
+            e2e-local: backend, frontend
+```
+
+The rules are checked against `needs` too, so a typo cannot pass quietly: a rule naming a
+job that is not in `needs`, an area that is not an output of `changes-job`, or a line not
+in `job: area` form fails the gate, and so does a `changes-job` that did not succeed,
+because then which areas changed is unknown. Jobs not named in the rules keep the
+`allow-skipped` behaviour. The input is empty by default, so a caller sees no change until
+it lists its areas.
 
 ---
 

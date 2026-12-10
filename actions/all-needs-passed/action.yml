@@ -2,7 +2,9 @@ name: All needs passed
 description: >-
   The required CI gate. Fails unless every job in the caller's `needs` succeeded, with
   one error naming each job that failed or was cancelled. A skipped job passes unless
-  allow-skipped is `false`. The JSON is parsed with jq, so the result is read from the
+  allow-skipped is `false`, or required-when-changed maps it to a path-filter area that
+  the changes job reported as changed, because a job that skipped on a change it should
+  have checked is not a pass. The JSON is parsed with jq, so the result is read from the
   field rather than matched against the JSON's whitespace. The caller's job keeps its
   own name, `needs:` list, `if: always()` and timeout.
 
@@ -14,6 +16,17 @@ inputs:
     description: "`true` treats a skipped job as passing; `false` fails on it."
     required: false
     default: "true"
+  required-when-changed:
+    description: >-
+      Lines of `job: area` or `job: area, area`, one per job. When any listed area is
+      `true` among the outputs of changes-job, that job must succeed and a skip fails the
+      gate. Empty leaves skips to allow-skipped.
+    required: false
+    default: ""
+  changes-job:
+    description: "The needed job whose outputs hold the path-filter areas read by required-when-changed."
+    required: false
+    default: "changes"
 
 runs:
   using: composite
@@ -23,5 +36,7 @@ runs:
       env:
         GATE_NEEDS_JSON: ${{ inputs.needs-json }}
         GATE_ALLOW_SKIPPED: ${{ inputs.allow-skipped }}
+        GATE_REQUIRED_WHEN_CHANGED: ${{ inputs.required-when-changed }}
+        GATE_CHANGES_JOB: ${{ inputs.changes-job }}
         GATE_SCRIPT: ${{ github.action_path }}/all_needs_passed.sh
       run: bash "$GATE_SCRIPT"

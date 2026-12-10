@@ -97,29 +97,53 @@ jobs:
           FUNCTION_NAME: ${{ inputs.function-name }}
           IMAGE_URI: ${{ inputs.image-uri }}
           FUNCTION_IMAGE_MAP: ${{ inputs.function-image-map }}
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           import os
+          import sys
+          from typing import NoReturn
+
+
+          def fail(message: str) -> NoReturn:
+              """Print message as a workflow error and stop the deploy."""
+              print(f"::error::{message}", file=sys.stderr)
+              raise SystemExit(1)
+
 
           raw_map = (os.environ.get("FUNCTION_IMAGE_MAP") or "").strip()
           name = (os.environ.get("FUNCTION_NAME") or "").strip()
           uri = (os.environ.get("IMAGE_URI") or "").strip()
+          where = f"the {os.environ['DEPLOY_ENVIRONMENT']}" if os.environ.get("DEPLOY_ENVIRONMENT") else "the caller's"
+
+          if not (os.environ.get("ROLE_TO_ASSUME") or "").strip():
+              fail(
+                  "No deploy target: the role-to-assume secret is empty. Set the deploy role "
+                  f"variable, AWS_DEPLOY_ROLE_ARN by convention, on {where} environment."
+              )
 
           if raw_map:
-              targets = json.loads(raw_map)
+              try:
+                  targets = json.loads(raw_map)
+              except json.JSONDecodeError as error:
+                  fail(f"function-image-map is not JSON: {error}.")
               if not isinstance(targets, dict) or not targets:
-                  raise SystemExit("function-image-map must be a non empty JSON object.")
+                  fail("No deploy target: function-image-map must be a non empty JSON object.")
           elif name and uri:
               targets = {name: uri}
           else:
-              raise SystemExit(
-                  "Pass either function-image-map, or both function-name and image-uri."
+              missing = [label for label, value in (("function-name", name), ("image-uri", uri)) if not value]
+              fail(
+                  "No deploy target: pass function-image-map, or both function-name and "
+                  f"image-uri. Empty: {', '.join(missing)}. Check the variables the caller "
+                  f"builds them from on {where} environment."
               )
 
           for function, image in targets.items():
               if not isinstance(image, str) or not image:
-                  raise SystemExit(f"No image URI for function {function}.")
+                  fail(f"No image URI for function {function}.")
 
           print("targets=" + json.dumps(targets, separators=(",", ":")))
           PY

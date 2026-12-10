@@ -771,3 +771,122 @@ def test_ci_proves_terraform_lint_passes_clean_and_fails_each_gate() -> None:
     gate = jobs["all-checks-passed"]
     assert isinstance(gate, dict)
     assert {"terraform-lint-clean", "terraform-lint-gates"} <= set(gate["needs"])
+
+
+DEPLOY_ROLE = "arn:aws:iam::333333333333:role/product-deploy"
+IMAGE = "111111111111.dkr.ecr.us-east-1.amazonaws.com/api@sha256:" + "a" * 64
+
+
+def run_image_deploy_targets(
+    tmp_path: Path, values: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run lambda-image-deploy's Resolve the deploy targets step with the given inputs.
+
+    Args:
+        tmp_path: A scratch directory for the GITHUB_OUTPUT file.
+        values: The step's environment; names it does not set are empty.
+
+    Returns:
+        The completed process and what it wrote to GITHUB_OUTPUT.
+    """
+    (step,) = [
+        step
+        for step in load_steps(workflow_jobs("lambda-image-deploy.yml")["deploy"])
+        if step.get("name") == "Resolve the deploy targets"
+    ]
+    github_output = tmp_path / "github_output"
+    github_output.write_text("", encoding="utf-8")
+    names = (
+        "FUNCTION_NAME",
+        "IMAGE_URI",
+        "FUNCTION_IMAGE_MAP",
+        "ROLE_TO_ASSUME",
+        "DEPLOY_ENVIRONMENT",
+    )
+    environment = {
+        **os.environ,
+        **dict.fromkeys(names, ""),
+        **values,
+        "GITHUB_OUTPUT": str(github_output),
+    }
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-e", "-c", str(step["run"])],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, github_output.read_text(encoding="utf-8")
+
+
+def test_image_deploy_reads_the_role_before_assuming_it() -> None:
+    """The target check sees the role secret and runs before any AWS call."""
+    steps = load_steps(workflow_jobs("lambda-image-deploy.yml")["deploy"])
+    names = [step.get("name") for step in steps]
+    assert names.index("Resolve the deploy targets") < names.index(
+        "Configure AWS credentials via OIDC"
+    )
+    (step,) = [
+        step for step in steps if step.get("name") == "Resolve the deploy targets"
+    ]
+    env = step["env"]
+    assert isinstance(env, dict)
+    assert env["ROLE_TO_ASSUME"] == "${{ secrets.role-to-assume }}"
+    assert "${{" not in str(step["run"])
+
+
+@pytest.mark.parametrize(
+    ("values", "needles"),
+    [
+        (
+            {
+                "FUNCTION_NAME": "api",
+                "IMAGE_URI": IMAGE,
+                "DEPLOY_ENVIRONMENT": "staging",
+            },
+            ["role-to-assume", "AWS_DEPLOY_ROLE_ARN", "the staging environment"],
+        ),
+        (
+            {
+                "ROLE_TO_ASSUME": DEPLOY_ROLE,
+                "IMAGE_URI": IMAGE,
+                "DEPLOY_ENVIRONMENT": "production",
+            },
+            ["Empty: function-name.", "the production environment"],
+        ),
+        (
+            {"ROLE_TO_ASSUME": DEPLOY_ROLE, "FUNCTION_NAME": "api"},
+            ["Empty: image-uri.", "the caller's environment"],
+        ),
+        (
+            {"ROLE_TO_ASSUME": DEPLOY_ROLE},
+            ["Empty: function-name, image-uri."],
+        ),
+        (
+            {"ROLE_TO_ASSUME": DEPLOY_ROLE, "FUNCTION_IMAGE_MAP": "{}"},
+            ["function-image-map must be a non empty JSON object"],
+        ),
+    ],
+)
+def test_image_deploy_fails_naming_the_missing_target(
+    tmp_path: Path, values: dict[str, str], needles: list[str]
+) -> None:
+    """No deploy target is a failure naming what to set, never a green deploy of nothing."""
+    result, output = run_image_deploy_targets(tmp_path, values)
+    assert result.returncode != 0
+    assert "::error::No deploy target" in result.stderr
+    for needle in needles:
+        assert needle in result.stderr
+    assert output == ""
+
+
+def test_image_deploy_resolves_a_configured_target(tmp_path: Path) -> None:
+    """A role and a function image pair resolve to one target."""
+    result, output = run_image_deploy_targets(
+        tmp_path,
+        {"ROLE_TO_ASSUME": DEPLOY_ROLE, "FUNCTION_NAME": "api", "IMAGE_URI": IMAGE},
+    )
+    assert result.returncode == 0, result.stderr
+    assert output.strip() == "targets=" + json.dumps(
+        {"api": IMAGE}, separators=(",", ":")
+    )
