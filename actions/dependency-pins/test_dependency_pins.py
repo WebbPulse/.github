@@ -556,6 +556,66 @@ packages:
             f'FROM node:22@{DIGEST}\nRUN ["npm", "install"]\n',
             {("Dockerfile", 2, "node-install")},
         ),
+        (
+            f"FROM python:3.13@{DIGEST}\n"
+            "COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:1.0.1 /a /b\n",
+            {("Dockerfile", 2, "image-digest")},
+        ),
+        (
+            f"FROM python:3.13@{DIGEST}\n"
+            "COPY --link --from=public.ecr.aws/awsguru/aws-lambda-adapter:1.0.1"
+            f"@{DIGEST} /a /b\n",
+            set(),
+        ),
+        (
+            f"FROM python:3.13@{DIGEST} AS Build\nFROM python:3.13@{DIGEST}\n"
+            "COPY --from=build /a /b\nCOPY --from=0 /a /b\n",
+            set(),
+        ),
+        (
+            f"FROM python:3.13@{DIGEST}\nCOPY --from=build /a /b\n",
+            {("Dockerfile", 2, "image-digest")},
+        ),
+        (
+            f"ARG ADAPTER=adapter:1@{DIGEST}\nFROM python:3.13@{DIGEST}\n"
+            "COPY --from=${ADAPTER} /a /b\n",
+            set(),
+        ),
+        (
+            f"FROM python:3.13@{DIGEST}\n"
+            "RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:0.5,target=/uv \\\n"
+            "    /uv --version\n",
+            {("Dockerfile", 2, "image-digest")},
+        ),
+        (
+            f"FROM python:3.13@{DIGEST}\n"
+            "RUN --mount=type=bind,from=ghcr.io/astral-sh/uv:0.5"
+            f"@{DIGEST},target=/uv /uv --version\n",
+            set(),
+        ),
+        (
+            f"FROM python:3.13@{DIGEST} AS build\nFROM python:3.13@{DIGEST}\n"
+            "RUN --mount=type=cache,from=build,target=/cache ls\n",
+            set(),
+        ),
+        (
+            f"# syntax=docker/dockerfile:1.7\nFROM python:3.13@{DIGEST}\n",
+            {("Dockerfile", 1, "image-digest")},
+        ),
+        (
+            "# escape=`\n# syntax = docker/dockerfile:1.7\n"
+            f"FROM python:3.13@{DIGEST}\n",
+            {("Dockerfile", 2, "image-digest")},
+        ),
+        (
+            f"# syntax=docker/dockerfile:1.7@{DIGEST}\nFROM python:3.13@{DIGEST}\n",
+            set(),
+        ),
+        (
+            "# Build the image\n# syntax=docker/dockerfile:1.7\n"
+            f"FROM python:3.13@{DIGEST}\n",
+            set(),
+        ),
     ],
 )
 def test_dockerfile(

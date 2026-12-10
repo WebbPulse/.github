@@ -16,10 +16,11 @@ Static checks over every tracked file, each one silent when its ecosystem is abs
 * `npx`: `npx`, `npm exec` and `pnpm dlx` run a bin the repository's lockfiles
   install. An exact version is not enough, because the package's own dependencies
   still resolve from the registry with no lockfile.
-* `image-digest`: every `FROM`, Terraform `image` and `image_uri`, workflow
-  container, service and image input default, compose `image:`, and image that a
-  script passes to `docker` or `podman` `run`, `create` or `pull` pins an
-  `@sha256:` digest. Images the same file builds or tags are exempt.
+* `image-digest`: every `FROM`, `COPY --from` and `RUN --mount` `from` image,
+  `# syntax=` directive, Terraform `image` and `image_uri`, workflow container,
+  service and image input default, compose `image:`, and image that a script passes
+  to `docker` or `podman` `run`, `create` or `pull` pins an `@sha256:` digest.
+  Images the same file builds or tags are exempt.
 * `terraform-lock`: every Terraform root and tested module commits
   `.terraform.lock.hcl` with an `h1:` hash for linux_amd64, linux_arm64 and
   darwin_arm64.
@@ -109,6 +110,7 @@ PIP_EXECUTABLE = re.compile(r"pip[\d.]*")
 COMMAND_KEY = re.compile(r"(?:^|[-_])(?:command|commands|cmd)$")
 IMAGE_KEY = re.compile(r"(?:^|[-_])image$")
 COMPOSE_NAME = re.compile(r"(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml")
+PARSER_DIRECTIVE = re.compile(r"#\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(\S.*?)\s*")
 HEREDOC = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
 UV_FROZEN_ENV = re.compile(
     r"UV_(?:FROZEN|LOCKED)\s*[:=]\s*[\"']?(?:1|true|yes)\b", re.IGNORECASE
@@ -1624,24 +1626,25 @@ def substitute(reference: str, arguments: dict[str, str]) -> str:
     )
 
 
-def base_image_problem(
+def dockerfile_image_problem(
     written: str, arguments: dict[str, str], stages: Sequence[str]
 ) -> str | None:
-    """Decide whether a `FROM` reference is pinned.
+    """Decide whether an image a Dockerfile pulls is pinned.
 
     Args:
-        written: The reference as written in the Dockerfile.
+        written: The reference as written in a `FROM`, `COPY --from` or
+            `RUN --mount` `from`.
         arguments: The ARG defaults declared so far.
         stages: The lower-cased names of the earlier build stages.
 
     Returns:
-        Why the reference is rejected, or None for `scratch`, an earlier stage, or an
-        image pinned by digest once ARG defaults are expanded.
+        Why the reference is rejected, or None for `scratch`, an earlier stage by
+        name or index, or an image pinned by digest once ARG defaults are expanded.
 
     """
     reference = substitute(written, arguments)
     lowered = reference.lower()
-    if lowered == "scratch" or lowered in stages:
+    if lowered == "scratch" or lowered in stages or lowered.isdigit():
         return None
     if "$" in reference:
         pattern = re.sub(
@@ -1650,30 +1653,92 @@ def base_image_problem(
         if any(re.fullmatch(pattern, stage) for stage in stages):
             return None
         return (
-            f"base image `{written}` is not resolvable from ARG defaults; give the "
-            "ARG a "
+            f"image `{written}` is not resolvable from ARG defaults; give the ARG a "
             "digest-pinned default"
         )
     return image_problem(reference)
 
 
+def syntax_findings(path: str, text: str) -> Iterator[Finding]:
+    """Check a Dockerfile's `# syntax=` parser directive.
+
+    Args:
+        path: The Dockerfile, relative to the repository root.
+        text: The Dockerfile.
+
+    Yields:
+        A finding when the leading run of parser directives names a `syntax`
+        frontend image without a digest.
+
+    """
+    for number, line in enumerate(text.split("\n"), start=1):
+        directive = PARSER_DIRECTIVE.fullmatch(line.strip())
+        if directive is None:
+            return
+        if directive.group(1).lower() == "syntax":
+            problem = image_problem(directive.group(2))
+            if problem is not None:
+                yield Finding(path, number, "image-digest", problem)
+            return
+
+
+def instruction_sources(keyword: str, text: str) -> list[str]:
+    """List the images or stages a `COPY` or `RUN` instruction reads from.
+
+    Args:
+        keyword: The upper-cased instruction keyword.
+        text: The instruction's arguments, continuations joined.
+
+    Returns:
+        The `--from` value of a `COPY`, or the `from` of each `RUN --mount`.
+
+    """
+    flags: list[str] = []
+    for word in text.split():
+        if not word.startswith("--"):
+            break
+        flags.append(word)
+    if keyword == "COPY":
+        return [
+            flag.removeprefix("--from=") for flag in flags if flag.startswith("--from=")
+        ]
+    if keyword != "RUN":
+        return []
+    sources: list[str] = []
+    for flag in flags:
+        if not flag.startswith("--mount="):
+            continue
+        for option in flag.removeprefix("--mount=").split(","):
+            key, separator, value = option.partition("=")
+            if separator and key.strip().lower() == "from":
+                sources.append(value.strip())
+    return sources
+
+
 def dockerfile_findings(repository: Repository, source: Source) -> Iterator[Finding]:
-    """Check a Dockerfile's base images and `RUN` instructions.
+    """Check a Dockerfile's images and `RUN` instructions.
 
     Args:
         repository: The repository.
         source: The Dockerfile.
 
     Yields:
-        A finding for each base image without a digest that is not an earlier stage,
-        and every finding in its `RUN` scripts.
+        A finding for the `# syntax=` frontend and each `FROM`, `COPY --from` or
+        `RUN --mount` image without a digest that is not an earlier stage, and every
+        finding in its `RUN` scripts.
 
     """
     path = str(source.path)
+    yield from syntax_findings(path, source.text)
     arguments: dict[str, str] = {}
     stages: list[str] = []
     for line, keyword, raw in dockerfile_instructions(source.text):
         text = re.sub(r"\\\s*\n", " ", raw)
+        yield from (
+            Finding(path, line, "image-digest", problem)
+            for reference in instruction_sources(keyword, text)
+            if (problem := dockerfile_image_problem(reference, arguments, stages))
+        )
         if keyword == "ARG":
             for declaration in (
                 shlex.split(text, comments=False, posix=True) if text else []
@@ -1685,7 +1750,7 @@ def dockerfile_findings(repository: Repository, source: Source) -> Iterator[Find
             words = [word for word in text.split() if not word.startswith("--")]
             if not words:
                 continue
-            problem = base_image_problem(words[0], arguments, stages)
+            problem = dockerfile_image_problem(words[0], arguments, stages)
             if problem is not None:
                 yield Finding(path, line, "image-digest", problem)
             if len(words) >= 3 and words[1].upper() == "AS":
