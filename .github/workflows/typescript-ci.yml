@@ -85,10 +85,10 @@ on:
         required: false
         default: "chromium"
       runs-on:
-        description: "Runner label."
+        description: "Runner label. Defaults to ubuntu-24.04 because Playwright's install-deps cannot resolve its font packages on ubuntu-26.04."
         type: string
         required: false
-        default: "ubuntu-latest"
+        default: "ubuntu-24.04"
       codeartifact-domain:
         description: "CodeArtifact domain. Leave empty to skip the CodeArtifact login step."
         type: string

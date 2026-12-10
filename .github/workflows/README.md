@@ -267,7 +267,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `playwright-command` | string | `npx playwright test` | |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
 | `build-env-json` | string | `{}` | JSON object of build variables, for example `VITE_` values. |
-| `runs-on` | string | `ubuntu-latest` | |
+| `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
 | `tooling-ref` | string | `v3` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Ignored on `WebbPulse/.github`, which uses the commit under test. |
@@ -1426,7 +1426,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `audience` | string | `""` | Empty reads `vars.E2E_AUDIENCE`. |
 | `codeartifact-domain` | string | `""` | Empty skips the CodeArtifact auth step. |
 | `codeartifact-index` | string | `codeartifact` | |
-| `runs-on` | string | `ubuntu-latest` | |
+| `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `terraform-workspaces` | string | `""` | Comma separated plane workspace names whose runs on the deployed commit must finish first. Empty skips the wait. See [Waiting on Terraform runs](#waiting-on-terraform-runs). |
 | `terraform-settle-seconds` | number | `60` | Seconds after the newest of those runs finished before the suite starts. |
 | `terraform-timeout-minutes` | number | `20` | Minutes the wait may take before it fails the job. |
@@ -1820,7 +1820,7 @@ commit nobody is looking at.
 | `check-name` | string | `e2e (local)` | |
 | `fail-on-suite-failure` | boolean | `false` | True fails the job when the suite did not succeed. See [Non required by default, blocking on opt in](#non-required-by-default-blocking-on-opt-in). |
 | `timeout-minutes` | number | `30` | |
-| `runs-on` | string | `ubuntu-latest` | |
+| `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
