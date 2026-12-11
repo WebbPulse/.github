@@ -81,6 +81,9 @@ One line each, pointing at the section that documents the inputs, secrets and be
   that is already published.
 - [`codeartifact-publish-npm.yml`](.github/workflows/README.md#codeartifact-publish-pythonyml-and-codeartifact-publish-npmyml)
   does the same for an npm package, reading the name and version from `package.json`.
+- [`code-scanning.yml`](.github/workflows/README.md#code-scanningyml) runs CodeQL and
+  Semgrep OSS on public repositories and uploads both to code scanning, report-only by
+  default.
 - [`workflow-lint.yml`](.github/workflows/README.md#workflow-lintyml) is the PR gate for
   the CI standard: actionlint with shellcheck, SHA-pinned third party actions, top-level
   `permissions` and a `timeout-minutes` on every job that runs steps.
