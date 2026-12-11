@@ -681,6 +681,101 @@ services:
     }
 
 
+IMAGE_CALLER = """\
+name: CI
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  e2e:
+    uses: WebbPulse/.github/.github/workflows/e2e-local.yml@v3
+    with:
+      {key}: {value}
+"""
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "flagged"),
+    [
+        ("floci-image", "floci/floci:2.2.0", True),
+        ("image", "postgres", True),
+        ("base_image", "postgres:17", True),
+        ("seed-from", "ghcr.io/webbpulse/seed:1.2.3", True),
+        ("seed-from", "localhost:5000/team/seed:1.2.3", True),
+        ("floci-image", f"floci/floci:2.2.0@{DIGEST}", False),
+        ("seed-from", f"ghcr.io/webbpulse/seed:1.2.3@{DIGEST}", False),
+        ("floci-image", "${{ vars.FLOCI_IMAGE }}", False),
+        ("floci-image", "floci/floci:${{ inputs.tag }}", False),
+        ("floci-image", '""', False),
+        ("push-image", "true", False),
+        ("warm-base-image", "false", False),
+        ("start-time", '"12:30"', False),
+        ("api-url", "https://api.example.com/v2:1", False),
+        ("role-to-assume", "arn:aws:iam::123456789012:role/deploy", False),
+        ("working-directory", "services/api", False),
+        ("image", '"not an image, just prose"', False),
+    ],
+)
+def test_images_passed_to_a_reusable_workflow_need_digests(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    key: str,
+    value: str,
+    *,
+    flagged: bool,
+) -> None:
+    """A with: value that names an image needs a digest; other values pass."""
+    text = IMAGE_CALLER.format(key=key, value=value)
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    status, lines = run(root, capsys)
+    expected = {(".github/workflows/ci.yml", 9, "image-digest")} if flagged else set()
+    assert rules(lines) == expected
+    assert status == (1 if flagged else 0)
+
+
+def test_step_with_images_are_not_reusable_workflow_inputs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A step's with: often names an image it builds, so only a job's with: counts."""
+    text = """\
+name: CI
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: ./actions/build
+        with:
+          image: ghcr.io/webbpulse/app:1.2.3
+"""
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    assert run(root, capsys) == (0, [])
+
+
+def test_allowlisted_reusable_workflow_image_passes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An allowlist entry for image-digest suppresses a with: image finding."""
+    text = IMAGE_CALLER.format(key="floci-image", value="floci/floci:2.2.0")
+    allowlist = """\
+[[allow]]
+rule = "image-digest"
+path = ".github/workflows/ci.yml"
+ticket = "SEC-14"
+expires = 2027-01-31
+"""
+    root = make_repo(
+        tmp_path,
+        {
+            ".github/workflows/ci.yml": text,
+            ".github/dependency-pins.toml": allowlist,
+        },
+    )
+    assert run(root, capsys) == (0, [])
+
+
 def test_composite_action_steps_are_checked(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
