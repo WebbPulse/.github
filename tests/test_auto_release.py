@@ -16,7 +16,6 @@ import pytest
 import yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
     from types import ModuleType
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,7 +35,6 @@ MAIN_BEFORE = "2" * 40
 STAGING_WORKSPACE = "Example-staging"
 PRODUCTION_WORKSPACE = "Example"
 NOW = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)
-RULE_SUITES = f"repos/{REPO}/rulesets/rule-suites?ref=main&time_period=hour&per_page=100"
 
 
 def load_planner() -> ModuleType:
@@ -871,7 +869,7 @@ def merge_bodies(
     state: str = "clean",
     head_runs: dict[str, object] | None = None,
     plan_summary: str | None = "Terraform plan: 1 to add, 2 to change, 0 to destroy.",
-    suites: list[dict[str, object]] | None = None,
+    files: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build the API bodies the merger reads for one open release.
 
@@ -879,7 +877,7 @@ def merge_bodies(
         state: The pull request's mergeable_state.
         head_runs: Check runs on the release head; default both checks and the plane green.
         plan_summary: The production workspace plan summary; None for no workspace run.
-        suites: The rule suites on main; default one passing suite for the merge commit.
+        files: The files the release changes; default one application file.
 
     Returns:
         Path mapped to body.
@@ -897,14 +895,11 @@ def merge_bodies(
         },
         f"repos/{REPO}/branches/staging": {"commit": {"sha": STAGING_HEAD}},
         f"repos/{REPO}/issues/50/comments?per_page=100": [],
-        f"repos/{REPO}/compare/main...{NEW}": {"commits": DEFAULT_COMMITS},
+        f"repos/{REPO}/compare/main...{NEW}": {
+            "commits": DEFAULT_COMMITS,
+            "files": files if files is not None else [{"filename": "app/main.py"}],
+        },
         f"repos/{REPO}/compare/staging...{NEW}": {"status": "behind"},
-        RULE_SUITES: suites
-        if suites is not None
-        else [
-            {"id": 8, "after_sha": "3" * 40, "result": "pass"},
-            {"id": 9, "after_sha": MERGE_SHA, "result": "pass"},
-        ],
     }
     bodies |= head_runs if head_runs is not None else green(NEW)
     if plan_summary is not None:
@@ -920,7 +915,6 @@ def merge(
     api: FakeGitHub,
     mode: str = "live",
     merger: FakeMerger | None = None,
-    sleeper: Callable[[float], None] | None = None,
 ) -> Any:  # noqa: ANN401
     """Run the merger for the opted-in example repository.
 
@@ -928,7 +922,6 @@ def merge(
         api: The fake API.
         mode: The run's mode.
         merger: The fake merger; default one bound to api.
-        sleeper: The poll wait; default records nothing.
 
     Returns:
         The merge report.
@@ -938,7 +931,6 @@ def merge(
         target(auto_merge=True),
         mode,
         merger or FakeMerger(api),
-        sleeper or (lambda _seconds: None),
     )
 
 
@@ -985,7 +977,8 @@ def test_a_release_whose_gates_all_pass_is_merged_and_verified() -> None:
     assert merger.merges == [(REPO, 50, NEW)]
     assert freezes(api) == ["pending", "success"]
     assert comments(api) == []
-    assert "Rule suite 9 passed with no bypass." in report.detail
+    assert f"must verify the main rule suite for {MERGE_SHA} on {REPO}" in report.detail
+    assert not any("rule-suites" in path for path in api.calls)
     assert all(gate.passed for gate in report.gates)
 
 
@@ -1105,41 +1098,56 @@ def test_an_unreadable_plan_summary_holds_the_release() -> None:
     assert merge(api).outcome == "held"
 
 
-def test_a_bypassed_rule_suite_fails_loudly_and_lifts_the_freeze() -> None:
-    """A merge that bypassed a ruleset raises, and the freeze still ends."""
-    api = FakeGitHub(merge_bodies(suites=[{"id": 9, "after_sha": MERGE_SHA, "result": "bypass"}]))
+def test_a_failed_ancestry_check_fails_loudly_and_lifts_the_freeze() -> None:
+    """A merge that is not a merge commit of the release raises, and the freeze still ends."""
+    api = FakeGitHub(merge_bodies())
 
-    with pytest.raises(planner.ReleaseInvariantError, match="'bypass'"):
-        merge(api)
+    with pytest.raises(planner.ReleaseInvariantError, match="not a merge commit"):
+        merge(api, merger=FakeMerger(api, parents=[MAIN_BEFORE]))
     assert freezes(api) == ["pending", "success"]
 
 
-def test_the_rule_suite_is_polled_until_it_appears() -> None:
-    """GitHub records the suite late, so the merger waits for it."""
-    api = FakeGitHub(merge_bodies(suites=[]))
-    waits: list[float] = []
+def test_a_release_with_workflow_changes_is_left_for_an_orchestrator() -> None:
+    """The release App holds no Workflows permission, so it never tries such a merge."""
+    api = FakeGitHub(
+        merge_bodies(files=[{"filename": "app/main.py"}, {"filename": ".github/workflows/ci.yml"}])
+    )
+    merger = FakeMerger(api)
 
-    def sleeper(seconds: float) -> None:
-        """Record a wait and let the suite appear.
+    report = merge(api, merger=merger)
 
-        Args:
-            seconds: The wait.
-        """
-        waits.append(seconds)
-        api.bodies[RULE_SUITES] = [{"id": 9, "after_sha": MERGE_SHA, "result": "pass"}]
+    assert report.outcome == "held"
+    assert merger.merges == []
+    (gate,) = [gate for gate in report.gates if not gate.passed]
+    assert gate.name == "workflow-changes"
+    assert "contains workflow changes" in gate.detail
+    assert "needs an orchestrator merge" in gate.detail
+    ((_, _, body),) = comments(api)
+    assert "needs an orchestrator merge" in body
 
-    assert merge(api, sleeper=sleeper).outcome == "merged"
-    assert len(waits) == 1
+
+def test_a_workflow_renamed_away_still_counts_as_a_workflow_change() -> None:
+    """Moving a file out of .github/workflows/ changes a workflow too."""
+    api = FakeGitHub(
+        merge_bodies(
+            files=[{"filename": "old/ci.yml", "previous_filename": ".github/workflows/ci.yml"}]
+        )
+    )
+
+    assert merge(api).outcome == "held"
 
 
-def test_a_rule_suite_that_never_appears_fails_loudly() -> None:
-    """With no suite, no bypass can be ruled out, so the run fails."""
-    api = FakeGitHub(merge_bodies(suites=[]))
-    waits: list[float] = []
+def test_a_diff_too_large_to_list_is_left_for_an_orchestrator() -> None:
+    """The compare API lists at most 300 files, so a larger diff cannot be cleared."""
+    files: list[dict[str, object]] = [
+        {"filename": f"app/{index}.py"} for index in range(planner.COMPARE_FILE_LIMIT)
+    ]
+    api = FakeGitHub(merge_bodies(files=files))
 
-    with pytest.raises(planner.ReleaseInvariantError, match="No rule suite"):
-        merge(api, sleeper=waits.append)
-    assert len(waits) == planner.RULE_SUITE_ATTEMPTS - 1
+    report = merge(api)
+
+    assert report.outcome == "held"
+    assert "too many to rule out" in report.gates[-1].detail
 
 
 def test_a_merge_that_is_not_a_merge_commit_of_the_release_fails_loudly() -> None:
@@ -1192,17 +1200,16 @@ def test_the_merge_stage_refuses_a_repository_not_opted_in(
 def test_the_merge_stage_fails_the_job_on_a_broken_invariant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A bypass reaches the job as a failure and its summary."""
+    """A broken ancestry invariant reaches the job as a failure and its summary."""
     config = write_config(tmp_path, [target(REPO, auto_merge=True)])
     summary = tmp_path / "summary"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
-    api = FakeGitHub(merge_bodies(suites=[{"id": 9, "after_sha": MERGE_SHA, "result": "bypass"}]))
+    api = FakeGitHub(merge_bodies())
 
     code = planner.run(
         ["--stage", "merge", "--config", str(config), "--repository", REPO, "--mode", "live"],
         api,
-        merger=FakeMerger(api),
-        sleeper=lambda _seconds: None,
+        merger=FakeMerger(api, parents=[MAIN_BEFORE]),
     )
 
     assert code == 1
@@ -1307,8 +1314,10 @@ def test_the_merge_job_uses_the_release_app_only_in_live_mode() -> None:
     token = next(step for step in job["steps"] if step.get("id") == "token")
     assert token["if"] == "needs.prepare.outputs.mode == 'live'"
     assert token["with"]["repositories"] == "${{ matrix.name }}"
-    assert token["with"]["permission-administration"] == "read"
+    assert "permission-workflows" not in token["with"]
+    assert "permission-administration" not in token["with"]
     assert token["with"]["permission-statuses"] == "write"
+    assert token["with"]["permission-checks"] == "read"
     merge_step = job["steps"][-1]
     fallback = {"GH_TOKEN": "${{ steps.token.outputs.token || github.token }}"}
     assert fallback.items() <= merge_step["env"].items()

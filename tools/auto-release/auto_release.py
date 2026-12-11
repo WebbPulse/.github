@@ -32,7 +32,6 @@ import os
 import re
 import subprocess
 import sys
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -61,8 +60,8 @@ DESTROY_PATTERN = re.compile(r"\b([0-9]+) to destroy\b")
 MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
-RULE_SUITE_ATTEMPTS = 6
-RULE_SUITE_WAIT_SECONDS = 20.0
+WORKFLOWS_PREFIX = ".github/workflows/"
+COMPARE_FILE_LIMIT = 300
 MERGE_PARENTS = 2
 
 Outcome = Literal[
@@ -175,18 +174,6 @@ class Merger(Protocol):
 
         Raises:
             ApiError: When the merge does not succeed.
-        """
-        ...
-
-
-class Sleeper(Protocol):
-    """Waits between polls; the seam the tests replace."""
-
-    def __call__(self, seconds: float, /) -> None:
-        """Wait.
-
-        Args:
-            seconds: How long to wait.
         """
         ...
 
@@ -1315,6 +1302,51 @@ def batch_pulls(api: GitHub, repository: str, head_sha: str) -> list[int]:
     return pull_numbers([_subject(commit) for commit in commits])
 
 
+def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
+    """Refuse a release that changes a workflow, since the release App holds no Workflows.
+
+    SEC-30 keeps the Workflows permission off the release App, so GitHub would reject its
+    merge of such a release. An orchestrator merges those instead.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The release head.
+
+    Returns:
+        The gate: failed when the release diff touches `.github/workflows/`, or is too
+        large for the compare API to list in full.
+    """
+    name = "workflow-changes"
+    compare = _as_dict(
+        api.get(f"repos/{repository}/compare/{PRODUCTION_BRANCH}...{head_sha}"), "compare"
+    )
+    files = _as_list(compare.get("files", []), "compare files")
+    touched = sorted(
+        {
+            str(entry.get(key))
+            for entry in files
+            for key in ("filename", "previous_filename")
+            if str(entry.get(key) or "").startswith(WORKFLOWS_PREFIX)
+        }
+    )
+    if touched:
+        return Gate(
+            name,
+            passed=False,
+            detail=f"It contains workflow changes ({', '.join(touched)}); "
+            "it needs an orchestrator merge.",
+        )
+    if len(files) >= COMPARE_FILE_LIMIT:
+        return Gate(
+            name,
+            passed=False,
+            detail=f"It changes {COMPARE_FILE_LIMIT} or more files, too many to rule out "
+            "workflow changes; it needs an orchestrator merge.",
+        )
+    return Gate(name, passed=True, detail="It changes no workflow.")
+
+
 def _labels(api: GitHub, repository: str, number: int) -> set[str]:
     """Read one pull request's label names.
 
@@ -1505,43 +1537,24 @@ def upsert_gate_comment(api: GitHubWriter, repository: str, number: int, body: s
     api.post(f"repos/{repository}/issues/{number}/comments", {"body": body})
 
 
-def assert_rule_suite_passed(api: GitHub, repository: str, merge_sha: str, sleeper: Sleeper) -> str:
-    """Assert the rule suite for the merge commit passed with no bypass.
+def rule_suite_handoff(repository: str, merge_sha: str) -> str:
+    """Name the rule suite check the owning orchestrator must make for a merge.
+
+    SEC-30 keeps Administration, which the rule suites API needs, off the release App,
+    so the job cannot read the suite itself. The App is no bypass actor on any ruleset,
+    so its merge cannot be a bypass; the orchestrator confirms the recorded suite.
 
     Args:
-        api: The GitHub client.
         repository: The repository as owner/name.
         merge_sha: The merge commit on main.
-        sleeper: Waits between polls while GitHub records the suite.
 
     Returns:
-        A sentence naming the suite.
-
-    Raises:
-        ReleaseInvariantError: When the suite was bypassed or failed, or never appeared.
+        The sentence the job prints.
     """
-    for attempt in range(RULE_SUITE_ATTEMPTS):
-        suites = _as_list(
-            api.get(
-                f"repos/{repository}/rulesets/rule-suites"
-                f"?ref={PRODUCTION_BRANCH}&time_period=hour&per_page=100"
-            ),
-            "rule-suites",
-        )
-        for suite in suites:
-            if suite.get("after_sha") == merge_sha:
-                result = suite.get("result")
-                if result != "pass":
-                    message = (
-                        f"Rule suite {suite.get('id')} for {merge_sha} on {repository} "
-                        f"is {result!r}, not 'pass'. A release must never bypass a ruleset."
-                    )
-                    raise ReleaseInvariantError(message)
-                return f"Rule suite {suite.get('id')} passed with no bypass."
-        if attempt + 1 < RULE_SUITE_ATTEMPTS:
-            sleeper(RULE_SUITE_WAIT_SECONDS)
-    message = f"No rule suite for {merge_sha} on {repository} appeared, so no bypass is ruled out."
-    raise ReleaseInvariantError(message)
+    return (
+        f"The owning orchestrator must verify the {PRODUCTION_BRANCH} rule suite for "
+        f"{merge_sha} on {repository} passed with no bypass."
+    )
 
 
 def assert_main_follows_staging(
@@ -1597,7 +1610,6 @@ def merge_repository(
     target: Target,
     mode: Mode,
     merger: Merger,
-    sleeper: Sleeper,
 ) -> MergeReport:
     """Judge and, when every gate holds, merge one repository's open release.
 
@@ -1606,7 +1618,6 @@ def merge_repository(
         target: The repository.
         mode: Dry run judges and writes nothing; live freezes, comments and merges.
         merger: How the merge is made.
-        sleeper: Waits between rule suite polls.
 
     Returns:
         The report.
@@ -1640,6 +1651,7 @@ def merge_repository(
             checks_gate(api, repository, head_sha),
             merge_state_gate(pull),
             production_plan_gate(api, repository, head_sha, target["production_workspace"]),
+            workflow_changes_gate(api, repository, head_sha),
         ]
         if not all(gate.passed for gate in gates):
             if live:
@@ -1658,12 +1670,12 @@ def merge_repository(
         if merged.get("merged") is not True or not isinstance(merge_sha, str):
             message = f"#{number} on {repository} reports no merge commit after the merge."
             raise ReleaseInvariantError(message)
-        suite = assert_rule_suite_passed(api, repository, merge_sha, sleeper)
         lineage = assert_main_follows_staging(api, repository, merge_sha, head_sha)
+        suite = rule_suite_handoff(repository, merge_sha)
         return MergeReport(
             repository,
             "merged",
-            f"Merged #{number} as {merge_sha[:7]}. {suite} {lineage}",
+            f"Merged #{number} as {merge_sha[:7]}. {lineage} {suite}",
             number,
             tuple(gates),
         )
@@ -1762,7 +1774,6 @@ def _merge(
     args: argparse.Namespace,
     api: GitHubWriter | None,
     merger: Merger | None,
-    sleeper: Sleeper | None,
 ) -> int:
     """Run the merge stage for one repository.
 
@@ -1770,7 +1781,6 @@ def _merge(
         args: The parsed arguments.
         api: The GitHub client; None builds one from GH_TOKEN.
         merger: How merges are made; None uses gh.
-        sleeper: How rule suite polls wait; None sleeps.
 
     Returns:
         0 when the release merged, would merge, was held or there was none; 1 otherwise.
@@ -1786,9 +1796,7 @@ def _merge(
     mode = cast("Mode", args.mode)
     client = api or RestClient(os.environ.get("GH_TOKEN", ""))
     try:
-        report = merge_repository(
-            client, targets[0], mode, merger or GhMerger(), sleeper or time.sleep
-        )
+        report = merge_repository(client, targets[0], mode, merger or GhMerger())
     except (ApiError, ReleaseInvariantError) as error:
         report = MergeReport(targets[0]["repository"], "error", str(error))
     level = "::error::" if report.outcome == "error" else ""
@@ -1848,7 +1856,6 @@ def run(
     *,
     applies: ApplyLookup | None = None,
     merger: Merger | None = None,
-    sleeper: Sleeper | None = None,
 ) -> int:
     """Run one stage.
 
@@ -1857,7 +1864,6 @@ def run(
         api: The GitHub client; None builds one from GH_TOKEN.
         applies: Where staging applies are read; None reads the plane's check runs.
         merger: How merges are made; None uses gh.
-        sleeper: How rule suite polls wait; None sleeps.
 
     Returns:
         The process exit code.
@@ -1867,7 +1873,7 @@ def run(
     if stage == "prepare":
         return _prepare(args)
     if stage == "merge":
-        return _merge(args, api, merger, sleeper)
+        return _merge(args, api, merger)
     return _plan(args, api, applies)
 
 

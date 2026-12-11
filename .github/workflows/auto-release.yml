@@ -101,10 +101,8 @@ jobs:
           repositories: ${{ matrix.name }}
           permission-contents: write
           permission-pull-requests: write
-          permission-workflows: write
           permission-statuses: write
           permission-checks: read
-          permission-administration: read
 
       - name: Judge and merge the open release
         env:

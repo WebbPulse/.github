@@ -3700,22 +3700,25 @@ the default is `false`, and only WebbPulse-Portfolio opts in today. For its open
 1. Sets a pending `release-freeze` commit status on the `staging` head, so nobody merges
    to staging while the release is validated, and sets it to `success` when the job ends,
    whatever the result.
-2. Judges three gates:
+2. Judges four gates:
 
    | Gate | Passes when |
    | --- | --- |
    | `checks` | `all-checks-passed` and `e2e (staging)` passed on the pull request head. |
    | `merge-state` | GitHub's `mergeable_state` is not `blocked`, `dirty` or `unknown`. A BLOCKED release is never merged around. |
    | `production-plan` | The plane's `webbpulse-terraform` check passed on the head (PLAT-365), and the `webbpulse-terraform/<production_workspace>` plan, when one ran, destroys nothing. Terraform counts a replace as a destroy, so a replace needs the label too. A pull request in the batch carrying `allow-destroy` lets a destroy through. |
+   | `workflow-changes` | The release diff (`main...<promoted sha>`) touches nothing under `.github/workflows/`. SEC-30 keeps Workflows off the release App, so a release that changes a workflow is left open with the comment "contains workflow changes; needs an orchestrator merge". A diff of 300 or more files, more than the compare API lists, is left open the same way. |
 
 3. When every gate holds, merges with `gh pr merge --merge --match-head-commit <sha>`:
    a merge commit, never a squash, never deleting the branch, and refused if the head
    moved after the gates were judged.
-4. After the merge, asserts that the rule suite GitHub recorded for the merge commit on
-   `main` is `pass`, never `bypass`, polling for up to two minutes while GitHub records
-   it. It also asserts that the merge commit's parents are `main`'s old head and the
+4. After the merge, asserts that the merge commit's parents are `main`'s old head and the
    released commit, and that `staging` still carries that commit, so `main` gained
-   nothing `staging` lacks but the merge commit itself. Either failure fails the job.
+   nothing `staging` lacks but the merge commit itself. A failure fails the job. It then
+   prints that the owning orchestrator must verify the `main` rule suite for the merge
+   commit. SEC-30 keeps Administration, which the rule suites API needs, off the release
+   App, so the job does not read the suite; the App is no bypass actor on any ruleset, so
+   its merge cannot be a bypass.
 
 When a gate fails, the job comments the gate table on the pull request, editing its own
 earlier comment rather than adding another, and leaves the pull request open for the next
@@ -3747,9 +3750,9 @@ of `main`, and the App installed on every product repository with Contents and P
 requests write. Without the key, `release-branch.yml`'s first step fails naming it.
 
 The `merge` job mints its token, scoped to the one repository, with Contents write, Pull
-requests write, Workflows write (a release that changes `.github/workflows` cannot merge
-without it), Commit statuses write (`release-freeze`), Checks read and Administration read
-(the rule suites API). Until the App holds all of them the token request fails and the
+requests write, Commit statuses write (`release-freeze`) and Checks read (the check runs
+and the plane's plans). Per SEC-30 it never requests Workflows, Administration or Secrets.
+Until the App holds Commit statuses write and Checks read the token request fails and the
 job fails without merging; the `plan` and `release` jobs still run.
 
 ---
