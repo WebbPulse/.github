@@ -139,6 +139,24 @@ on:
         type: string
         required: false
         default: "chromium"
+      playwright-uv-project:
+        description: >-
+          Directory, relative to the repository root, of a Python project (pyproject.toml
+          and uv.lock) that the Playwright job syncs with uv sync --locked before the
+          browsers install, for an end to end server written in Python. The job installs
+          the uv version the shared Python CI pins and leaves it on PATH, so the
+          Playwright command or its webServer can call uv run. Empty, the default,
+          installs no Python.
+        type: string
+        required: false
+        default: ""
+      playwright-python-version:
+        description: >-
+          Python version uv provisions for playwright-uv-project. Empty, the default,
+          lets uv choose from the project's .python-version or requires-python.
+        type: string
+        required: false
+        default: ""
       runs-on:
         description: "Runner label. Defaults to ubuntu-24.04 because Playwright's install-deps cannot resolve its font packages on ubuntu-26.04."
         type: string
@@ -583,6 +601,20 @@ jobs:
           else
             npm ci --no-progress
           fi
+
+      - name: Set up uv for the end to end server
+        if: inputs.playwright-uv-project != ''
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: ${{ inputs.playwright-python-version }}
+          enable-cache: true
+          cache-dependency-glob: ${{ inputs.playwright-uv-project }}/uv.lock
+
+      - name: Sync the end to end server's Python project
+        if: inputs.playwright-uv-project != ''
+        working-directory: ${{ inputs.playwright-uv-project }}
+        run: uv sync --locked
 
       - name: Install Playwright browsers
         run: npx --no playwright install --with-deps ${{ inputs.playwright-browsers }}

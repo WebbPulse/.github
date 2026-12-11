@@ -565,6 +565,100 @@ def test_playwright_job_logs_in_to_codeartifact_before_installing() -> None:
     )
 
 
+def typescript_ci_input(name: str) -> dict[str, object]:
+    """Return one workflow_call input of typescript-ci.yml.
+
+    Args:
+        name: The input name.
+
+    Returns:
+        The input's mapping.
+    """
+    workflow = parse((WORKFLOWS / "typescript-ci.yml").read_text(encoding="utf-8"))
+    triggers = workflow[True]
+    assert isinstance(triggers, dict)
+    workflow_call = triggers["workflow_call"]
+    assert isinstance(workflow_call, dict)
+    inputs = workflow_call["inputs"]
+    assert isinstance(inputs, dict)
+    value = inputs[name]
+    assert isinstance(value, dict)
+    return value
+
+
+def setup_uv_steps(job: dict[str, object]) -> list[dict[str, object]]:
+    """Return a job's astral-sh/setup-uv steps.
+
+    Args:
+        job: One job mapping from a parsed workflow.
+
+    Returns:
+        Each setup-uv step in order.
+    """
+    return [
+        step
+        for step in load_steps(job)
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+    ]
+
+
+def uv_pin(step: dict[str, object]) -> tuple[str, str]:
+    """Return the setup-uv action reference and uv version a step installs.
+
+    Args:
+        step: One setup-uv step mapping.
+
+    Returns:
+        The uses reference and the version input.
+    """
+    uses = step["uses"]
+    inputs = step["with"]
+    assert isinstance(uses, str)
+    assert isinstance(inputs, dict)
+    version = inputs["version"]
+    assert isinstance(version, str)
+    return uses, version
+
+
+@pytest.mark.parametrize("name", ["playwright-uv-project", "playwright-python-version"])
+def test_playwright_uv_inputs_default_off(name: str) -> None:
+    """Callers that never set the uv inputs get no Python in the Playwright job."""
+    value = typescript_ci_input(name)
+    assert value["type"] == "string"
+    assert value["required"] is False
+    assert value["default"] == ""
+
+
+def test_playwright_job_syncs_the_uv_project_only_when_asked() -> None:
+    """Both uv steps are gated on the project input and run before the browsers."""
+    steps = load_steps(workflow_jobs("typescript-ci.yml")["playwright"])
+    names = [step.get("name") for step in steps]
+    setup = steps[names.index("Set up uv for the end to end server")]
+    sync = steps[names.index("Sync the end to end server's Python project")]
+    for step in (setup, sync):
+        assert step["if"] == "inputs.playwright-uv-project != ''"
+    assert sync["working-directory"] == "${{ inputs.playwright-uv-project }}"
+    assert sync["run"] == "uv sync --locked"
+    assert names.index("Sync the end to end server's Python project") < names.index(
+        "Install Playwright browsers"
+    )
+
+
+def test_playwright_job_pins_the_uv_python_ci_pins() -> None:
+    """The Playwright job installs the same setup-uv commit and uv version as Python CI."""
+    playwright = setup_uv_steps(workflow_jobs("typescript-ci.yml")["playwright"])
+    python_ci = [
+        step
+        for job in workflow_jobs("python-ci.yml").values()
+        for step in setup_uv_steps(job)
+    ]
+    assert len(playwright) == 1
+    assert python_ci
+    pins = {uv_pin(step) for step in python_ci}
+    assert len(pins) == 1
+    assert uv_pin(playwright[0]) in pins
+
+
 @pytest.mark.parametrize(
     ("values", "role", "owner"),
     [
