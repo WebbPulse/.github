@@ -606,5 +606,329 @@ class SmokeCommandTests(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+BASE_CONFIG: dict[str, object] = {
+    "CodeSha256": SHA_NEW,
+    "Role": "arn:aws:iam::1:role/a-api",
+    "Handler": "run.sh",
+    "Runtime": "python3.13",
+    "MemorySize": 1024,
+    "Timeout": 30,
+    "Environment": {"Variables": {"READINESS_CHECK_PATH": "/health", "TOKEN": "s3cr3t-value"}},
+    "Layers": [{"Arn": "arn:aws:lambda:us-west-2:1:layer:adapter:3", "CodeSize": 10}],
+    "Architectures": ["arm64"],
+    "EphemeralStorage": {"Size": 512},
+    "TracingConfig": {"Mode": "PassThrough"},
+    "VpcConfig": {"SubnetIds": [], "SecurityGroupIds": [], "VpcId": ""},
+    "LastModified": "2026-12-10T00:00:00.000+0000",
+    "Version": "$LATEST",
+}
+
+
+def config(**changes: object) -> dict[str, object]:
+    """Copy the base configuration with some fields changed.
+
+    Args:
+        **changes: Field names mapped to their new values.
+
+    Returns:
+        The changed copy.
+    """
+    return {**BASE_CONFIG, **changes}
+
+
+class FakeConfigs:
+    """Answers get-alias and get-function-configuration with JSON, as publish-plan reads them."""
+
+    def __init__(
+        self,
+        aliases: dict[tuple[str, str], str],
+        configs: dict[tuple[str, str], dict[str, object]],
+        weighted: frozenset[tuple[str, str]] = frozenset(),
+        failures: dict[str, str] | None = None,
+    ) -> None:
+        """Store the answers.
+
+        Args:
+            aliases: (function, alias) mapped to the version the alias points at.
+            configs: (function, qualifier) mapped to that version's configuration; $LATEST is the
+                unqualified read.
+            weighted: (function, alias) pairs whose routing config weights another version.
+            failures: AWS CLI operation mapped to the stderr it fails with.
+        """
+        self.aliases = aliases
+        self.configs = configs
+        self.weighted = weighted
+        self.failures = failures or {}
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        """Answer one command.
+
+        Args:
+            command: The AWS CLI command.
+
+        Returns:
+            The canned process result.
+        """
+        arguments = list(command)
+        self.calls.append(arguments)
+        operation = arguments[2]
+        if operation in self.failures:
+            return subprocess.CompletedProcess(arguments, 254, stdout="", stderr=self.failures[operation])
+        function = arguments[arguments.index("--function-name") + 1]
+        if operation == "get-alias":
+            alias = arguments[arguments.index("--name") + 1]
+            weights = {"AdditionalVersionWeights": {"1": 0.1}} if (function, alias) in self.weighted else {}
+            answer: dict[str, object] = {
+                "Name": alias,
+                "FunctionVersion": self.aliases[(function, alias)],
+                "RoutingConfig": weights,
+            }
+        else:
+            qualifier = arguments[arguments.index("--qualifier") + 1] if "--qualifier" in arguments else "$LATEST"
+            answer = self.configs[(function, qualifier)]
+        return subprocess.CompletedProcess(arguments, 0, stdout=json.dumps(answer), stderr="")
+
+
+class DecidePublishTests(unittest.TestCase):
+    """decide_publish."""
+
+    def decide(
+        self,
+        fake: FakeConfigs,
+        aliases: Sequence[str] = ("live",),
+        source: str = SHA_NEW,
+    ) -> subject.PublishDecision:
+        """Decide for function a-api against the fake.
+
+        Args:
+            fake: The AWS CLI stand-in.
+            aliases: The aliases the run moves.
+            source: The source-code-hash input.
+
+        Returns:
+            The decision.
+        """
+        return subject.decide_publish("a-api", aliases, source, "us-west-2", fake)
+
+    def test_new_code_publishes_the_code(self) -> None:
+        """It publishes the code when $LATEST does not hold the zip, without reading the aliases."""
+        fake = FakeConfigs({}, {("a-api", "$LATEST"): config(CodeSha256=SHA_OLD)})
+        decision = self.decide(fake)
+        self.assertEqual((decision.action, decision.drift), ("code", ("CodeSha256",)))
+        self.assertEqual([call[2] for call in fake.calls], ["get-function-configuration"])
+        self.assertNotIn("--qualifier", fake.calls[0])
+
+    def test_without_a_source_hash_it_always_publishes_the_code(self) -> None:
+        """It keeps the old behaviour, publishing the code with no reads, when source-code-hash is empty."""
+        fake = FakeConfigs({}, {})
+        self.assertEqual(self.decide(fake, source="").action, "code")
+        self.assertEqual(fake.calls, [])
+
+    def test_unchanged_code_and_configuration_publishes_nothing(self) -> None:
+        """It publishes nothing and names the served version when live already matches $LATEST."""
+        fake = FakeConfigs(
+            {("a-api", "live"): "9"},
+            {
+                ("a-api", "$LATEST"): config(),
+                ("a-api", "9"): config(LastModified="earlier", Version="9"),
+            },
+        )
+        decision = self.decide(fake)
+        self.assertEqual((decision.action, decision.version, decision.drift), ("none", "9", ()))
+
+    def test_a_configuration_only_change_publishes_the_configuration(self) -> None:
+        """It republishes $LATEST when only an environment variable differs from live, as in PORT-53."""
+        live = config(Environment={"Variables": {"READINESS_CHECK_PATH": "/", "TOKEN": "s3cr3t-value"}})
+        fake = FakeConfigs(
+            {("a-api", "live"): "9"},
+            {("a-api", "$LATEST"): config(), ("a-api", "9"): live},
+        )
+        decision = self.decide(fake)
+        self.assertEqual(
+            (decision.action, decision.drift, decision.code_sha256),
+            ("config", ("Environment",), SHA_NEW),
+        )
+
+    def test_each_compared_field_is_detected(self) -> None:
+        """It detects memory, timeout, layers, runtime, architectures, storage and role changes."""
+        changes: dict[str, object] = {
+            "MemorySize": 2048,
+            "Timeout": 60,
+            "Layers": [{"Arn": "arn:aws:lambda:us-west-2:1:layer:adapter:4"}],
+            "Runtime": "python3.14",
+            "Architectures": ["x86_64"],
+            "EphemeralStorage": {"Size": 1024},
+            "Role": "arn:aws:iam::1:role/other",
+        }
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                fake = FakeConfigs(
+                    {("a-api", "live"): "9"},
+                    {
+                        ("a-api", "$LATEST"): config(**{field: value}),
+                        ("a-api", "9"): config(),
+                    },
+                )
+                self.assertEqual(self.decide(fake).drift, (field,))
+
+    def test_live_on_old_code_with_latest_on_the_zip_publishes(self) -> None:
+        """It republishes when $LATEST already holds the zip but live serves older code."""
+        fake = FakeConfigs(
+            {("a-api", "live"): "9"},
+            {
+                ("a-api", "$LATEST"): config(),
+                ("a-api", "9"): config(CodeSha256=SHA_OLD),
+            },
+        )
+        decision = self.decide(fake)
+        self.assertEqual((decision.action, decision.drift), ("config", ("CodeSha256",)))
+
+    def test_order_and_bookkeeping_fields_do_not_count(self) -> None:
+        """It ignores LastModified, Version, layer sizes and the order of VPC lists."""
+        latest = config(VpcConfig={"SubnetIds": ["b", "a"], "SecurityGroupIds": ["s"], "VpcId": "v"})
+        served = config(
+            VpcConfig={
+                "SubnetIds": ["a", "b"],
+                "SecurityGroupIds": ["s"],
+                "VpcId": "v",
+            },
+            Layers=[{"Arn": "arn:aws:lambda:us-west-2:1:layer:adapter:3", "CodeSize": 99}],
+            LastModified="earlier",
+            Version="9",
+        )
+        fake = FakeConfigs(
+            {("a-api", "live"): "9"},
+            {("a-api", "$LATEST"): latest, ("a-api", "9"): served},
+        )
+        self.assertEqual(self.decide(fake).action, "none")
+
+    def test_empty_and_missing_settings_compare_equal(self) -> None:
+        """It treats an empty environment, layer list or VPC config the same as one Lambda leaves out."""
+        latest = config(Environment={"Variables": {}}, Layers=[], VpcConfig={"SubnetIds": [], "VpcId": ""})
+        served = {key: value for key, value in BASE_CONFIG.items() if key not in {"Environment", "Layers", "VpcConfig"}}
+        fake = FakeConfigs({("a-api", "live"): "9"}, {("a-api", "$LATEST"): latest, ("a-api", "9"): served})
+        self.assertEqual(self.decide(fake).action, "none")
+
+    def test_aliases_on_different_versions_converge(self) -> None:
+        """It publishes when the aliases serve different versions, even if each matches $LATEST."""
+        fake = FakeConfigs(
+            {("a-api", "live"): "9", ("a-api", "next"): "8"},
+            {
+                ("a-api", "$LATEST"): config(),
+                ("a-api", "9"): config(),
+                ("a-api", "8"): config(),
+            },
+        )
+        decision = self.decide(fake, aliases=("live", "next"))
+        self.assertEqual((decision.action, decision.drift), ("config", ("FunctionVersion",)))
+
+    def test_a_weighted_alias_is_moved(self) -> None:
+        """It publishes when an alias splits traffic, so the move clears the weights."""
+        fake = FakeConfigs(
+            {("a-api", "live"): "9"},
+            {("a-api", "$LATEST"): config(), ("a-api", "9"): config()},
+            weighted=frozenset({("a-api", "live")}),
+        )
+        self.assertEqual(self.decide(fake).drift, ("RoutingConfig",))
+
+    def test_an_alias_on_latest_is_moved_to_a_version(self) -> None:
+        """It publishes when the alias points at $LATEST."""
+        fake = FakeConfigs({("a-api", "live"): "$LATEST"}, {("a-api", "$LATEST"): config()})
+        self.assertEqual(self.decide(fake).action, "config")
+
+    def test_a_failed_read_fails(self) -> None:
+        """It raises, naming the read and saying nothing has moved."""
+        fake = FakeConfigs({}, {}, failures={"get-function-configuration": ACCESS_DENIED})
+        with self.assertRaisesRegex(
+            subject.PublishPlanError,
+            "AccessDeniedException.*Nothing has been published",
+        ):
+            self.decide(fake)
+
+
+class PublishPlanCommandTests(unittest.TestCase):
+    """The publish-plan command."""
+
+    def test_writes_the_decisions_without_environment_values(self) -> None:
+        """It writes each function's decision for the workflow and never prints an environment value."""
+        live = config(Environment={"Variables": {"READINESS_CHECK_PATH": "/", "TOKEN": "old-s3cr3t"}})
+        fake = FakeConfigs(
+            {("a-api", "live"): "9", ("a-worker", "live"): "4"},
+            {
+                ("a-api", "$LATEST"): config(),
+                ("a-api", "9"): live,
+                ("a-worker", "$LATEST"): config(),
+                ("a-worker", "4"): config(),
+            },
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            targets = Path(tmp) / "targets.json"
+            targets.write_text(json.dumps({"a-api": ["live"], "a-worker": ["live"]}))
+            out = Path(tmp) / "decisions.json"
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                code = subject.main(
+                    [
+                        "publish-plan",
+                        "--targets",
+                        str(targets),
+                        "--region",
+                        "us-west-2",
+                        "--source-code-hash",
+                        SHA_NEW,
+                        "--out",
+                        str(out),
+                    ],
+                    runner=fake,
+                )
+            decisions = json.loads(out.read_text())
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            decisions,
+            {
+                "a-api": {
+                    "action": "config",
+                    "version": "",
+                    "code_sha256": SHA_NEW,
+                    "drift": ["Environment"],
+                },
+                "a-worker": {
+                    "action": "none",
+                    "version": "4",
+                    "code_sha256": SHA_NEW,
+                    "drift": [],
+                },
+            },
+        )
+        self.assertIn("differs from live in Environment", stdout.getvalue())
+        self.assertNotIn("s3cr3t", stdout.getvalue())
+
+    def test_a_failed_read_exits_non_zero(self) -> None:
+        """It exits non-zero with an error annotation when a read fails."""
+        fake = FakeConfigs({}, {}, failures={"get-function-configuration": ACCESS_DENIED})
+        with tempfile.TemporaryDirectory() as tmp:
+            targets = Path(tmp) / "targets.json"
+            targets.write_text(json.dumps({"a-api": ["live"]}))
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                code = subject.main(
+                    [
+                        "publish-plan",
+                        "--targets",
+                        str(targets),
+                        "--region",
+                        "us-west-2",
+                        "--source-code-hash",
+                        SHA_NEW,
+                        "--out",
+                        str(Path(tmp) / "d.json"),
+                    ],
+                    runner=fake,
+                )
+        self.assertEqual(code, 1)
+        self.assertIn("::error::", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
