@@ -55,12 +55,18 @@ on:
         default: "mutation-baseline"
       file-ticket:
         description: >-
-          File a Standupless triage ticket when the score drops. Needs the
-          standupless-api-key secret and the three standupless-* inputs. Off, a drop only
-          fails nothing and writes a warning and the job summary.
+          File a ticket in the chosen tracker when the score drops. Standupless needs the
+          standupless-api-key secret and the three standupless-* inputs; Linear needs
+          linear-team-id. Off, a drop only fails nothing and writes a warning and the job
+          summary.
         type: boolean
         required: false
         default: false
+      tracker:
+        description: "Where file-ticket files the drop: standupless or linear."
+        type: string
+        required: false
+        default: "standupless"
       standupless-api-url:
         description: "Standupless API origin the ticket is filed through."
         type: string
@@ -73,6 +79,18 @@ on:
         default: ""
       standupless-team-id:
         description: "Standupless team whose triage receives the ticket."
+        type: string
+        required: false
+        default: ""
+      linear-team-id:
+        description: "Linear team id (UUID) that receives the ticket when tracker is linear."
+        type: string
+        required: false
+        default: ""
+      linear-state-id:
+        description: >-
+          Linear workflow state id to file into, such as the team's Triage state. Empty
+          leaves the state to the team's default for new issues.
         type: string
         required: false
         default: ""
@@ -125,6 +143,12 @@ on:
           Standupless workspace API key allowed to create issues in standupless-team-id.
           Callers store it as the repository secret STANDUPLESS_API_KEY.
         required: false
+      linear-api-key:
+        description: >-
+          Linear API key allowed to create issues in linear-team-id. Callers store it as the
+          repository secret LINEAR_API_KEY. Unset with tracker linear, a drop warns and files
+          nothing.
+        required: false
       role-to-assume:
         description: "IAM role ARN assumed via OIDC to read from CodeArtifact."
         required: false
@@ -169,10 +193,13 @@ jobs:
           LANGUAGE: ${{ inputs.language }}
           TEST_RUNNER: ${{ inputs.stryker-test-runner }}
           FILE_TICKET: ${{ inputs.file-ticket }}
+          TRACKER: ${{ inputs.tracker }}
           API_URL: ${{ inputs.standupless-api-url }}
           WORKSPACE_ID: ${{ inputs.standupless-workspace-id }}
           TEAM_ID: ${{ inputs.standupless-team-id }}
           HAS_API_KEY: ${{ secrets.standupless-api-key != '' }}
+          LINEAR_TEAM_ID: ${{ inputs.linear-team-id }}
+          HAS_LINEAR_API_KEY: ${{ secrets.linear-api-key != '' }}
         run: |
           set -euo pipefail
           case "$LANGUAGE" in
@@ -189,12 +216,26 @@ jobs:
               exit 1
               ;;
           esac
+          case "$TRACKER" in
+            standupless | linear) ;;
+            *)
+              echo "::error::tracker must be standupless or linear, got $TRACKER."
+              exit 1
+              ;;
+          esac
           if [ "$FILE_TICKET" = "true" ]; then
             MISSING=""
-            [ -n "$API_URL" ] || MISSING="$MISSING standupless-api-url"
-            [ -n "$WORKSPACE_ID" ] || MISSING="$MISSING standupless-workspace-id"
-            [ -n "$TEAM_ID" ] || MISSING="$MISSING standupless-team-id"
-            [ "$HAS_API_KEY" = "true" ] || MISSING="$MISSING standupless-api-key"
+            if [ "$TRACKER" = "linear" ]; then
+              [ -n "$LINEAR_TEAM_ID" ] || MISSING="$MISSING linear-team-id"
+              if [ "$HAS_LINEAR_API_KEY" != "true" ]; then
+                echo "::warning::tracker is linear but the linear-api-key secret is not set, so a drop files nothing."
+              fi
+            else
+              [ -n "$API_URL" ] || MISSING="$MISSING standupless-api-url"
+              [ -n "$WORKSPACE_ID" ] || MISSING="$MISSING standupless-workspace-id"
+              [ -n "$TEAM_ID" ] || MISSING="$MISSING standupless-team-id"
+              [ "$HAS_API_KEY" = "true" ] || MISSING="$MISSING standupless-api-key"
+            fi
             if [ -n "$MISSING" ]; then
               echo "::error::file-ticket is on, so these are required too:$MISSING"
               exit 1
@@ -393,7 +434,7 @@ jobs:
           MAX_DROP: ${{ inputs.max-drop }}
           REPOSITORY: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TEAM_ID: ${{ inputs.standupless-team-id }}
+          TEAM_ID: ${{ inputs.tracker == 'linear' && inputs.linear-team-id || inputs.standupless-team-id }}
         run: |
           set -euo pipefail
           python3 "$RUNNER_TEMP/mutation-tools/mutation/mutation_score.py" compare \
@@ -432,15 +473,20 @@ jobs:
             echo "::warning::Mutation score fell from $BASELINE% to $SCORE%, more than the allowed $MAX_DROP points."
           fi
 
-      - name: File the drop in Standupless triage
+      - name: File the drop in the tracker
         if: steps.compare.outputs.dropped == 'true' && inputs.file-ticket
         env:
           STANDUPLESS_API_KEY: ${{ secrets.standupless-api-key }}
+          LINEAR_API_KEY: ${{ secrets.linear-api-key }}
+          TRACKER: ${{ inputs.tracker }}
           API_URL: ${{ inputs.standupless-api-url }}
           WORKSPACE_ID: ${{ inputs.standupless-workspace-id }}
+          LINEAR_STATE_ID: ${{ inputs.linear-state-id }}
         run: |
           set -euo pipefail
           python3 "$RUNNER_TEMP/mutation-tools/mutation/mutation_score.py" file \
             --ticket "$RUNNER_TEMP/mutation-ticket.json" \
+            --tracker "$TRACKER" \
             --api-url "$API_URL" \
-            --workspace-id "$WORKSPACE_ID"
+            --workspace-id "$WORKSPACE_ID" \
+            --linear-state-id "$LINEAR_STATE_ID"

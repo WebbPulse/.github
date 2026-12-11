@@ -289,3 +289,192 @@ def test_workflow_files_the_ticket_only_on_a_drop_with_filing_on() -> None:
 
     assert len(filing) == 1
     assert filing[0]["if"] == "steps.compare.outputs.dropped == 'true' && inputs.file-ticket"
+
+
+LINEAR_TICKET = mutation_score.TicketPayload(team_id="LINEAR-TEAM", title="t", body="b", priority="medium", triage=True)
+
+
+class FakeLinear:
+    """A stand-in for the Linear endpoint that records each call and answers one fixed body."""
+
+    def __init__(self, body: object, status: int = 200) -> None:
+        """Hold the answer.
+
+        Args:
+            body: The JSON body to answer.
+            status: The HTTP status to answer.
+        """
+        self.body = body
+        self.status = status
+        self.calls: list[tuple[str, bytes, dict[str, str]]] = []
+
+    def __call__(self, url: str, data: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
+        """Record the call and answer the fixed body.
+
+        Args:
+            url: The endpoint.
+            data: The request body.
+            headers: The request headers.
+
+        Returns:
+            The fixed status and JSON body.
+        """
+        self.calls.append((url, data, headers))
+        return self.status, json.dumps(self.body).encode()
+
+
+CREATED = {
+    "data": {
+        "issueCreate": {
+            "success": True,
+            "issue": {"identifier": "ENG-7", "url": "https://linear.app/x"},
+        }
+    }
+}
+
+
+def test_linear_tracker_files_one_issue_with_the_raw_key_header() -> None:
+    """Linear gets one issueCreate call for the team, authenticated with the bare API key."""
+    poster = FakeLinear(CREATED)
+    tracker = mutation_score.LinearTracker(api_key="lin_key", state_id="STATE", poster=poster)
+
+    reference = tracker.file(LINEAR_TICKET)
+
+    calls = poster.calls
+    assert len(calls) == 1
+    url, data, headers = calls[0]
+    assert url == "https://api.linear.app/graphql"
+    assert headers["Authorization"] == "lin_key"
+    sent = json.loads(data)
+    assert "issueCreate" in sent["query"]
+    assert sent["variables"]["input"] == {
+        "teamId": "LINEAR-TEAM",
+        "title": "t",
+        "description": "b",
+        "priority": 3,
+        "stateId": "STATE",
+    }
+    assert reference == "ENG-7 https://linear.app/x"
+
+
+def test_linear_tracker_leaves_the_state_to_the_team_default_when_unset() -> None:
+    """Without a state id the input carries no stateId, so Linear applies the team default."""
+    poster = FakeLinear(CREATED)
+
+    mutation_score.LinearTracker(api_key="k", poster=poster).file(LINEAR_TICKET)
+
+    _, data, _ = poster.calls[0]
+    assert "stateId" not in json.loads(data)["variables"]["input"]
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "match"),
+    [
+        (500, {}, "500"),
+        (200, {"errors": [{"message": "Entity not found"}]}, "Entity not found"),
+        (200, {"errors": ["odd"]}, "unknown error"),
+        (200, {"data": {"issueCreate": {"success": False}}}, "success"),
+        (200, {"data": None}, "success"),
+        (200, ["not", "an", "object"], "success"),
+    ],
+)
+def test_linear_tracker_fails_unless_linear_reports_success(status: int, body: object, match: str) -> None:
+    """A non-200 answer, GraphQL errors or a missing success flag fail the step."""
+    tracker = mutation_score.LinearTracker(api_key="secret-key", poster=FakeLinear(body, status))
+
+    with pytest.raises(RuntimeError, match=match) as raised:
+        tracker.file(LINEAR_TICKET)
+
+    assert "secret-key" not in str(raised.value)
+
+
+def test_linear_tracker_fails_on_a_body_that_is_not_json() -> None:
+    """A garbled answer fails the step rather than passing silently."""
+    tracker = mutation_score.LinearTracker(api_key="k", poster=lambda *_: (200, b"<html>"))
+
+    with pytest.raises(RuntimeError, match="not JSON"):
+        tracker.file(LINEAR_TICKET)
+
+
+def test_linear_tracker_tolerates_an_answer_without_the_issue() -> None:
+    """A successful create that omits the issue still counts as filed."""
+    poster = FakeLinear({"data": {"issueCreate": {"success": True, "issue": None}}})
+
+    assert mutation_score.LinearTracker(api_key="k", poster=poster).file(LINEAR_TICKET) == "Linear issue"
+
+
+def test_tracker_reprs_never_show_the_key() -> None:
+    """Both trackers keep their API key out of their repr, so a traceback cannot leak it."""
+    linear = mutation_score.LinearTracker(api_key="lin-secret")
+    standupless = mutation_score.StanduplessTracker("https://api.example.invalid", "WS", "sl-secret")
+
+    assert "lin-secret" not in repr(linear)
+    assert "sl-secret" not in repr(standupless)
+
+
+def test_standupless_tracker_posts_through_the_workspace_endpoint() -> None:
+    """The Standupless backend keeps the existing create issue call."""
+    calls: list[str] = []
+
+    def poster(url: str, _data: bytes, _headers: dict[str, str]) -> int:
+        calls.append(url)
+        return 201
+
+    tracker = mutation_score.StanduplessTracker("https://api.example.invalid", "WS", "key", poster)
+
+    assert tracker.file(LINEAR_TICKET) == "Standupless team LINEAR-TEAM"
+    assert calls == ["https://api.example.invalid/api/workspaces/WS/issues"]
+
+
+def test_file_command_with_linear_and_no_key_warns_and_files_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Choosing Linear before its secret exists is a warning, not a failed run."""
+    monkeypatch.delenv(mutation_score.LINEAR_API_KEY_ENV, raising=False)
+    ticket = write_json(tmp_path / "ticket.json", {"title": "t"})
+
+    status = mutation_score.main(["file", "--ticket", str(ticket), "--tracker", "linear"])
+
+    assert status == 0
+    assert "::warning::LINEAR_API_KEY is empty" in capsys.readouterr().err
+
+
+def test_file_command_files_in_linear_with_its_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With the key set the file command files the ticket through the Linear backend."""
+    monkeypatch.setenv(mutation_score.LINEAR_API_KEY_ENV, "k")
+    filed: list[mutation_score.TicketPayload] = []
+
+    def fake_file(_self: mutation_score.LinearTracker, ticket: mutation_score.TicketPayload) -> str:
+        filed.append(ticket)
+        return "ENG-1"
+
+    monkeypatch.setattr(mutation_score.LinearTracker, "file", fake_file)
+    ticket = write_json(tmp_path / "ticket.json", dict(LINEAR_TICKET))
+
+    status = mutation_score.main(["file", "--ticket", str(ticket), "--tracker", "linear"])
+
+    assert status == 0
+    assert filed == [LINEAR_TICKET]
+
+
+def test_file_command_for_standupless_needs_its_url_and_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Standupless backend refuses to run without its origin and workspace."""
+    monkeypatch.setenv(mutation_score.API_KEY_ENV, "k")
+    ticket = write_json(tmp_path / "ticket.json", {"title": "t"})
+
+    assert mutation_score.main(["file", "--ticket", str(ticket)]) == 1
+
+
+def test_workflow_guard_names_each_trackers_inputs() -> None:
+    """The input guard checks Standupless inputs or the Linear team, by tracker."""
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "mutation.yml").read_text(encoding="utf-8"))
+    inputs = workflow[True]["workflow_call"]["inputs"]
+    secrets = workflow[True]["workflow_call"]["secrets"]
+    guard = workflow["jobs"]["mutation"]["steps"][0]["run"]
+
+    assert inputs["tracker"]["default"] == "standupless"
+    assert "linear-api-key" in secrets
+    assert 'MISSING="$MISSING linear-team-id"' in guard
+    assert 'MISSING="$MISSING standupless-api-key"' in guard
