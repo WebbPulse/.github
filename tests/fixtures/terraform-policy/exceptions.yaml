@@ -1,0 +1,13 @@
+policy_exceptions:
+  - rule: variable-type-description
+    resource: var.bare
+    ticket: PLAT-260
+  - rule: s3-public-acl
+    resource: aws_s3_bucket.logs
+    ticket: PLAT-260
+  - rule: iam-wildcard-action
+    resource: data.aws_iam_policy_document.admin
+    ticket: PLAT-260
+  - rule: ec2-instance
+    resource: aws_instance.web
+    ticket: PLAT-260
