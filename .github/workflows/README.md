@@ -3300,7 +3300,7 @@ jobs:
 ## `release-tag.yml`
 
 Cuts a library's `vX.Y.Z` tag and GitHub release as the **WebbPulse Release** GitHub App.
-Since 3.70.0 (PLAT-141). A library calls it on every push to `main`; it does nothing unless
+Since 3.71.0 (PLAT-141). A library calls it on every push to `main`; it does nothing unless
 the pushed commit is a release commit.
 
 ### Why an App cuts the tags
@@ -3508,7 +3508,7 @@ The release approach is a moving major tag:
 - A breaking change to any input, secret or output means a new major tag (`v4`), and
   `v3` stops moving. Callers migrate deliberately.
 
-Since 3.70.0 (PLAT-141) nobody pushes these tags by hand. Merging a pull request whose
+Since 3.71.0 (PLAT-141) nobody pushes these tags by hand. Merging a pull request whose
 title ends in `, release X.Y.Z` runs `.github/workflows/release.yml`, which calls
 [`release-tag.yml`](#release-tagyml) to create `vX.Y.Z` and move `v3` as the WebbPulse
 Release App, the only bypass actor on the `release-tags` ruleset.
