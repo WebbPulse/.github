@@ -5,7 +5,9 @@ to completion so one run reports every finding:
 
 * `terraform fmt -check -recursive -diff`.
 * `tflint`, with the caller's config, the directory's own `.tflint.hcl`, or the org
-  preset, in that order of preference. Each distinct config is initialised once. A
+  preset, in that order of preference. Each distinct config is initialised once, and
+  a `tflint --init` that fails on a network error, such as a 5xx from the Sigstore TUF
+  repository that verifies the plugin's signature, is retried like `terraform init`. A
   directory linted with any config other than the preset is linted with the preset
   as well, so a local config can add rules but not drop them. Module directories are
   also held to `terraform_standard_module_structure`.
@@ -134,7 +136,8 @@ TRANSIENT_INIT_ERROR = re.compile(
     r"|internal server error"
     r"|bad gateway"
     r"|service unavailable"
-    r"|gateway timeout",
+    r"|gateway timeout"
+    r"|http status code:? ?(?:429|5\d\d)\b",
     re.IGNORECASE,
 )
 
@@ -322,8 +325,9 @@ class Settings:
         git_base: The base URL that `<namespace>/terraform-<provider>-<name>.git` joins.
         release_base: The base URL that provider release downloads join.
         environment: The environment every terraform and tflint command runs with.
-        init_backoff: Seconds to wait before each retry of an init that failed on a
-            registry or network error; one more attempt than there are delays.
+        init_backoff: Seconds to wait before each retry of a `terraform init` or
+            `tflint --init` that failed on a registry or network error; one more
+            attempt than there are delays.
         allowlist: The tflint disable allowlist, relative to the repository root.
         today: The date allowlist expiry is judged against.
         run_tests: Run `terraform test` in directories that hold tests.
@@ -476,7 +480,7 @@ def is_transient_init_failure(output: str) -> bool:
     """Say whether a failed init's output shows a registry or network error.
 
     Args:
-        output: The combined output of the failed `terraform init`.
+        output: The combined output of the failed `terraform init` or `tflint --init`.
 
     Returns:
         True when a retry could succeed, False for configuration and other errors.
@@ -490,11 +494,15 @@ def init_with_retry(
     environment: dict[str, str],
     backoff: Sequence[float],
 ) -> tuple[int, str]:
-    """Run `terraform init`, retrying only when it fails on a registry or network error.
+    """Run an init command, retrying only when it fails on a registry or network error.
+
+    Used for `terraform init` and `tflint --init`. A failure the output does not show
+    as transient, such as a plugin signature or checksum that does not verify, is
+    returned after the first attempt, and every attempt verifies in full.
 
     Args:
-        command: The init command.
-        directory: The directory to initialise.
+        command: The init command, `terraform init` or `tflint --init` with flags.
+        directory: The directory to run it in.
         environment: The full environment.
         backoff: Seconds to wait before each retry; one more attempt than delays.
 
@@ -508,8 +516,8 @@ def init_with_retry(
         if status == 0 or delay is None or not is_transient_init_failure(output):
             break
         print(
-            f"terraform init attempt {attempt} of {len(delays)} hit a registry or "
-            f"network error; retrying in {delay:g}s"
+            f"{' '.join(command[:2])} attempt {attempt} of {len(delays)} hit a "
+            f"registry or network error; retrying in {delay:g}s"
         )
         time.sleep(delay)
     return status, output
@@ -1316,10 +1324,11 @@ def run_tflint(
         )
         for config, flags, prefix in runs:
             if config not in initialised:
-                status, output = run(
+                status, output = init_with_retry(
                     ["tflint", "--init", f"--config={config}"],
                     settings.root,
                     settings.environment,
+                    settings.init_backoff,
                 )
                 initialised[config] = status == 0
                 if status != 0:
