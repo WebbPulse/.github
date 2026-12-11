@@ -63,6 +63,12 @@ One line each, pointing at the section that documents the inputs, secrets and be
 - [`lambda-domains-deploy.yml`](.github/workflows/README.md#lambda-domains-deployyml) is
   the whole backend deploy for a repository that ships one image per domain onto one
   Lambda function per domain, composing the three workflows above.
+- [`python-lambda-zip.yml`](.github/workflows/README.md#python-lambda-zipyml) builds the
+  arm64 zip of a Python Lambda monolith with precompiled bytecode, smoke-imports every
+  entrypoint, and uploads it to S3 under its content hash.
+- [`lambda-api-deploy.yml`](.github/workflows/README.md#lambda-api-deployyml) publishes
+  that zip to every function of a `lambda-api` module, moves and verifies the aliases,
+  and smoke tests them by invoke and by URL.
 - [`spa-deploy.yml`](.github/workflows/README.md#spa-deployyml) builds a frontend, syncs
   it to S3 in three ordered passes so the site is never briefly broken, and invalidates
   CloudFront. It resolves the deploy environment from the branch and reads its target

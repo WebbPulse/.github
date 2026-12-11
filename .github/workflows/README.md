@@ -1192,6 +1192,203 @@ requires.
 
 ---
 
+## `python-lambda-zip.yml`
+
+Since 3.74.0 (PLAT-476). Builds the zip a Python Lambda monolith ships as: resolves
+the locked dependencies for the arm64 Lambda runtime with `uv export` and
+`uv pip install --python-platform aarch64-manylinux_2_28`, copies each
+`source-paths` entry into the zip root, strips tests, caches and (unless the project
+declares it) the AWS SDK the runtime already carries, compiles unchecked-hash `.pyc`
+bytecode with the target interpreter so a cold start does not compile every module,
+and writes a deterministic zip whose key is the hash of its contents. It then imports
+every entrypoint module under `python -X importtime` on an arm64 runner, so a zip that
+cannot import never reaches S3, checks that the handler file and every root `.sh`
+script are executable inside the zip, and fails above `max-unzipped-mb`.
+
+The upload is content addressed and never overwrites: `<key-prefix>/<artifact-name>/<content-hash>.zip`
+is written with `If-None-Match: *`, so a rebuild of unchanged code reuses the object
+and reports `uploaded: false`. `source-code-hash` is read back from the stored object's
+metadata, which is what `aws_lambda_function.source_code_hash` and the deploy's
+CodeSha256 check compare against. With `seed-bootstrap-key` set, the first build also
+copies the zip to the key a new `lambda-api` function is created from, never
+replacing an existing object.
+
+Moved here from WebbPulse-Artifacts unchanged in behaviour: a caller moves by changing
+only its `uses:` line. The packaging script lives in
+[`tools/python-lambda-zip`](../../tools/python-lambda-zip/build_lambda_zip.py) and is
+checked out at `tooling-ref`, the commit the caller pinned, like every other tool here.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `environment` | string | required | GitHub Environment the job binds to; the role, bucket and CodeArtifact owner variables are read from it. |
+| `artifact-name` | string | required | Key segment, for example `standupless-workspaces`. Letters, digits, dot, underscore, hyphen. |
+| `source-paths` | string | required | Repository paths, one per line, each copied into the zip root under its basename. `backend/app` lands as `app/`. |
+| `handler` | string | required | A file such as `run.sh` (mode 0755 inside the zip, for the Lambda Web Adapter pattern) or a dotted `module.attribute`. Every other root `.sh` must be executable too. |
+| `import-targets` | string | `""` | Modules, space or newline separated, each imported for the import check. Required when `handler` is a file; empty with a dotted handler imports its module and checks the attribute is callable. |
+| `import-target` | string | `""` | Deprecated alias of `import-targets`. |
+| `lockfile` | string | `backend/uv.lock` | A `uv.lock` with `pyproject.toml` beside it, or a requirements `.txt`. |
+| `python-version` | string | `3.13` | Lambda runtime the zip targets. |
+| `python-platform` | string | `aarch64-manylinux_2_28` | uv target platform for wheels. |
+| `runner` | string | `ubuntu-24.04-arm` | Keep it on the target architecture, or the import check cannot load compiled wheels. |
+| `uv-version` | string | `0.12.10` | |
+| `max-unzipped-mb` | number | `200` | Lambda's own hard limit is 250. |
+| `keep-aws-sdk` | string | `auto` | `auto` keeps boto3, botocore and s3transfer only when the project declares boto3 or botocore; `true` or `false` forces it. |
+| `upgrade-packages` | string | `""` | Packages, one per line, re-resolved to their newest version before export (`uv.lock` only). Pass `webbpulse` so the zip matches the image builds. |
+| `uv-export-args` | string | `""` | Extra `uv export` arguments, one per line, for example `--extra=lambda`. |
+| `exclude-patterns` | string | `""` | Further fnmatch patterns, one per line, removed from the package. |
+| `compile-bytecode` | boolean | `true` | `false` ships sources only. |
+| `import-check` | boolean | `true` | Import every target under `-X importtime`; the job summary lists the slowest imports. |
+| `import-env` | string | `""` | `KEY=VALUE` lines for the import check only. |
+| `importtime-top` | number | `25` | How many imports the summary lists. |
+| `upload` | boolean | `true` | `false` builds and checks the zip, reports `content-hash`, and uploads nothing. |
+| `require-bucket` | boolean | `false` | Fail when no bucket is set instead of skipping the upload. |
+| `artifact-bucket` | string | `""` | Empty reads `vars[artifact-bucket-variable]`. |
+| `artifact-bucket-variable` | string | `LAMBDA_ARTIFACT_BUCKET` | |
+| `seed-bootstrap-key` | string | `""` | Full key the zip is copied to when that object does not exist, for example `lambda/<name>-api/bootstrap.zip`. |
+| `key-prefix` | string | `lambda` | Prefix in front of `<artifact-name>/<content-hash>.zip`. |
+| `role-to-assume` | string | `""` | Empty reads `vars[role-arn-variable]`. |
+| `role-arn-variable` | string | `AWS_DEPLOY_ROLE_ARN` | |
+| `aws-region` | string | `us-west-2` | Region of the bucket and the CodeArtifact domain. |
+| `codeartifact-domain` | string | `webbpulse` | Empty installs from public PyPI with no token. |
+| `codeartifact-repository` | string | `python` | |
+| `codeartifact-domain-owner` | string | `""` | Empty reads `vars[codeartifact-domain-owner-variable]`. |
+| `codeartifact-domain-owner-variable` | string | `CODEARTIFACT_DOMAIN_OWNER` | |
+| `uv-index-name` | string | `codeartifact` | The `[[tool.uv.index]]` entry `upgrade-packages` authenticates to. |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/python-lambda-zip` runs. Empty uses `job.workflow_sha`, the commit the caller pinned. |
+
+### Outputs
+
+| Output | Notes |
+| --- | --- |
+| `s3-bucket` | Bucket holding the zip; empty when the upload was skipped. |
+| `s3-key` | `<key-prefix>/<artifact-name>/<content-hash>.zip`; empty when skipped. |
+| `s3-object-version` | Version id, empty on an unversioned bucket. |
+| `content-hash` | Hex sha256 over the sorted paths, modes and file digests of the package. |
+| `source-code-hash` | Base64 sha256 of the stored zip, for `source_code_hash` and the deploy's check. |
+| `unzipped-bytes` | Unzipped size. |
+| `uploaded` | `true` when this run wrote the object, `false` when the key existed or the upload was skipped. |
+| `skipped` | `true` when no upload was attempted. |
+| `bootstrap-seeded` | `true` when this run created `seed-bootstrap-key`. |
+
+### IAM the role needs
+
+The job assumes the role only when it uploads or reads CodeArtifact. The caller grants
+`contents: read` and `id-token: write`.
+
+- `s3:GetObject` and `s3:PutObject` on `arn:aws:s3:::<bucket>/<key-prefix>/<artifact-name>/*`,
+  plus `s3:GetObject` and `s3:PutObject` on `seed-bootstrap-key` when it is set.
+- `s3:ListBucket` on the bucket, so a missing key answers 404 rather than 403 and the
+  upload proceeds.
+- `codeartifact:GetAuthorizationToken` on the domain, `codeartifact:ReadFromRepository`
+  on the repository, and `sts:GetServiceBearerToken` conditioned on
+  `sts:AWSServiceName = codeartifact.amazonaws.com`, unless `codeartifact-domain` is empty.
+
+## `lambda-api-deploy.yml`
+
+Since 3.74.0 (PLAT-476). Ships a zip built by `python-lambda-zip.yml` to the functions
+of a `lambda-api` module: for each function in `deploy-targets` it waits for the
+function to settle, runs `update-function-code --publish` from the S3 object, waits for
+the version to go active and checks its CodeSha256 equals `source-code-hash`. Only once
+every function has published does it move the aliases, then reads each alias back to
+verify it serves the version this run published, optionally invokes an alias directly
+with an HTTP API v2 `GET` event (`smoke-invoke-function`), and optionally probes a
+`smoke-url`. A failure after an alias moved leaves rollback commands in the job summary.
+Deploys to one environment run one at a time (`concurrency` on the environment, never
+cancelled).
+
+An empty `s3-key` skips the deploy with a notice, so it can follow a zip job that
+skipped its upload; `require-deploy: true` turns that, and a missing target function,
+into a failure. `allow-unprovisioned: true` lets the first deploy run before the
+Terraform apply has created the functions.
+
+Moved here from WebbPulse-Artifacts unchanged in behaviour. The planner and checker live
+in [`tools/lambda-api-deploy`](../../tools/lambda-api-deploy/deploy_targets.py),
+checked out at `tooling-ref`.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `environment` | string | required | GitHub Environment; the role and targets variables are read from it. |
+| `s3-bucket` | string | required | `python-lambda-zip.yml`'s `s3-bucket`. |
+| `s3-key` | string | required | `python-lambda-zip.yml`'s `s3-key`. Empty skips the deploy. |
+| `s3-object-version` | string | `""` | Empty deploys the current object at the key. |
+| `source-code-hash` | string | `""` | When set, every published version's CodeSha256 must equal it, or no alias moves. |
+| `deploy-targets` | string | `""` | JSON object of function name to alias list, the `lambda-api` module's `deploy_targets` output. Empty reads `vars[deploy-targets-variable]`. |
+| `deploy-targets-variable` | string | `LAMBDA_DEPLOY_TARGETS` | |
+| `aws-region` | string | `us-west-2` | |
+| `role-to-assume` | string | `""` | Empty reads `vars[role-arn-variable]`. |
+| `role-arn-variable` | string | `AWS_DEPLOY_ROLE_ARN` | |
+| `smoke-url` | string | `""` | Base URL probed after the aliases move; any 2xx passes. Empty reads `vars[smoke-url-variable]`; empty too skips it. |
+| `smoke-url-variable` | string | `""` | |
+| `smoke-path` | string | `/health` | |
+| `smoke-invoke-function` | string | `""` | A target function whose aliases are invoked directly; each must answer `statusCode` 200. |
+| `smoke-invoke-path` | string | `/health` | |
+| `smoke-attempts` | number | `6` | Tries, five seconds apart. |
+| `require-deploy` | boolean | `false` | Fail rather than skip when nothing would be published. |
+| `allow-unprovisioned` | boolean | `false` | Skip, with a notice, targets Terraform has not created yet. `AccessDeniedException` always fails. |
+| `runner` | string | `ubuntu-24.04` | |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/lambda-api-deploy` runs. Empty uses `job.workflow_sha`. |
+
+### Outputs
+
+| Output | Notes |
+| --- | --- |
+| `published-versions` | JSON object of function name to the version this run published. |
+| `alias-moves` | JSON list of `{function, alias, from, to}` for every alias moved. |
+| `skipped` | `true` when nothing was deployed. |
+| `deployed-functions` | JSON list of the target functions deployed to. |
+| `skipped-functions` | JSON list of targets skipped because they do not exist yet. |
+
+### IAM the role needs
+
+The `lambda-api` module's `deploy_policy_json` output is exactly this policy; attach it
+to the deploy role. The caller grants `contents: read` and `id-token: write`.
+
+- `lambda:UpdateFunctionCode`, `lambda:PublishVersion`, `lambda:GetFunction` and
+  `lambda:GetFunctionConfiguration` on every target function and its versions, on ARNs
+  built from the names so a function not created yet reads as `ResourceNotFoundException`.
+- `lambda:GetAlias` and `lambda:UpdateAlias` on every target alias.
+- `lambda:InvokeFunction` on the aliases of `smoke-invoke-function`, when it is set.
+- `s3:GetObject` and `s3:GetObjectVersion` under the artifact prefix.
+
+### The caller
+
+```yaml
+jobs:
+  zip:
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/python-lambda-zip.yml@v3
+    with:
+      environment: staging
+      artifact-name: example-api
+      source-paths: backend/app
+      handler: run.sh
+      import-targets: app.main
+      upgrade-packages: webbpulse
+
+  deploy:
+    needs: zip
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/lambda-api-deploy.yml@v3
+    with:
+      environment: staging
+      s3-bucket: ${{ needs.zip.outputs.s3-bucket }}
+      s3-key: ${{ needs.zip.outputs.s3-key }}
+      s3-object-version: ${{ needs.zip.outputs.s3-object-version }}
+      source-code-hash: ${{ needs.zip.outputs.source-code-hash }}
+      smoke-url-variable: API_URL
+      require-deploy: true
+```
+
+---
+
 ## `spa-deploy.yml`
 
 Builds the frontend, syncs to S3 in three passes, and invalidates CloudFront. An

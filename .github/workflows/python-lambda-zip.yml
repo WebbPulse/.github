@@ -1,0 +1,598 @@
+name: Python Lambda Zip
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment the job binds to. The role, bucket and CodeArtifact owner variables are read from it."
+        type: string
+        required: true
+      artifact-name:
+        description: "Name of the artifact, used as a key segment, for example standupless-workspaces. Letters, digits, dot, underscore and hyphen."
+        type: string
+        required: true
+      source-paths:
+        description: >-
+          Paths relative to the repository root, one per line, each copied into the zip root
+          under its own basename. backend/app lands as app/.
+        type: string
+        required: true
+      handler:
+        description: >-
+          Lambda handler. Either a file in the package such as run.sh, which must be executable (mode 0755)
+          inside the built zip, for the Lambda Web Adapter pattern; or a dotted module.attribute handler,
+          whose module must be in the package. Every other .sh at the root of a source path, such as
+          run_worker.sh, must be executable inside the zip too.
+        type: string
+        required: true
+      import-targets:
+        description: >-
+          Dotted modules, separated by spaces or newlines, each imported under python -X importtime for
+          the import check, for example app.common.composition.api and app.common.composition.worker. The
+          check fails when any one fails to import. Required, with import-target, when handler is a file.
+          When both are empty and handler is dotted, the handler's module is imported and the attribute
+          must be callable.
+        type: string
+        required: false
+        default: ""
+      import-target:
+        description: "Deprecated alias of import-targets, kept for existing callers. Its modules are imported alongside import-targets'."
+        type: string
+        required: false
+        default: ""
+      lockfile:
+        description: "Path to the uv.lock, with pyproject.toml beside it, or to a requirements .txt file."
+        type: string
+        required: false
+        default: "backend/uv.lock"
+      python-version:
+        description: "Python version of the Lambda runtime the zip targets."
+        type: string
+        required: false
+        default: "3.13"
+      python-platform:
+        description: "uv target platform the wheels are selected for. manylinux_2_28 because some packages (Pillow 13, cbor2) ship aarch64 wheels only for glibc 2.28 and later; the python3.13 runtime is Amazon Linux 2023, glibc 2.34."
+        type: string
+        required: false
+        default: "aarch64-manylinux_2_28"
+      runner:
+        description: "Runner label. Keep it on the target architecture, or the import smoke cannot load the compiled wheels."
+        type: string
+        required: false
+        default: "ubuntu-24.04-arm"
+      uv-version:
+        description: "uv version installed on the runner."
+        type: string
+        required: false
+        default: "0.12.10"
+      max-unzipped-mb:
+        description: "Fail when the unzipped package passes this many MiB. Lambda's own hard limit is 250."
+        type: number
+        required: false
+        default: 200
+      keep-aws-sdk:
+        description: >-
+          auto keeps boto3, botocore and s3transfer only when the project declares boto3 or
+          botocore itself, and otherwise strips them in favour of the runtime's copies. true or
+          false forces it.
+        type: string
+        required: false
+        default: "auto"
+      upgrade-packages:
+        description: >-
+          Packages, one per line, re-resolved to their newest version before export, as the image
+          builds do for webbpulse. uv.lock only. Pass webbpulse here, or the zip ships the locked
+          version while the image ships the newest.
+        type: string
+        required: false
+        default: ""
+      uv-export-args:
+        description: "Extra uv export arguments, one per line, for example --extra=lambda."
+        type: string
+        required: false
+        default: ""
+      exclude-patterns:
+        description: "Further fnmatch patterns, one per line, matched against package-relative paths and removed."
+        type: string
+        required: false
+        default: ""
+      compile-bytecode:
+        description: "Ship unchecked-hash .pyc bytecode compiled by the python-version interpreter, so a cold start does not compile every module from source. false ships sources only."
+        type: boolean
+        required: false
+        default: true
+      import-check:
+        description: "Import every import-targets module under python -X importtime and fail when any cannot be imported."
+        type: boolean
+        required: false
+        default: true
+      import-env:
+        description: "KEY=VALUE lines set for the import smoke only."
+        type: string
+        required: false
+        default: ""
+      importtime-top:
+        description: "How many imports the job summary lists."
+        type: number
+        required: false
+        default: 25
+      upload:
+        description: "Upload the zip to S3. false builds and checks the zip, reports content-hash, and leaves s3-bucket and s3-key empty."
+        type: boolean
+        required: false
+        default: true
+      require-bucket:
+        description: "Fail when no bucket is set. When false, a missing bucket skips the upload and the job still succeeds."
+        type: boolean
+        required: false
+        default: false
+      artifact-bucket:
+        description: "S3 bucket the zip is uploaded to. Empty reads the variable named by artifact-bucket-variable; when that is empty too, the upload is skipped unless require-bucket is true."
+        type: string
+        required: false
+        default: ""
+      artifact-bucket-variable:
+        description: "Environment variable holding the artifact bucket."
+        type: string
+        required: false
+        default: "LAMBDA_ARTIFACT_BUCKET"
+      seed-bootstrap-key:
+        description: >-
+          Full key, in the artifact bucket, of the object a lambda-api function is created from on its
+          first apply, for example lambda/webbpulse-portfolio-api/bootstrap.zip. When set and the
+          object does not exist, the zip is copied there; an existing object is never overwritten.
+          Empty seeds nothing.
+        type: string
+        required: false
+        default: ""
+      key-prefix:
+        description: "Key prefix in front of <artifact-name>/<content-hash>.zip. Empty puts the artifact name first."
+        type: string
+        required: false
+        default: "lambda"
+      role-to-assume:
+        description: "IAM role ARN assumed through GitHub OIDC. Empty reads the variable named by role-arn-variable."
+        type: string
+        required: false
+        default: ""
+      role-arn-variable:
+        description: "Environment variable holding the role ARN."
+        type: string
+        required: false
+        default: "AWS_DEPLOY_ROLE_ARN"
+      aws-region:
+        description: "AWS region of the bucket and the CodeArtifact domain."
+        type: string
+        required: false
+        default: "us-west-2"
+      codeartifact-domain:
+        description: "CodeArtifact domain. Empty installs from public PyPI with no token."
+        type: string
+        required: false
+        default: "webbpulse"
+      codeartifact-repository:
+        description: "CodeArtifact repository every package is installed from."
+        type: string
+        required: false
+        default: "python"
+      codeartifact-domain-owner:
+        description: "Account id owning the domain. Empty reads the variable named by codeartifact-domain-owner-variable."
+        type: string
+        required: false
+        default: ""
+      codeartifact-domain-owner-variable:
+        description: "Environment variable holding the domain owner account id."
+        type: string
+        required: false
+        default: "CODEARTIFACT_DOMAIN_OWNER"
+      uv-index-name:
+        description: "Name of the [[tool.uv.index]] entry pointing at CodeArtifact, which upgrade-packages authenticates to."
+        type: string
+        required: false
+        default: "codeartifact"
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/python-lambda-zip this workflow checks out and runs. Empty,
+          the default, uses the commit this workflow was called at (job.workflow_sha), so a
+          caller that pins uses: by SHA runs the script from that same SHA. Set it only to
+          override that commit. On WebbPulse/.github itself the commit under test is used
+          instead.
+        type: string
+        required: false
+        default: ""
+    outputs:
+      s3-bucket:
+        description: "Bucket holding the zip."
+        value: ${{ jobs.build.outputs.s3-bucket }}
+      s3-key:
+        description: "Key of the zip, <key-prefix>/<artifact-name>/<content-hash>.zip."
+        value: ${{ jobs.build.outputs.s3-key }}
+      s3-object-version:
+        description: "Version id of the object, empty when the bucket is unversioned."
+        value: ${{ jobs.build.outputs.s3-object-version }}
+      content-hash:
+        description: "Hex sha256 over the sorted file paths, modes and file digests of the package."
+        value: ${{ jobs.build.outputs.content-hash }}
+      source-code-hash:
+        description: "Base64 sha256 of the zip bytes stored at the key, for aws_lambda_function.source_code_hash."
+        value: ${{ jobs.build.outputs.source-code-hash }}
+      unzipped-bytes:
+        description: "Unzipped size of the package."
+        value: ${{ jobs.build.outputs.unzipped-bytes }}
+      uploaded:
+        description: "true when this run uploaded the zip, false when the key already existed or the upload was skipped."
+        value: ${{ jobs.build.outputs.uploaded }}
+      skipped:
+        description: "true when no upload was attempted, because upload is false or no bucket is set. s3-bucket and s3-key are then empty."
+        value: ${{ jobs.build.outputs.skipped }}
+      bootstrap-seeded:
+        description: "true when this run copied the zip to seed-bootstrap-key because that object did not exist, false otherwise."
+        value: ${{ jobs.build.outputs.bootstrap-seeded }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.artifact-name }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: python-lambda-zip-${{ inputs.environment }}-${{ inputs.artifact-name }}-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      s3-bucket: ${{ steps.plan.outputs.bucket }}
+      s3-key: ${{ steps.upload.outputs.key }}
+      s3-object-version: ${{ steps.upload.outputs.version-id }}
+      content-hash: ${{ steps.build.outputs.content-hash }}
+      source-code-hash: ${{ steps.upload.outputs.source-code-hash }}
+      unzipped-bytes: ${{ steps.build.outputs.unzipped-bytes }}
+      uploaded: ${{ steps.upload.outputs.uploaded || 'false' }}
+      skipped: ${{ steps.plan.outputs.skipped }}
+      bootstrap-seeded: ${{ steps.seed.outputs.seeded || 'false' }}
+    steps:
+      - name: Resolve the environment values
+        id: values
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          KEY_PREFIX: ${{ inputs.key-prefix }}
+          KEEP_AWS_SDK: ${{ inputs.keep-aws-sdk }}
+          HANDLER: ${{ inputs.handler }}
+          IMPORT_TARGET: ${{ inputs.import-target }}
+          IMPORT_TARGETS: ${{ inputs.import-targets }}
+          IMPORT_CHECK: ${{ inputs.import-check }}
+          ROLE_INPUT: ${{ inputs.role-to-assume }}
+          ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
+          BUCKET_INPUT: ${{ inputs.artifact-bucket }}
+          BUCKET_FROM_VARIABLE: ${{ vars[inputs.artifact-bucket-variable] }}
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          OWNER_INPUT: ${{ inputs.codeartifact-domain-owner }}
+          OWNER_VARIABLE: ${{ inputs.codeartifact-domain-owner-variable }}
+          OWNER_FROM_VARIABLE: ${{ vars[inputs.codeartifact-domain-owner-variable] }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::artifact-name '${ARTIFACT_NAME}' may only hold letters, digits, dot, underscore and hyphen."
+            exit 1
+          fi
+          if [ -n "$KEY_PREFIX" ] && ! [[ "$KEY_PREFIX" =~ ^[A-Za-z0-9._/-]+$ ]] ; then
+            echo "::error::key-prefix '${KEY_PREFIX}' may only hold letters, digits, dot, underscore, hyphen and slash."
+            exit 1
+          fi
+          case "$KEEP_AWS_SDK" in
+            auto|true|false) ;;
+            *) echo "::error::keep-aws-sdk must be auto, true or false."; exit 1 ;;
+          esac
+          if [ "$IMPORT_CHECK" = "true" ] && [ -z "${IMPORT_TARGET//[[:space:]]/}${IMPORT_TARGETS//[[:space:]]/}" ]; then
+            if [[ "$HANDLER" == */* || "$HANDLER" == *.sh ]] || ! [[ "$HANDLER" =~ ^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$ ]]; then
+              echo "::error::handler '${HANDLER}' is a file, so import-targets must name the modules to import, or set import-check to false."
+              exit 1
+            fi
+          fi
+
+          ROLE="${ROLE_INPUT:-$ROLE_FROM_VARIABLE}"
+          BUCKET="${BUCKET_INPUT:-$BUCKET_FROM_VARIABLE}"
+          OWNER="${OWNER_INPUT:-$OWNER_FROM_VARIABLE}"
+
+          if [ -n "$CODEARTIFACT_DOMAIN" ] && [ -z "$OWNER" ]; then
+            echo "::error::codeartifact-domain is set, but codeartifact-domain-owner is empty and vars.${OWNER_VARIABLE} is not set on the ${ENVIRONMENT} environment."
+            exit 1
+          fi
+
+          PREFIX="${KEY_PREFIX%/}"
+          {
+            echo "role=${ROLE}"
+            echo "bucket=${BUCKET}"
+            echo "domain-owner=${OWNER}"
+            echo "key-base=${PREFIX:+${PREFIX}/}${ARTIFACT_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out the calling repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the packaging script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .lambda-zip-tooling
+          sparse-checkout: tools/python-lambda-zip
+          persist-credentials: false
+
+      - name: Decide whether to upload
+        id: plan
+        env:
+          UPLOAD: ${{ inputs.upload }}
+          REQUIRE_BUCKET: ${{ inputs.require-bucket }}
+          BUCKET: ${{ steps.values.outputs.bucket }}
+          BUCKET_VARIABLE: ${{ inputs.artifact-bucket-variable }}
+          ENVIRONMENT: ${{ inputs.environment }}
+          ROLE: ${{ steps.values.outputs.role }}
+          ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+        run: |
+          set -euo pipefail
+          python3 .lambda-zip-tooling/tools/python-lambda-zip/build_lambda_zip.py upload-plan \
+            --upload "$UPLOAD" \
+            --require-bucket "$REQUIRE_BUCKET" \
+            --bucket "$BUCKET" \
+            --bucket-variable "$BUCKET_VARIABLE" \
+            --environment "$ENVIRONMENT" \
+            --role "$ROLE" \
+            --role-variable "$ROLE_VARIABLE" \
+            --codeartifact-domain "$CODEARTIFACT_DOMAIN"
+
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ inputs.uv-version }}
+          enable-cache: true
+          cache-dependency-glob: ${{ inputs.lockfile }}
+
+      - name: Configure AWS credentials via OIDC
+        if: steps.plan.outputs.needs-aws == 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ steps.values.outputs.role }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Mint a CodeArtifact token
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_DOMAIN_OWNER: ${{ steps.values.outputs.domain-owner }}
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          AWS_REGION_INPUT: ${{ inputs.aws-region }}
+          UV_INDEX_NAME: ${{ inputs.uv-index-name }}
+        run: |
+          set -euo pipefail
+          TOKEN=$(aws codeartifact get-authorization-token \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --duration-seconds 0 \
+            --query authorizationToken \
+            --output text)
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "None" ]; then
+            echo "CodeArtifact returned no authorization token."
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          INDEX_HOST="${CODEARTIFACT_DOMAIN}-${CODEARTIFACT_DOMAIN_OWNER}.d.codeartifact.${AWS_REGION_INPUT}.amazonaws.com"
+          INDEX_ENV="$(printf '%s' "$UV_INDEX_NAME" | tr '[:lower:]-' '[:upper:]_')"
+          {
+            echo "UV_INDEX_URL=https://aws:${TOKEN}@${INDEX_HOST}/pypi/${CODEARTIFACT_REPOSITORY}/simple/"
+            echo "UV_INDEX_${INDEX_ENV}_USERNAME=aws"
+            echo "UV_INDEX_${INDEX_ENV}_PASSWORD=${TOKEN}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build the zip
+        id: build
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          LOCKFILE: ${{ inputs.lockfile }}
+          SOURCE_PATHS: ${{ inputs.source-paths }}
+          HANDLER: ${{ inputs.handler }}
+          IMPORT_TARGET: ${{ inputs.import-target }}
+          IMPORT_TARGETS: ${{ inputs.import-targets }}
+          PYTHON_VERSION: ${{ inputs.python-version }}
+          PYTHON_PLATFORM: ${{ inputs.python-platform }}
+          MAX_UNZIPPED_MB: ${{ inputs.max-unzipped-mb }}
+          KEEP_AWS_SDK: ${{ inputs.keep-aws-sdk }}
+          UPGRADE_PACKAGES: ${{ inputs.upgrade-packages }}
+          UV_EXPORT_ARGS: ${{ inputs.uv-export-args }}
+          EXCLUDE_PATTERNS: ${{ inputs.exclude-patterns }}
+          COMPILE_BYTECODE: ${{ inputs.compile-bytecode }}
+        run: |
+          set -euo pipefail
+          "$PYTHON" .lambda-zip-tooling/tools/python-lambda-zip/build_lambda_zip.py build \
+            --lockfile "$LOCKFILE" \
+            --handler "$HANDLER" \
+            "--import-target=${IMPORT_TARGET}" \
+            "--import-targets=${IMPORT_TARGETS}" \
+            --out-dir "$RUNNER_TEMP/lambda-zip" \
+            --python-version "$PYTHON_VERSION" \
+            --python-platform "$PYTHON_PLATFORM" \
+            --max-unzipped-mb "$MAX_UNZIPPED_MB" \
+            --keep-aws-sdk "$KEEP_AWS_SDK" \
+            --compile-bytecode "$COMPILE_BYTECODE" \
+            --compile-python "$PYTHON" \
+            "--source=${SOURCE_PATHS}" \
+            "--upgrade-package=${UPGRADE_PACKAGES}" \
+            "--export-arg=${UV_EXPORT_ARGS}" \
+            "--exclude=${EXCLUDE_PATTERNS}"
+
+      - name: Import every target under importtime
+        if: inputs.import-check
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          HANDLER: ${{ inputs.handler }}
+          IMPORT_TARGET: ${{ inputs.import-target }}
+          IMPORT_TARGETS: ${{ inputs.import-targets }}
+          STAGE_DIR: ${{ steps.build.outputs.stage-dir }}
+          IMPORTTIME_TOP: ${{ inputs.importtime-top }}
+          IMPORT_ENV: ${{ inputs.import-env }}
+        run: |
+          set -euo pipefail
+          "$PYTHON" .lambda-zip-tooling/tools/python-lambda-zip/build_lambda_zip.py importtime \
+            --stage-dir "$STAGE_DIR" \
+            --handler "$HANDLER" \
+            "--import-target=${IMPORT_TARGET}" \
+            "--import-targets=${IMPORT_TARGETS}" \
+            --python "$PYTHON" \
+            --top "$IMPORTTIME_TOP" \
+            "--env=${IMPORT_ENV}"
+
+      - name: Upload the zip unless the key exists
+        id: upload
+        if: steps.plan.outputs.skipped != 'true'
+        env:
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          KEY_BASE: ${{ steps.values.outputs.key-base }}
+          CONTENT_HASH: ${{ steps.build.outputs.content-hash }}
+          ZIP_PATH: ${{ steps.build.outputs.zip-path }}
+          ZIP_SHA256_BASE64: ${{ steps.build.outputs.zip-sha256-base64 }}
+        run: |
+          set -euo pipefail
+          KEY="${KEY_BASE}/${CONTENT_HASH}.zip"
+          HEAD_JSON="$RUNNER_TEMP/head.json"
+          HEAD_ERR="$RUNNER_TEMP/head.err"
+
+          UPLOADED=false
+          if aws s3api head-object --bucket "$BUCKET" --key "$KEY" --output json > "$HEAD_JSON" 2> "$HEAD_ERR"; then
+            echo "s3://${BUCKET}/${KEY} already exists, so the upload is skipped."
+          elif grep -q -E "Not Found|404" "$HEAD_ERR"; then
+            METADATA=$(jq -cn \
+              --arg hash "$CONTENT_HASH" \
+              --arg zip "$ZIP_SHA256_BASE64" \
+              --arg repository "$GITHUB_REPOSITORY" \
+              --arg sha "$GITHUB_SHA" \
+              '{"content-hash": $hash, "zip-sha256-base64": $zip, "source-repository": $repository, "source-sha": $sha}')
+            if aws s3api put-object \
+                --bucket "$BUCKET" \
+                --key "$KEY" \
+                --body "$ZIP_PATH" \
+                --content-type application/zip \
+                --checksum-algorithm SHA256 \
+                --if-none-match '*' \
+                --metadata "$METADATA" \
+                --output json > "$RUNNER_TEMP/put.json" 2> "$RUNNER_TEMP/put.err"; then
+              UPLOADED=true
+              echo "Uploaded s3://${BUCKET}/${KEY}."
+            elif grep -q "PreconditionFailed" "$RUNNER_TEMP/put.err"; then
+              echo "Another run uploaded s3://${BUCKET}/${KEY} first."
+            else
+              cat "$RUNNER_TEMP/put.err" >&2
+              exit 1
+            fi
+            aws s3api head-object --bucket "$BUCKET" --key "$KEY" --output json > "$HEAD_JSON"
+          else
+            cat "$HEAD_ERR" >&2
+            exit 1
+          fi
+
+          STORED_HASH=$(jq -r '.Metadata["zip-sha256-base64"] // ""' "$HEAD_JSON")
+          VERSION_ID=$(jq -r '.VersionId // ""' "$HEAD_JSON")
+          if [ -z "$STORED_HASH" ]; then
+            echo "::warning::s3://${BUCKET}/${KEY} carries no zip-sha256-base64 metadata, so source-code-hash falls back to this run's zip."
+            STORED_HASH="$ZIP_SHA256_BASE64"
+          elif [ "$STORED_HASH" != "$ZIP_SHA256_BASE64" ]; then
+            echo "::notice::The stored zip's bytes differ from this run's, though the content hash matches. source-code-hash reports the stored object."
+          fi
+
+          {
+            echo "key=${KEY}"
+            echo "uploaded=${UPLOADED}"
+            echo "version-id=${VERSION_ID}"
+            echo "source-code-hash=${STORED_HASH}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Seed the bootstrap object unless it exists
+        id: seed
+        if: steps.plan.outputs.skipped != 'true' && inputs.seed-bootstrap-key != ''
+        env:
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          SOURCE_KEY: ${{ steps.upload.outputs.key }}
+          BOOTSTRAP_KEY: ${{ inputs.seed-bootstrap-key }}
+          AWS_REGION_INPUT: ${{ inputs.aws-region }}
+        run: |
+          set -euo pipefail
+          "$PYTHON" .lambda-zip-tooling/tools/python-lambda-zip/build_lambda_zip.py seed-bootstrap \
+            --bucket "$BUCKET" \
+            --source-key "$SOURCE_KEY" \
+            --bootstrap-key "$BOOTSTRAP_KEY" \
+            --region "$AWS_REGION_INPUT"
+
+      - name: Summarise the artifact
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact-name }}
+          BUCKET: ${{ steps.plan.outputs.bucket }}
+          SKIPPED: ${{ steps.plan.outputs.skipped }}
+          SKIP_REASON: ${{ steps.plan.outputs.reason }}
+          KEY: ${{ steps.upload.outputs.key }}
+          UPLOADED: ${{ steps.upload.outputs.uploaded || 'false' }}
+          BOOTSTRAP_KEY: ${{ inputs.seed-bootstrap-key }}
+          BOOTSTRAP_SEEDED: ${{ steps.seed.outputs.seeded || 'false' }}
+          CONTENT_HASH: ${{ steps.build.outputs.content-hash }}
+          SOURCE_CODE_HASH: ${{ steps.upload.outputs.source-code-hash }}
+          UNZIPPED_BYTES: ${{ steps.build.outputs.unzipped-bytes }}
+          ZIPPED_BYTES: ${{ steps.build.outputs.zipped-bytes }}
+          FILE_COUNT: ${{ steps.build.outputs.file-count }}
+          AWS_SDK_KEPT: ${{ steps.build.outputs.aws-sdk-kept }}
+          TOOLING: WebbPulse/.github@${{ steps.tooling-ref.outputs.ref }}
+        run: |
+          if [ "$SKIPPED" = "true" ]; then
+            echo "::notice::Upload skipped: ${SKIP_REASON}. The zip was built and checked; s3-bucket and s3-key are empty."
+          fi
+          {
+            echo "## Lambda zip: ${ARTIFACT_NAME}"
+            echo
+            if [ "$SKIPPED" = "true" ]; then
+              echo "**Upload skipped: ${SKIP_REASON}.** The zip was built and checked, but nothing was written to S3, so s3-bucket and s3-key are empty."
+              echo
+            fi
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            if [ "$SKIPPED" = "true" ]; then
+              echo "| Object | not uploaded |"
+            else
+              echo "| Object | \`s3://${BUCKET}/${KEY}\` |"
+            fi
+            echo "| Uploaded by this run | ${UPLOADED} |"
+            if [ -n "$BOOTSTRAP_KEY" ]; then
+              echo "| Bootstrap \`${BOOTSTRAP_KEY}\` seeded by this run | ${BOOTSTRAP_SEEDED} |"
+            fi
+            echo "| Content hash | \`${CONTENT_HASH}\` |"
+            echo "| source_code_hash | \`${SOURCE_CODE_HASH:-n/a}\` |"
+            echo "| Unzipped | $(( UNZIPPED_BYTES / 1048576 )) MiB, ${FILE_COUNT} files |"
+            echo "| Zipped | $(( ZIPPED_BYTES / 1048576 )) MiB |"
+            echo "| AWS SDK kept | ${AWS_SDK_KEPT} |"
+            echo "| Tooling | \`${TOOLING}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
