@@ -124,7 +124,19 @@ jobs:
             echo "$target"
           }
 
-          EXISTING=$(gh api "repos/${REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null | jq -r '"\(.object.type) \(.object.sha)"' || true)
+          lookup() {
+            local body
+            if body=$(gh api "repos/${REPOSITORY}/git/ref/tags/$1" 2>/dev/null); then
+              jq -r '"\(.object.type) \(.object.sha)"' <<<"$body"
+            elif [ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" = "404" ]; then
+              return 0
+            else
+              echo "::error::Could not read refs/tags/$1: ${body}" >&2
+              return 1
+            fi
+          }
+
+          EXISTING=$(lookup "${TAG}")
           if [ -z "$EXISTING" ]; then
             echo "${SHA} is release ${TAG}, which is not tagged yet."
             echo "result=release" >> "$GITHUB_OUTPUT"
@@ -229,7 +241,19 @@ jobs:
             echo "$target"
           }
 
-          EXISTING=$(gh api "repos/${REPOSITORY}/git/ref/tags/${MAJOR}" 2>/dev/null | jq -r '"\(.object.type) \(.object.sha)"' || true)
+          lookup() {
+            local body
+            if body=$(gh api "repos/${REPOSITORY}/git/ref/tags/$1" 2>/dev/null); then
+              jq -r '"\(.object.type) \(.object.sha)"' <<<"$body"
+            elif [ "$(jq -r '.status // empty' <<<"$body" 2>/dev/null)" = "404" ]; then
+              return 0
+            else
+              echo "::error::Could not read refs/tags/$1: ${body}" >&2
+              return 1
+            fi
+          }
+
+          EXISTING=$(lookup "${MAJOR}")
           if [ -n "$EXISTING" ]; then
             read -r TYPE TARGET <<<"$EXISTING"
             CURRENT=$(peel "$TYPE" "$TARGET")
