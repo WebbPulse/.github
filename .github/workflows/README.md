@@ -2267,6 +2267,66 @@ The same caller filing in Linear instead. The issue is created through Linear's 
 
 ---
 
+## `code-scanning.yml`
+
+Static security analysis that reports to GitHub code scanning. It runs CodeQL for each
+language the repository holds and Semgrep OSS over the whole tree, and uploads both as SARIF.
+Since 3.82.0 (SEC-3, SEC-11).
+
+Code scanning is free on public repositories only; a private one needs GitHub Code Security,
+billed per committer. So every job is skipped when `github.event.repository.private` is true,
+and calling this from a private repository enables nothing paid. A pull request from a fork
+gets a read-only token, so its analysis runs but nothing is uploaded.
+
+| Job | Notes |
+| --- | --- |
+| `Detect CodeQL languages` | Reads `languages`, or detects `python`, `javascript-typescript`, `go` and `actions` from the files git tracks. |
+| `CodeQL (<language>)` | One job per language: `init` and `analyze` from `github/codeql-action`. Go builds with `autobuild`, the rest with `build-mode: none`. Category `/language:<language>`. |
+| `Semgrep` | Semgrep OSS from the hash-pinned `tools/semgrep/requirements.txt` at `tooling-ref`, with `--metrics=off`. Registry rulesets download anonymously: no Semgrep login, no token, no Semgrep App. A `.semgrep/` directory at the repository root is added as a config when present. `tools/semgrep/sarif_gate.py` writes a findings-per-level table to the job summary, then `upload-sarif` uploads under the category `semgrep`. |
+
+Only the CodeQL and Semgrep jobs hold `security-events: write`; the workflow default and the
+detect job hold `contents: read`.
+
+The workflow is **report-only by default**. Findings land in the repository's code scanning
+alerts and never fail CodeQL; Semgrep fails only when `semgrep-fail-on` is `error` or
+`warning` and a finding reaches that level. Keep the jobs out of `all-checks-passed` until a
+repository's first-run findings are triaged. Semgrep's default ignore list skips `tests/`
+and `test/` directories, so findings come from product code.
+
+| Input | Default | Purpose |
+|---|---|---|
+| `languages` | `""` | CodeQL languages separated by whitespace; empty detects them |
+| `codeql-queries` | `""` | CodeQL query suite, for example `security-extended`; empty runs the default suite |
+| `semgrep-configs` | `p/ci p/python p/typescript p/golang p/terraform p/github-actions` | Semgrep registry rulesets or config paths |
+| `semgrep-fail-on` | `none` | `none`, `error` or `warning` |
+| `tooling-ref` | `""` | Ref of this repository whose `tools/semgrep` runs; empty uses `job.workflow_sha` |
+
+### The caller
+
+Call it from the product's `ci.yml` on pull requests and from a push to the default branch,
+so code scanning has a baseline to compare pull requests against. Grant
+`security-events: write` on the calling job only.
+
+```yaml
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  code-scanning:
+    name: Code scanning
+    uses: WebbPulse/.github/.github/workflows/code-scanning.yml@v3
+    permissions:
+      contents: read
+      security-events: write
+```
+
+---
+
 ## `codeartifact-publish-python.yml` and `codeartifact-publish-npm.yml`
 
 Build a shared package and publish it to CodeArtifact through OIDC into a role in

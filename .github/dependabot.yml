@@ -23,6 +23,7 @@ updates:
       - "/actions/standards"
       - "/actions/workflow-lint"
       - "/tools/mutmut"
+      - "/tools/semgrep"
     schedule:
       interval: "weekly"
       day: "monday"

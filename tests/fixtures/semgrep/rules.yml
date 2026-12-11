@@ -1,0 +1,6 @@
+rules:
+  - id: fixture-eval-call
+    languages: [python]
+    severity: ERROR
+    message: The fixture calls eval on its input.
+    pattern: eval(...)

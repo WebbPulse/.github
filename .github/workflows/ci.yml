@@ -143,6 +143,64 @@ jobs:
             exit 1
           fi
 
+  code-scanning:
+    name: Code scanning
+    uses: ./.github/workflows/code-scanning.yml
+    permissions:
+      contents: read
+      security-events: write
+
+  semgrep-gate:
+    name: Semgrep gate on the ${{ matrix.fixture }} fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: finding
+            expected-status: 1
+          - fixture: clean
+            expected-status: 0
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: tools/semgrep/requirements.txt
+
+      - name: Install Semgrep from its lockfile
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/semgrep-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r tools/semgrep/requirements.txt
+          echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Scan the fixture and expect the gate's exit status
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+          EXPECTED_STATUS: ${{ matrix.expected-status }}
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: |
+          set -euo pipefail
+          cp -R tests/fixtures/semgrep "$RUNNER_TEMP/semgrep-fixture"
+          semgrep scan --metrics=off --config "$RUNNER_TEMP/semgrep-fixture/rules.yml" \
+            --sarif-output "$RUNNER_TEMP/semgrep.sarif" "$RUNNER_TEMP/semgrep-fixture/$FIXTURE"
+          status=0
+          python3 tools/semgrep/sarif_gate.py "$RUNNER_TEMP/semgrep.sarif" --fail-on error || status=$?
+          if [ "$status" -ne "$EXPECTED_STATUS" ]; then
+            echo "::error::Expected the gate to exit $EXPECTED_STATUS on the $FIXTURE fixture; it exited $status."
+            exit 1
+          fi
+
   action-tests:
     name: Test composite actions
     runs-on: ubuntu-latest
@@ -175,7 +233,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, semgrep-gate, action-tests]
     if: always()
     steps:
       - name: Check out the repository

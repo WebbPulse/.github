@@ -1,0 +1,239 @@
+name: Code scanning
+
+on:
+  workflow_call:
+    inputs:
+      languages:
+        description: >-
+          CodeQL languages to analyse, separated by whitespace: any of python,
+          javascript-typescript, go and actions. Empty detects them from the files git
+          tracks: *.py, *.js and *.ts and their variants, *.go, and workflow or action
+          YAML under .github or in an action.yml.
+        type: string
+        required: false
+        default: ""
+      codeql-queries:
+        description: >-
+          CodeQL query suite or packs passed to init as queries, for example
+          security-extended. Empty runs the default suite.
+        type: string
+        required: false
+        default: ""
+      semgrep-configs:
+        description: >-
+          Semgrep registry rulesets or config paths, separated by whitespace. Registry
+          rulesets are fetched anonymously; nothing here logs in to Semgrep. A
+          .semgrep/ directory at the repository root is added when present.
+        type: string
+        required: false
+        default: "p/ci p/python p/typescript p/golang p/terraform p/github-actions"
+      semgrep-fail-on:
+        description: >-
+          Semgrep finding level that fails the job: none, error or warning. The default
+          none reports findings to code scanning without failing.
+        type: string
+        required: false
+        default: "none"
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/semgrep runs. Empty, the default, uses the
+          commit this workflow was called at (job.workflow_sha). On WebbPulse/.github
+          itself the commit under test is used instead.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('reusable-code-scanning-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: true
+
+jobs:
+  detect:
+    name: Detect CodeQL languages
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      languages: ${{ steps.detect.outputs.languages }}
+      upload: ${{ steps.detect.outputs.upload }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Detect languages and whether results can be uploaded
+        id: detect
+        env:
+          REQUESTED_LANGUAGES: ${{ inputs.languages }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          languages=()
+          if [ -n "${REQUESTED_LANGUAGES//[[:space:]]/}" ]; then
+            read -r -a languages <<< "$REQUESTED_LANGUAGES"
+            for language in "${languages[@]}"; do
+              case "$language" in
+                python|javascript-typescript|go|actions) ;;
+                *)
+                  echo "::error::Unsupported CodeQL language \"$language\". Use python, javascript-typescript, go or actions."
+                  exit 1
+                  ;;
+              esac
+            done
+          else
+            if [ "$(git ls-files -- '*.py' | wc -l)" -gt 0 ]; then
+              languages+=(python)
+            fi
+            if [ "$(git ls-files -- '*.js' '*.jsx' '*.mjs' '*.cjs' '*.ts' '*.tsx' '*.mts' '*.cts' | wc -l)" -gt 0 ]; then
+              languages+=(javascript-typescript)
+            fi
+            if [ "$(git ls-files -- '*.go' | wc -l)" -gt 0 ]; then
+              languages+=(go)
+            fi
+            if [ "$(git ls-files -- '.github/workflows/*.yml' '.github/workflows/*.yaml' '*action.yml' '*action.yaml' | wc -l)" -gt 0 ]; then
+              languages+=(actions)
+            fi
+          fi
+          if [ "${#languages[@]}" -eq 0 ]; then
+            json="[]"
+          else
+            json="$(printf '%s\n' "${languages[@]}" | jq -R . | jq -sc .)"
+          fi
+          echo "CodeQL languages: $json"
+          echo "languages=$json" >> "$GITHUB_OUTPUT"
+          if [ "$HEAD_REPOSITORY" = "$REPOSITORY" ]; then
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "A pull request from a fork gets a read-only token, so results are not uploaded."
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    needs: detect
+    if: ${{ needs.detect.outputs.languages != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(needs.detect.outputs.languages) }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialise CodeQL
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.language == 'go' && 'autobuild' || 'none' }}
+          queries: ${{ inputs.codeql-queries }}
+
+      - name: Analyse with CodeQL
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          category: /language:${{ matrix.language }}
+          upload: ${{ needs.detect.outputs.upload == 'true' && 'always' || 'never' }}
+
+  semgrep:
+    name: Semgrep
+    needs: detect
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Semgrep tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .semgrep-tooling
+          persist-credentials: false
+          sparse-checkout: tools/semgrep
+          sparse-checkout-cone-mode: false
+
+      - name: Move the tooling out of the checkout
+        run: |
+          set -euo pipefail
+          mv .semgrep-tooling/tools/semgrep "$RUNNER_TEMP/semgrep-tools"
+          rm -rf .semgrep-tooling
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: ${{ runner.temp }}/semgrep-tools/requirements.txt
+
+      - name: Install Semgrep from its lockfile
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/semgrep-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r "$RUNNER_TEMP/semgrep-tools/requirements.txt"
+          echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run Semgrep
+        id: semgrep
+        env:
+          SEMGREP_CONFIGS: ${{ inputs.semgrep-configs }}
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: |
+          set -euo pipefail
+          args=()
+          read -r -a configs <<< "$SEMGREP_CONFIGS"
+          for config in "${configs[@]}"; do
+            args+=(--config "$config")
+          done
+          if [ -d .semgrep ]; then
+            args+=(--config .semgrep)
+          fi
+          if [ "${#args[@]}" -eq 0 ]; then
+            echo "::error::semgrep-configs is empty and there is no .semgrep directory."
+            exit 1
+          fi
+          semgrep scan --metrics=off "${args[@]}" --sarif-output "$RUNNER_TEMP/semgrep.sarif" .
+
+      - name: Summarise Semgrep findings
+        env:
+          FAIL_ON: ${{ inputs.semgrep-fail-on }}
+        run: python3 "$RUNNER_TEMP/semgrep-tools/sarif_gate.py" "$RUNNER_TEMP/semgrep.sarif" --fail-on "$FAIL_ON"
+
+      - name: Upload Semgrep results to code scanning
+        if: ${{ !cancelled() && steps.semgrep.outcome == 'success' && needs.detect.outputs.upload == 'true' }}
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: ${{ runner.temp }}/semgrep.sarif
+          category: semgrep
