@@ -2126,8 +2126,9 @@ be usable over plain http, so the identity cookie has to be non secure with `sam
 
 Weekly mutation testing. It runs mutmut for a Python project or Stryker for a TypeScript
 project, records the mutation score, compares it with the previous run's score, and, when
-the score falls by more than `max-drop` percentage points, files exactly one Standupless
-ticket in the team's triage listing the surviving mutants. No drop files nothing. Mutation
+the score falls by more than `max-drop` percentage points, files exactly one ticket listing
+the surviving mutants in Standupless or Linear, whichever `tracker` names. No drop files
+nothing. Mutation
 runs are too slow for every pull request, so the job runs only when the caller was started
 by `schedule` or `workflow_dispatch`; called from any other event it is skipped.
 
@@ -2155,15 +2156,20 @@ Configure what is mutated in the project: `[tool.mutmut]` in `pyproject.toml`, o
 | `stryker-args` | `""` | Extra `stryker run` arguments |
 | `max-drop` | `2` | Largest fall in percentage points that files nothing |
 | `baseline-artifact` | `mutation-baseline` | Artifact carrying the score between runs |
-| `file-ticket` | `false` | File a Standupless triage ticket on a drop |
-| `standupless-api-url`, `standupless-workspace-id`, `standupless-team-id` | `""` | Where the ticket goes; required with `file-ticket` |
+| `file-ticket` | `false` | File a ticket on a drop |
+| `tracker` | `standupless` | `standupless` or `linear` |
+| `standupless-api-url`, `standupless-workspace-id`, `standupless-team-id` | `""` | Where a Standupless ticket goes; required with `file-ticket` and `tracker: standupless` |
+| `linear-team-id` | `""` | Linear team id (UUID); required with `file-ticket` and `tracker: linear` |
+| `linear-state-id` | `""` | Linear workflow state to file into, such as the team's Triage state; empty uses the team's default |
 | `timeout-minutes` | `120` | Job timeout |
 | `codeartifact-*`, `aws-region` | as in the CI workflows | CodeArtifact login for private packages |
 | `tooling-ref` | `v3` | Ref of this repository the tools install from |
 
 Secrets: `standupless-api-key`, a Standupless workspace API key allowed to create issues in
-the team, required with `file-ticket` (store it as the repository secret
-`STANDUPLESS_API_KEY`); `role-to-assume` and `codeartifact-domain-owner` as in the CI
+the team, required with `file-ticket` and `tracker: standupless` (store it as the repository
+secret `STANDUPLESS_API_KEY`); `linear-api-key`, a Linear API key allowed to create issues in
+the team, for `tracker: linear` (store it as `LINEAR_API_KEY`; while it is unset a drop
+warns and files nothing); `role-to-assume` and `codeartifact-domain-owner` as in the CI
 workflows. Outputs: `score`, `baseline-score` and `dropped`. With `file-ticket` off a drop
 still writes a warning and the job summary. The caller grants `contents: read`,
 `actions: read` (to find the previous artifact) and `id-token: write` (for CodeArtifact).
@@ -2195,6 +2201,21 @@ jobs:
       standupless-team-id: ${{ vars.STANDUPLESS_TEAM_ID }}
     secrets:
       standupless-api-key: ${{ secrets.STANDUPLESS_API_KEY }}
+```
+
+The same caller filing in Linear instead. The issue is created through Linear's GraphQL
+`issueCreate` with medium priority; pass `linear-state-id` to land it in a specific state.
+
+```yaml
+    with:
+      language: python
+      max-drop: 2
+      file-ticket: true
+      tracker: linear
+      linear-team-id: ${{ vars.LINEAR_TEAM_ID }}
+      linear-state-id: ${{ vars.LINEAR_TRIAGE_STATE_ID }}
+    secrets:
+      linear-api-key: ${{ secrets.LINEAR_API_KEY }}
 ```
 
 ---

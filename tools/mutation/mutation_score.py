@@ -2,7 +2,8 @@
 
 mutation.yml calls this script in three steps. `measure` turns a mutmut or Stryker run into
 one score file, `compare` reads that file against the previous run's baseline and writes the
-ticket a drop calls for, and `file` posts that ticket to Standupless. The script uses only
+ticket a drop calls for, and `file` posts that ticket to Standupless or Linear, whichever
+tracker the caller chose. The script uses only
 the standard library, so the workflow runs it with the runner's Python and installs nothing.
 """
 
@@ -17,7 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
 from pathlib import Path
-from typing import Literal, TypedDict, cast
+from typing import Literal, Protocol, TypedDict, cast
 
 Language = Literal["python", "typescript"]
 
@@ -26,6 +27,13 @@ STRYKER_DETECTED = frozenset({"Killed", "Timeout"})
 STRYKER_UNDETECTED = frozenset({"Survived", "NoCoverage"})
 SURVIVOR_LIMIT = 200
 API_KEY_ENV = "STANDUPLESS_API_KEY"
+LINEAR_API_KEY_ENV = "LINEAR_API_KEY"
+LINEAR_API_URL = "https://api.linear.app/graphql"
+LINEAR_MEDIUM_PRIORITY = 3
+LINEAR_ISSUE_CREATE = (
+    "mutation IssueCreate($input: IssueCreateInput!) "
+    "{ issueCreate(input: $input) { success issue { identifier url } } }"
+)
 
 
 class MutmutStats(TypedDict, total=False):
@@ -43,13 +51,26 @@ class MutmutStats(TypedDict, total=False):
 
 
 class TicketPayload(TypedDict):
-    """The issue the Standupless create issue endpoint receives."""
+    """The issue the Standupless create issue endpoint receives.
+
+    The Linear backend reads the same file and takes team_id as the Linear team id.
+    """
 
     team_id: str
     title: str
     body: str
     priority: str
     triage: bool
+
+
+class LinearIssueInput(TypedDict, total=False):
+    """The IssueCreateInput the Linear issueCreate mutation receives."""
+
+    teamId: str
+    title: str
+    description: str
+    priority: int
+    stateId: str
 
 
 @dataclass(frozen=True)
@@ -230,7 +251,7 @@ def build_ticket(
         comparison: The comparison that found the drop.
         repository: The owner/name of the repository the run measured.
         run_url: The URL of the workflow run.
-        team_id: The Standupless team whose triage receives the ticket.
+        team_id: The Standupless or Linear team that receives the ticket.
 
     Returns:
         The create issue payload.
@@ -305,6 +326,159 @@ def file_ticket(
         msg = f"Standupless answered {status} to the create issue call."
         raise RuntimeError(msg)
     return status
+
+
+JsonPoster = Callable[[str, bytes, dict[str, str]], tuple[int, bytes]]
+
+
+def post_json(url: str, data: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
+    """POST a body and return the response status and body.
+
+    Args:
+        url: The endpoint.
+        data: The request body.
+        headers: The request headers.
+
+    Returns:
+        The HTTP status code and the raw response body.
+    """
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")  # noqa: S310
+    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+        return int(response.status), bytes(response.read())
+
+
+class Tracker(Protocol):
+    """An issue tracker the score-drop ticket can be filed in."""
+
+    def file(self, ticket: TicketPayload) -> str:
+        """File one ticket.
+
+        Args:
+            ticket: The ticket compare wrote.
+
+        Returns:
+            A short reference to the filed issue for the job log.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class StanduplessTracker:
+    """Files the ticket through the Standupless create issue endpoint.
+
+    Attributes:
+        api_url: The Standupless API origin.
+        workspace_id: The workspace the team belongs to.
+        api_key: A workspace API key allowed to create issues in that team.
+        poster: Sends the request; tests replace it.
+    """
+
+    api_url: str
+    workspace_id: str
+    api_key: str = field(repr=False)
+    poster: Poster = post
+
+    def file(self, ticket: TicketPayload) -> str:
+        """File the ticket in the team's Standupless triage.
+
+        Args:
+            ticket: The ticket compare wrote.
+
+        Returns:
+            The team whose triage received it.
+        """
+        file_ticket(ticket, self.api_url, self.workspace_id, self.api_key, self.poster)
+        return f"Standupless team {ticket['team_id']}"
+
+
+def build_linear_input(ticket: TicketPayload, state_id: str) -> LinearIssueInput:
+    """Turn the ticket into Linear's issue create input.
+
+    Args:
+        ticket: The ticket compare wrote, whose team_id is the Linear team id.
+        state_id: The workflow state to file into, or empty for the team's default.
+
+    Returns:
+        The IssueCreateInput variables.
+    """
+    issue = LinearIssueInput(
+        teamId=ticket["team_id"], title=ticket["title"], description=ticket["body"], priority=LINEAR_MEDIUM_PRIORITY
+    )
+    if state_id:
+        issue["stateId"] = state_id
+    return issue
+
+
+def linear_issue_reference(status: int, raw: bytes) -> str:
+    """Read the created issue out of Linear's issueCreate answer.
+
+    Args:
+        status: The HTTP status code.
+        raw: The response body.
+
+    Returns:
+        The issue identifier and URL.
+
+    Raises:
+        RuntimeError: The call failed, answered GraphQL errors, or reported no success.
+    """
+    if status != HTTPStatus.OK:
+        msg = f"Linear answered {status} to the issueCreate call."
+        raise RuntimeError(msg)
+    try:
+        answer = json.loads(raw)
+    except ValueError as error:
+        msg = "Linear answered the issueCreate call with a body that is not JSON."
+        raise RuntimeError(msg) from error
+    body = cast("dict[str, object]", answer) if isinstance(answer, dict) else {}
+    errors = body.get("errors")
+    if errors:
+        messages = [
+            str(cast("dict[str, object]", error).get("message", "unknown error"))
+            for error in cast("list[object]", errors)
+            if isinstance(error, dict)
+        ]
+        msg = f"Linear refused the issueCreate call: {'; '.join(messages) or 'unknown error'}."
+        raise RuntimeError(msg)
+    data = body.get("data")
+    created = cast("dict[str, object]", data).get("issueCreate") if isinstance(data, dict) else None
+    if not isinstance(created, dict) or cast("dict[str, object]", created).get("success") is not True:
+        msg = "Linear did not report success for the issueCreate call."
+        raise RuntimeError(msg)
+    issue = cast("dict[str, object]", created).get("issue")
+    if not isinstance(issue, dict):
+        return "Linear issue"
+    fields = cast("dict[str, object]", issue)
+    return f"{fields.get('identifier', 'Linear issue')} {fields.get('url', '')}".strip()
+
+
+@dataclass(frozen=True)
+class LinearTracker:
+    """Files the ticket through Linear's GraphQL issueCreate mutation.
+
+    Attributes:
+        api_key: A Linear API key allowed to create issues in the team.
+        state_id: The workflow state to file into, or empty for the team's default.
+        poster: Sends the request; tests replace it.
+    """
+
+    api_key: str = field(repr=False)
+    state_id: str = ""
+    poster: JsonPoster = post_json
+
+    def file(self, ticket: TicketPayload) -> str:
+        """File the ticket as one Linear issue.
+
+        Args:
+            ticket: The ticket compare wrote, whose team_id is the Linear team id.
+
+        Returns:
+            The created issue's identifier and URL.
+        """
+        payload = {"query": LINEAR_ISSUE_CREATE, "variables": {"input": build_linear_input(ticket, self.state_id)}}
+        headers = {"Authorization": self.api_key, "Content-Type": "application/json"}
+        status, raw = self.poster(LINEAR_API_URL, json.dumps(payload).encode(), headers)
+        return linear_issue_reference(status, raw)
 
 
 def write_outputs(outputs: dict[str, str]) -> None:
@@ -385,14 +559,41 @@ def run_file(args: argparse.Namespace) -> int:
     Returns:
         The exit status.
     """
+    tracker = make_tracker(args)
+    if tracker is None:
+        return 0 if args.tracker == "linear" else 1
+    ticket = cast("TicketPayload", json.loads(Path(args.ticket).read_text(encoding="utf-8")))
+    reference = tracker.file(ticket)
+    print(f"Filed in {reference}: {ticket['title']}")
+    return 0
+
+
+def make_tracker(args: argparse.Namespace) -> Tracker | None:
+    """Build the tracker the file command was asked to use.
+
+    A missing Standupless key is an error. A missing Linear key only warns, so a caller can
+    choose Linear before its secret exists without failing the run.
+
+    Args:
+        args: The parsed file command arguments.
+
+    Returns:
+        The tracker, or None when it cannot file.
+    """
+    if args.tracker == "linear":
+        linear_key = os.environ.get(LINEAR_API_KEY_ENV, "")
+        if not linear_key:
+            print(f"::warning::{LINEAR_API_KEY_ENV} is empty, so the ticket was not filed in Linear.", file=sys.stderr)
+            return None
+        return LinearTracker(api_key=linear_key, state_id=args.linear_state_id)
     api_key = os.environ.get(API_KEY_ENV, "")
     if not api_key:
         print(f"::error::{API_KEY_ENV} is empty, so the ticket cannot be filed.", file=sys.stderr)
-        return 1
-    ticket = cast("TicketPayload", json.loads(Path(args.ticket).read_text(encoding="utf-8")))
-    file_ticket(ticket, args.api_url, args.workspace_id, api_key)
-    print(f"Filed: {ticket['title']}")
-    return 0
+        return None
+    if not args.api_url or not args.workspace_id:
+        print("::error::--api-url and --workspace-id are required to file in Standupless.", file=sys.stderr)
+        return None
+    return StanduplessTracker(api_url=args.api_url, workspace_id=args.workspace_id, api_key=api_key)
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -426,8 +627,10 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
     file_command = commands.add_parser("file", help="File the ticket compare wrote.")
     file_command.add_argument("--ticket", required=True)
-    file_command.add_argument("--api-url", required=True)
-    file_command.add_argument("--workspace-id", required=True)
+    file_command.add_argument("--tracker", choices=["standupless", "linear"], default="standupless")
+    file_command.add_argument("--api-url", default="", help="Standupless API origin.")
+    file_command.add_argument("--workspace-id", default="", help="Standupless workspace id.")
+    file_command.add_argument("--linear-state-id", default="", help="Linear workflow state, empty for the default.")
     file_command.set_defaults(handler=run_file)
 
     return parser.parse_args(argv)
