@@ -236,6 +236,40 @@ on:
         type: number
         required: false
         default: 20
+      zap-baseline:
+        description: >-
+          Run an OWASP ZAP baseline scan against staging after the suite. The baseline only
+          spiders and passively inspects responses; it never runs an active scan. It is
+          report only: findings never fail the job, the job never feeds the published check,
+          and it never runs for any environment other than staging.
+        type: boolean
+        required: false
+        default: false
+      zap-target-urls:
+        description: >-
+          Comma separated https URLs the ZAP baseline scans, one scan each. Empty scans the
+          resolved web base URL.
+        type: string
+        required: false
+        default: ""
+      zap-rules-file:
+        description: >-
+          Path, relative to the caller's repository root, of a reviewed ZAP rules file: tab
+          separated lines of rule id, IGNORE, WARN or FAIL, and a name, as zap-baseline.py's
+          -c option reads it. Empty uses ZAP's defaults.
+        type: string
+        required: false
+        default: ""
+      zap-spider-minutes:
+        description: "Minutes the ZAP baseline spiders each target for."
+        type: number
+        required: false
+        default: 1
+      zap-image:
+        description: "ZAP container image the baseline runs in, pinned by digest."
+        type: string
+        required: false
+        default: "ghcr.io/zaproxy/zaproxy:stable@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
     secrets:
       role-to-assume:
         description: >-
@@ -641,6 +675,8 @@ jobs:
       actions: read
       id-token: write
       checks: write
+    outputs:
+      owned: ${{ steps.deploy-recheck.outputs.yield != 'true' }}
     env:
       E2E_ENVIRONMENT: ${{ needs.gate.outputs.environment }}
       E2E_API_BASE_URL: ${{ inputs.api-base-url != '' && inputs.api-base-url || vars.E2E_API_BASE_URL }}
@@ -1103,3 +1139,188 @@ jobs:
               },
             });
             core.summary.addRaw(summary).write();
+
+  zap-baseline:
+    name: zap baseline
+    needs: [gate, e2e]
+    if: >-
+      !cancelled()
+      && inputs.zap-baseline
+      && needs.gate.outputs.run == 'true'
+      && needs.gate.outputs.environment == 'staging'
+      && needs.e2e.outputs.owned == 'true'
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 30
+    continue-on-error: true
+    environment: ${{ needs.gate.outputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ZAP_ENVIRONMENT: ${{ needs.gate.outputs.environment }}
+      ZAP_TARGET_URLS: ${{ inputs.zap-target-urls != '' && inputs.zap-target-urls || (inputs.web-base-url != '' && inputs.web-base-url || vars.E2E_WEB_BASE_URL) }}
+      ZAP_RULES_FILE: ${{ inputs.zap-rules-file }}
+      ZAP_SPIDER_MINUTES: ${{ inputs.zap-spider-minutes }}
+      ZAP_IMAGE_REF: ${{ inputs.zap-image }}
+      GATE_SIGNING_KEY_SSM_PARAMETER: ${{ inputs.gate-signing-key-ssm-parameter != '' && inputs.gate-signing-key-ssm-parameter || vars.E2E_GATE_SIGNING_KEY_SSM_PARAMETER }}
+      GATE_KEY_PAIR_ID: ${{ inputs.gate-key-pair-id != '' && inputs.gate-key-pair-id || vars.E2E_GATE_KEY_PAIR_ID }}
+      GATE_COOKIE_DOMAIN: ${{ inputs.gate-cookie-domain != '' && inputs.gate-cookie-domain || vars.E2E_GATE_COOKIE_DOMAIN }}
+      GATE_SESSION_SECONDS: "3600"
+      ROLE_TO_ASSUME: ${{ secrets.role-to-assume != '' && secrets.role-to-assume || vars.AWS_DEPLOY_ROLE_ARN }}
+      TARGET_SHA: ${{ needs.gate.outputs.sha }}
+      ZAP_WORK_DIR: ${{ github.workspace }}/zap-baseline
+    steps:
+      - name: Check out the caller's ZAP rules file
+        if: inputs.zap-rules-file != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          path: .zap-caller
+          sparse-checkout: ${{ inputs.zap-rules-file }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Configure AWS credentials for the web gate
+        if: env.GATE_SIGNING_KEY_SSM_PARAMETER != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.ROLE_TO_ASSUME }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Run the ZAP baseline scan
+        id: scan
+        run: |
+          set -euo pipefail
+
+          if [ "$ZAP_ENVIRONMENT" != "staging" ]; then
+            echo "::error::The ZAP baseline runs against staging only, and this run targets '${ZAP_ENVIRONMENT}'."
+            exit 1
+          fi
+          if [[ "$ZAP_IMAGE_REF" != *@sha256:* ]]; then
+            echo "::error::zap-image must pin a digest (image@sha256:...), got '${ZAP_IMAGE_REF}'."
+            exit 1
+          fi
+          if ! [[ "$ZAP_SPIDER_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::zap-spider-minutes must be a positive whole number, got '${ZAP_SPIDER_MINUTES}'."
+            exit 1
+          fi
+
+          mapfile -t TARGETS < <(echo "$ZAP_TARGET_URLS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' || true)
+          if [ "${#TARGETS[@]}" -eq 0 ]; then
+            echo "::error::No ZAP target resolved: set zap-target-urls, web-base-url or the E2E_WEB_BASE_URL variable."
+            exit 1
+          fi
+          for TARGET in "${TARGETS[@]}"; do
+            if ! [[ "$TARGET" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "::error::ZAP targets must be https URLs, got '${TARGET}'."
+              exit 1
+            fi
+          done
+
+          mkdir -p "$ZAP_WORK_DIR"
+          chmod 0777 "$ZAP_WORK_DIR"
+
+          RULES_ARGS=()
+          if [ -n "$ZAP_RULES_FILE" ]; then
+            RULES_PATH=".zap-caller/${ZAP_RULES_FILE}"
+            if [ ! -f "$RULES_PATH" ]; then
+              echo "::error::zap-rules-file '${ZAP_RULES_FILE}' does not exist at ${TARGET_SHA}."
+              exit 1
+            fi
+            cp "$RULES_PATH" "$ZAP_WORK_DIR/rules.tsv"
+            chmod 0644 "$ZAP_WORK_DIR/rules.tsv"
+            RULES_ARGS=(-c rules.tsv)
+          fi
+
+          AUTH_ARGS=()
+          if [ -n "$GATE_SIGNING_KEY_SSM_PARAMETER" ]; then
+            if [ -z "$GATE_KEY_PAIR_ID" ] || [ -z "$GATE_COOKIE_DOMAIN" ]; then
+              echo "::error::The web gate needs the signing key parameter, the key pair id and the cookie domain together."
+              exit 1
+            fi
+            EXPIRES=$(( $(date +%s) + GATE_SESSION_SECONDS ))
+            POLICY=$(printf '{"Statement":[{"Resource":"https://*%s/*","Condition":{"DateLessThan":{"AWS:EpochTime":%d}}}]}' "$GATE_COOKIE_DOMAIN" "$EXPIRES")
+            SIGNING_KEY=$(mktemp)
+            trap 'rm -f "$SIGNING_KEY"' EXIT
+            aws ssm get-parameter \
+              --name "$GATE_SIGNING_KEY_SSM_PARAMETER" \
+              --with-decryption \
+              --query Parameter.Value \
+              --output text > "$SIGNING_KEY"
+            SIGNATURE=$(printf '%s' "$POLICY" | openssl dgst -sha1 -sign "$SIGNING_KEY" | openssl base64 -A | tr '+=/' '-_~')
+            rm -f "$SIGNING_KEY"
+            echo "::add-mask::$SIGNATURE"
+            ENCODED_POLICY=$(printf '%s' "$POLICY" | openssl base64 -A | tr '+=/' '-_~')
+            ZAP_AUTH_HEADER_VALUE="CloudFront-Policy=${ENCODED_POLICY}; CloudFront-Signature=${SIGNATURE}; CloudFront-Key-Pair-Id=${GATE_KEY_PAIR_ID}"
+            echo "::add-mask::$ZAP_AUTH_HEADER_VALUE"
+            export ZAP_AUTH_HEADER_VALUE
+            AUTH_ARGS=(-e ZAP_AUTH_HEADER=Cookie -e ZAP_AUTH_HEADER_VALUE -e "ZAP_AUTH_HEADER_SITE=${GATE_COOKIE_DOMAIN}")
+            echo "Minted a web gate session for ${GATE_COOKIE_DOMAIN}; ZAP sends it only to hosts under that domain."
+          fi
+
+          docker pull --quiet "$ZAP_IMAGE_REF"
+
+          {
+            echo "## ZAP baseline (${ZAP_ENVIRONMENT})"
+            echo ""
+            echo "Passive scan only, report only: findings do not fail this job or the e2e check. The HTML and JSON reports are in the \`zap-baseline-${ZAP_ENVIRONMENT}\` artifact."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          ERRORS=0
+          INDEX=0
+          for TARGET in "${TARGETS[@]}"; do
+            INDEX=$((INDEX + 1))
+            echo "::group::ZAP baseline of ${TARGET}"
+            set +e
+            docker run --rm \
+              -v "${ZAP_WORK_DIR}:/zap/wrk:rw" \
+              "${AUTH_ARGS[@]}" \
+              "$ZAP_IMAGE_REF" \
+              zap-baseline.py \
+              -t "$TARGET" \
+              -m "$ZAP_SPIDER_MINUTES" \
+              -I \
+              -r "report-${INDEX}.html" \
+              -J "report-${INDEX}.json" \
+              -w "report-${INDEX}.md" \
+              "${RULES_ARGS[@]}"
+            CODE=$?
+            set -e
+            echo "::endgroup::"
+
+            {
+              echo "### ${TARGET}"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+            case "$CODE" in
+              0|1|2)
+                echo "ZAP finished ${TARGET} with exit code ${CODE}."
+                if [ -f "$ZAP_WORK_DIR/report-${INDEX}.md" ]; then
+                  cat "$ZAP_WORK_DIR/report-${INDEX}.md" >> "$GITHUB_STEP_SUMMARY"
+                fi
+                ;;
+              *)
+                ERRORS=$((ERRORS + 1))
+                echo "::error::ZAP could not complete the baseline of ${TARGET} (exit code ${CODE})."
+                echo "ZAP could not complete this scan (exit code ${CODE}); the job log has its output." >> "$GITHUB_STEP_SUMMARY"
+                ;;
+            esac
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          if [ "$ERRORS" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: Upload the ZAP reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zap-baseline-${{ needs.gate.outputs.environment }}
+          path: |
+            ${{ env.ZAP_WORK_DIR }}/report-*.html
+            ${{ env.ZAP_WORK_DIR }}/report-*.json
+            ${{ env.ZAP_WORK_DIR }}/report-*.md
+          retention-days: 7
+          if-no-files-found: ignore

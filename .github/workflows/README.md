@@ -1956,6 +1956,53 @@ reports `CLEAN`. If it shows `BLOCKED` while every listed check is green, the ru
 counting a check: report it to the hub with the pull request and the commit, and wait. Never
 merge it by API, with an admin bypass, or by any other route.
 
+### ZAP baseline
+
+Since 3.76.0 (SEC-12). Set `zap-baseline: true` and a staging run also gets an OWASP ZAP baseline scan, in its own
+`zap baseline` job after the suite. The baseline spiders each target for
+`zap-spider-minutes` and passively inspects the responses for missing security headers,
+cookie flags and information leaks. It never runs an active scan, and nothing it finds is
+an attack against the environment.
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `zap-baseline` | `false` | Opt in. Off, the job is skipped. |
+| `zap-target-urls` | the web base URL | Comma separated https URLs, scanned one after another. |
+| `zap-rules-file` | empty | A reviewed rules file in the caller's repository, passed to `zap-baseline.py -c`. |
+| `zap-spider-minutes` | `1` | Spider budget per target. |
+| `zap-image` | `ghcr.io/zaproxy/zaproxy:stable@sha256:…` | The ZAP container, which must pin a digest. |
+
+**Staging only.** The job's condition requires the gate to have resolved `staging`, and the
+scan step refuses any other environment again before it pulls the image, so no input or
+variable can point it at production. It also runs only for the run that owned the suite,
+so a push run that yielded to a deploy-triggered run scans nothing.
+
+**Report only.** ZAP runs with `-I`, the step treats ZAP's FAIL and WARN exit codes as a
+finished scan, and the job is `continue-on-error`, so findings never fail the job or the
+workflow. Nothing waits on the job, and `e2e (staging)` is published by the suite job
+before the scan starts, so the scan never changes the check. Only ZAP's own error, exit
+code 3, marks the job failed. The HTML, JSON and Markdown reports upload as
+`zap-baseline-staging`, kept seven days, and the Markdown report is in the job summary.
+The job opens no issues and holds no `issues` or `checks` permission: `contents: read` to
+check out the rules file and `id-token: write` for the web gate.
+
+**The web gate.** Staging sits behind the CloudFront access gate, so an anonymous scan would
+only ever see the redirect to sign in. When `E2E_GATE_SIGNING_KEY_SSM_PARAMETER` resolves,
+the job assumes the deploy role, reads the signing key and mints one hour of the same
+`CloudFront-Policy`, `CloudFront-Signature` and `CloudFront-Key-Pair-Id` cookies the suite
+mints, and hands them to ZAP through its `ZAP_AUTH_HEADER_VALUE` variable with
+`ZAP_AUTH_HEADER_SITE` set to `E2E_GATE_COOKIE_DOMAIN`, so ZAP sends them only to hosts under
+the staging domain. The key goes to a temporary file that is removed straight after signing,
+and the signature and the cookie header are masked.
+
+**Rules file.** Accepted findings live in the caller's repository, reviewed like any other
+change, as ZAP's tab separated format: one line per rule id with `IGNORE`, `WARN` or `FAIL`
+and the rule's name.
+
+```text
+10038	IGNORE	(Content Security Policy (CSP) Header Not Set)
+```
+
 ---
 
 ## `e2e-local.yml`
