@@ -1485,3 +1485,352 @@ def test_zap_fail_on_high_holds_the_e2e_check_for_the_zap_job() -> None:
     steps = zap_job()["steps"]
     assert isinstance(steps, list)
     assert steps[-1] == complete
+
+
+NEWER_SHA = "d" * 40
+COMMITTED = "2026-12-11T07:22:00Z"
+TARGET_COMMIT = f"repos/WebbPulse/Example/commits/{SHA}"
+DEPLOYS_SINCE = f"repos/WebbPulse/Example/actions/runs?branch=staging&created=%3E%3D{COMMITTED}"
+
+
+def supersede_step() -> dict[str, object]:
+    """Return the step that detects a newer deploy that replaced the environment.
+
+    Returns:
+        The step whose id is supersede.
+    """
+    steps = suite_job()["steps"]
+    assert isinstance(steps, list)
+    return next(step for step in steps if isinstance(step, dict) and step.get("id") == "supersede")
+
+
+def deploy_run(name: str, head_sha: str, *, run_id: int, status: str = "completed", conclusion: str | None = "success") -> dict[str, object]:
+    """Build one workflow run as the runs list returns it.
+
+    Args:
+        name: The workflow name.
+        head_sha: The commit the run deployed.
+        run_id: The run id.
+        status: The run status.
+        conclusion: The run conclusion, None while it runs.
+
+    Returns:
+        The run mapping.
+    """
+    return {
+        "id": run_id,
+        "name": name,
+        "head_sha": head_sha,
+        "status": status,
+        "conclusion": conclusion,
+        "created_at": f"2026-12-11T07:2{run_id % 10}:00Z",
+    }
+
+
+def run_supersede(tmp_path: Path, fixture: dict[str, list[object]], **env: str) -> Gate:
+    """Run the supersede step's script with a stubbed gh.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: API path prefixes mapped to the responses served in turn; the last repeats.
+        **env: Step environment variables to override.
+
+    Returns:
+        The finished step, with the outputs it wrote.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    script_path = tools / "gh.py"
+    script_path.write_text(GH_STUB, encoding="utf-8")
+    wrapper = tools / "gh"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script_path}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    for binary in ("jq", "bash", "grep", "sed", "tr"):
+        found = shutil.which(binary)
+        assert found, f"{binary} is required to run the step"
+        (tools / binary).symlink_to(found)
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"calls": [], "served": {}}), encoding="utf-8")
+    output = tmp_path / "output"
+    output.write_text("", encoding="utf-8")
+    declared = supersede_step()["env"]
+    assert isinstance(declared, dict)
+    base = {name: str(value) for name, value in declared.items() if "${{" not in str(value)}
+    environment = {
+        **base,
+        "PATH": str(tools),
+        "GH_TOKEN": "token",
+        "REPOSITORY": "WebbPulse/Example",
+        "DEPLOY_WORKFLOWS": NAMES,
+        "BRANCH": "staging",
+        "TARGET_SHA": SHA,
+        "E2E_ENVIRONMENT": "staging",
+        "GITHUB_OUTPUT": str(output),
+        "GH_FIXTURE": str(fixture_path),
+        "GH_STATE": str(state_path),
+        **env,
+    }
+    assert set(declared) <= set(environment)
+    script = supersede_step()["run"]
+    assert isinstance(script, str)
+    process = subprocess.run(  # noqa: S603
+        [str(tools / "bash"), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    return Gate(process=process, outputs=outputs, calls=list(state["calls"]))
+
+
+def committed() -> dict[str, object]:
+    """Return the target commit as the commits API answers it.
+
+    Returns:
+        The commit mapping with its committer date.
+    """
+    return {"sha": SHA, "commit": {"committer": {"date": COMMITTED}}}
+
+
+def test_a_newer_commits_deploy_supersedes_the_run(tmp_path: Path) -> None:
+    """A deploy of a descendant on the branch marks the run superseded by that commit."""
+    newer = f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}"
+    step = run_supersede(
+        tmp_path,
+        {
+            TARGET_COMMIT: [committed()],
+            DEPLOYS_SINCE: [{"workflow_runs": [deploy_run("Frontend Deploy", NEWER_SHA, run_id=72), deploy_run("Deploy Backend", SHA, run_id=71)]}],
+            newer: [{"status": "ahead"}],
+        },
+    )
+    assert step.process.returncode == 0, step.log
+    assert step.outputs == {"by": NEWER_SHA, "deploy": "Frontend Deploy run 72"}
+    assert step.calls == [TARGET_COMMIT, f"{DEPLOYS_SINCE}&per_page=100", newer]
+    assert "publishes a neutral check" in step.log
+
+
+def test_a_newer_deploy_still_running_supersedes_the_run(tmp_path: Path) -> None:
+    """A descendant's deploy that has started but not finished already moved the environment."""
+    newer = f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}"
+    step = run_supersede(
+        tmp_path,
+        {
+            TARGET_COMMIT: [committed()],
+            DEPLOYS_SINCE: [{"workflow_runs": [deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status="in_progress", conclusion=None)]}],
+            newer: [{"status": "ahead"}],
+        },
+    )
+    assert step.outputs["by"] == NEWER_SHA
+
+
+@pytest.mark.parametrize("relation", ["behind", "diverged", "identical"])
+def test_a_deploy_of_an_older_or_unrelated_commit_never_supersedes(tmp_path: Path, relation: str) -> None:
+    """The branch head keeps its real result when an older commit's deploy re-runs."""
+    older = f"repos/WebbPulse/Example/compare/{SHA}...{OTHER_SHA}"
+    step = run_supersede(
+        tmp_path,
+        {
+            TARGET_COMMIT: [committed()],
+            DEPLOYS_SINCE: [{"workflow_runs": [deploy_run("Deploy Backend", OTHER_SHA, run_id=74)]}],
+            older: [{"status": relation}],
+        },
+    )
+    assert step.process.returncode == 0, step.log
+    assert step.outputs == {}
+    assert step.calls[-1] == older
+    assert f"still holds {SHA}" in step.log
+
+
+def test_queued_skipped_unlisted_and_own_runs_are_not_compared(tmp_path: Path) -> None:
+    """Only a started deploy of a listed workflow for another commit can supersede the run."""
+    step = run_supersede(
+        tmp_path,
+        {
+            TARGET_COMMIT: [committed()],
+            DEPLOYS_SINCE: [
+                {
+                    "workflow_runs": [
+                        deploy_run("Deploy Backend", NEWER_SHA, run_id=75, status="queued", conclusion=None),
+                        deploy_run("Frontend Deploy", NEWER_SHA, run_id=76, conclusion="skipped"),
+                        deploy_run("E2E", NEWER_SHA, run_id=77),
+                        deploy_run("Deploy Backend", SHA, run_id=78),
+                    ]
+                }
+            ],
+        },
+    )
+    assert step.process.returncode == 0, step.log
+    assert step.outputs == {}
+    assert step.calls == [TARGET_COMMIT, f"{DEPLOYS_SINCE}&per_page=100"]
+
+
+def test_each_newer_commit_is_compared_once(tmp_path: Path) -> None:
+    """Two deploys of one commit cost a single compare."""
+    newer = f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}"
+    step = run_supersede(
+        tmp_path,
+        {
+            TARGET_COMMIT: [committed()],
+            DEPLOYS_SINCE: [{"workflow_runs": [deploy_run("Deploy Backend", NEWER_SHA, run_id=81), deploy_run("Frontend Deploy", NEWER_SHA, run_id=82)]}],
+            newer: [{"status": "behind"}],
+        },
+    )
+    assert step.calls.count(newer) == 1
+    assert step.outputs == {}
+
+
+@pytest.mark.parametrize("missing", [TARGET_COMMIT, DEPLOYS_SINCE])
+def test_an_api_error_keeps_the_suite_result(tmp_path: Path, missing: str) -> None:
+    """When GitHub refuses a lookup the step warns, writes no output and never fails the job."""
+    fixture: dict[str, list[object]] = {
+        TARGET_COMMIT: [committed()],
+        DEPLOYS_SINCE: [{"workflow_runs": [deploy_run("Deploy Backend", NEWER_SHA, run_id=83)]}],
+    }
+    del fixture[missing]
+    step = run_supersede(tmp_path, fixture)
+    assert step.process.returncode == 0, step.log
+    assert step.outputs == {}
+    assert "::warning::" in step.log
+    assert "keeps the suite's result" in step.log
+
+
+def test_a_malformed_target_sha_never_reaches_the_api(tmp_path: Path) -> None:
+    """Only a full commit sha is interpolated into an API path."""
+    step = run_supersede(tmp_path, {}, TARGET_SHA="staging/../x")
+    assert step.process.returncode == 0, step.log
+    assert step.calls == []
+    assert step.outputs == {}
+
+
+def test_supersede_step_is_advisory_and_runs_right_before_publishing() -> None:
+    """The step can never turn a green suite red, and the publish step reads its outputs."""
+    step = supersede_step()
+    assert step["continue-on-error"] is True
+    assert step["if"] == "always() && steps.deploy-recheck.outputs.yield != 'true' && inputs.deploy-workflows != ''"
+    env = step["env"]
+    assert isinstance(env, dict)
+    assert env["BRANCH"] == "${{ github.event.workflow_run.head_branch || github.ref_name }}"
+    steps = suite_job()["steps"]
+    assert isinstance(steps, list)
+    index = steps.index(step)
+    publish = steps[index + 1]
+    assert isinstance(publish, dict)
+    assert publish["id"] == "publish"
+    publish_env = publish["env"]
+    assert isinstance(publish_env, dict)
+    assert publish_env["SUPERSEDED_BY"] == "${{ steps.supersede.outputs.by }}"
+    assert publish_env["SUPERSEDING_DEPLOY"] == "${{ steps.supersede.outputs.deploy }}"
+    outputs = suite_job()["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["superseded"] == "${{ steps.supersede.outputs.by != '' }}"
+    condition = " ".join(str(zap_job()["if"]).split())
+    assert "&& needs.e2e.outputs.superseded != 'true'" in condition
+
+
+PUBLISH_HARNESS = """\
+const fs = require("fs");
+const created = [];
+const outputs = {};
+const github = { rest: { checks: { create: async (request) => { created.push(request); return { data: { id: 7 } }; } } } };
+const core = { setOutput: (key, value) => { outputs[key] = value; }, summary: { addRaw: () => ({ write: () => undefined }) } };
+const context = { repo: { owner: "WebbPulse", repo: "Example" } };
+const body = fs.readFileSync(process.argv[2], "utf8");
+const run = new Function("require", "github", "core", "context", `return (async () => {\\n${body}\\n})();`);
+run(require, github, core, context).then(() => {
+  process.stdout.write(JSON.stringify({ created, outputs }));
+});
+"""
+
+
+def publish_check(tmp_path: Path, **env: str) -> dict[str, object]:
+    """Run the publish step's script under node with a stubbed Checks API.
+
+    Args:
+        tmp_path: A scratch directory.
+        **env: Step environment variables.
+
+    Returns:
+        The single check run the script created.
+    """
+    node = shutil.which("node")
+    assert node, "node is required to run the publish script"
+    script = tmp_path / "publish.js"
+    script.write_text(str(suite_step("Publish the check run")["with"]["script"]), encoding="utf-8")
+    harness = tmp_path / "harness.js"
+    harness.write_text(PUBLISH_HARNESS, encoding="utf-8")
+    environment = {
+        "PATH": str(Path(node).parent),
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_REPOSITORY": "WebbPulse/Example",
+        "GITHUB_RUN_ID": "1",
+        "JUNIT_PATH": str(tmp_path / "missing.xml"),
+        "CHECK_NAME": "e2e (staging)",
+        "TARGET_SHA": SHA,
+        "MODE": "full",
+        "SUITE_OUTCOME": "failure",
+        "TERRAFORM_OUTCOME": "",
+        "JOB_STATUS": "failure",
+        "ZAP_HOLDS_CHECK": "false",
+        "SUPERSEDED_BY": "",
+        "SUPERSEDING_DEPLOY": "",
+        **env,
+    }
+    process = subprocess.run(  # noqa: S603
+        [node, str(harness), str(script)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert process.returncode == 0, process.stderr
+    result = json.loads(process.stdout)
+    created = result["created"]
+    assert isinstance(created, list)
+    assert len(created) == 1
+    check = created[0]
+    assert isinstance(check, dict)
+    return check
+
+
+@pytest.mark.parametrize("job_status", ["failure", "success"])
+def test_a_superseded_run_publishes_neutral_never_a_pass_or_a_failure(tmp_path: Path, job_status: str) -> None:
+    """The older commit's check is neutral whatever its suite did, and names the newer commit."""
+    check = publish_check(
+        tmp_path,
+        JOB_STATUS=job_status,
+        SUITE_OUTCOME=job_status,
+        ZAP_HOLDS_CHECK="true",
+        SUPERSEDED_BY=NEWER_SHA,
+        SUPERSEDING_DEPLOY="Frontend Deploy run 72",
+    )
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "neutral"
+    assert check["head_sha"] == SHA
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert output["title"] == f"e2e (staging): superseded by {NEWER_SHA[:7]} (full)"
+    assert f"Frontend Deploy run 72 deployed {NEWER_SHA}" in output["summary"]
+    assert f"suite's own result ({job_status})" in output["summary"]
+
+
+def test_a_cancelled_superseded_run_stays_cancelled(tmp_path: Path) -> None:
+    """Cancellation is already a non-failure, so it is reported as it happened."""
+    check = publish_check(tmp_path, JOB_STATUS="cancelled", SUPERSEDED_BY=NEWER_SHA)
+    assert check["conclusion"] == "cancelled"
+
+
+@pytest.mark.parametrize(("job_status", "conclusion"), [("failure", "failure"), ("success", "success")])
+def test_a_run_nothing_superseded_publishes_its_real_result(tmp_path: Path, job_status: str, conclusion: str) -> None:
+    """The newest commit's run reports exactly what its suite found."""
+    check = publish_check(tmp_path, JOB_STATUS=job_status, SUITE_OUTCOME=job_status)
+    assert check["conclusion"] == conclusion
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert output["title"] == f"e2e (staging): {conclusion} (full)"
+    assert "Superseded" not in output["summary"]
