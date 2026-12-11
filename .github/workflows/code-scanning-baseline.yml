@@ -1,0 +1,20 @@
+name: Code scanning baseline
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-scanning-baseline-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  code-scanning:
+    name: Code scanning
+    uses: ./.github/workflows/code-scanning.yml
+    permissions:
+      contents: read
+      security-events: write
