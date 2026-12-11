@@ -87,6 +87,53 @@ on:
         type: string
         required: false
         default: ".github/terraform-lint.toml"
+      policy-checks:
+        description: >-
+          Run conftest with Rego policies over every directory's .tf files, parsed as
+          HCL, after the lint gates. Off by default. The org starter set in
+          policies/terraform fails public S3 ACLs, IAM statements allowing * or *:*,
+          EC2 compute and variables without a type and description.
+        type: boolean
+        required: false
+        default: false
+      org-policies:
+        description: >-
+          With policy-checks, evaluate the org starter set in policies/terraform. Turn
+          it off to evaluate only policy-directory.
+        type: boolean
+        required: false
+        default: true
+      policy-directory:
+        description: >-
+          With policy-checks, a directory of the caller's own Rego policies, relative
+          to the repository root, evaluated alongside the org starter set. Its
+          *_test.rego files run with conftest verify first. Empty adds none.
+        type: string
+        required: false
+        default: ""
+      policy-exceptions:
+        description: >-
+          With policy-checks, path, relative to the repository root, of the YAML file
+          of per-resource exceptions to the org starter set: a policy_exceptions list
+          whose entries name a rule, a resource address and a ticket. A missing file
+          means none.
+        type: string
+        required: false
+        default: ".github/terraform-policy-exceptions.yaml"
+      conftest-version:
+        description: "conftest release to install for policy-checks. Change conftest-checksums with it."
+        type: string
+        required: false
+        default: "0.71.1"
+      conftest-checksums:
+        description: >-
+          SHA-256 checksums, separated by newlines, the downloaded conftest release
+          archive must match. The defaults are 0.71.1 for Linux x86_64 and arm64.
+        type: string
+        required: false
+        default: |
+          c3f6b2a753bd56e377a1e51a95ae3e057f926f2e9139f7d5b5dfbbaf810f7985
+          218c682e110ae7e826dc14a746a6f9b43eb782643dbe730b771fd305634e3f47
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose actions/terraform-lint and tflint preset run.
@@ -99,7 +146,7 @@ on:
         default: ""
     outputs:
       failed-gates:
-        description: "The gates that failed, separated by spaces: any of fmt, validate, test, tflint and tflint-disables."
+        description: "The gates that failed, separated by spaces: any of fmt, validate, test, tflint, tflint-disables and policy."
         value: ${{ jobs.terraform-lint.outputs.failed-gates }}
 
 permissions:
@@ -117,7 +164,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      failed-gates: ${{ steps.lint.outputs.failed-gates }}
+      failed-gates: ${{ steps.policy.outputs.failed-gates || steps.lint.outputs.failed-gates }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -137,7 +184,7 @@ jobs:
           fi
           echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
 
-      - name: Check out the terraform-lint action and tflint preset
+      - name: Check out the terraform-lint action, tflint preset and starter policies
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
@@ -146,6 +193,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             actions/terraform-lint
+            policies
             templates/tflint.hcl
           sparse-checkout-cone-mode: false
 
@@ -205,6 +253,123 @@ jobs:
           mirror-private-providers: ${{ inputs.mirror-private-providers }}
           allowlist: ${{ inputs.allowlist }}
           run-tests: ${{ inputs.run-tests }}
+
+      - name: Install conftest
+        if: ${{ !cancelled() && inputs.policy-checks }}
+        env:
+          CONFTEST_VERSION: ${{ inputs.conftest-version }}
+          CONFTEST_CHECKSUMS: ${{ inputs.conftest-checksums }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$CONFTEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::conftest-version \"$CONFTEST_VERSION\" is not an exact X.Y.Z version."
+            exit 1
+          fi
+          case "$RUNNER_ARCH" in
+            X64) arch=x86_64 ;;
+            ARM64) arch=arm64 ;;
+            *) echo "::error::No conftest release for runner architecture $RUNNER_ARCH."; exit 1 ;;
+          esac
+          archive="conftest_${CONFTEST_VERSION}_Linux_${arch}.tar.gz"
+          directory="${RUNNER_TEMP}/conftest"
+          mkdir -p "$directory"
+          curl -fsSL --retry 3 -o "${directory}/${archive}" \
+            "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/${archive}"
+          actual="$(sha256sum "${directory}/${archive}" | cut -d' ' -f1)"
+          if ! printf '%s\n' "$CONFTEST_CHECKSUMS" | tr -d '[:blank:]' | grep -qxF "$actual"; then
+            echo "::error::$archive has SHA-256 $actual, which conftest-checksums does not list."
+            exit 1
+          fi
+          tar -xzf "${directory}/${archive}" -C "$directory" conftest
+          echo "$directory" >> "$GITHUB_PATH"
+
+      - name: Run the conftest policy checks
+        id: policy
+        if: ${{ !cancelled() && inputs.policy-checks }}
+        env:
+          WORKING_DIRECTORIES: ${{ inputs.working-directories }}
+          MODULE_DIRECTORIES: ${{ inputs.module-directories }}
+          ORG_POLICIES: ${{ inputs.org-policies }}
+          POLICY_DIRECTORY: ${{ inputs.policy-directory }}
+          POLICY_EXCEPTIONS: ${{ inputs.policy-exceptions }}
+          STARTER_POLICIES: ${{ github.workspace }}/.terraform-lint-tooling/policies/terraform
+          EXCEPTIONS_POLICY: ${{ github.workspace }}/.terraform-lint-tooling/policies/terraform-exceptions
+          LINT_FAILED_GATES: ${{ steps.lint.outputs.failed-gates }}
+        run: |
+          set -euo pipefail
+          failed=0
+          policies=()
+          if [ "$ORG_POLICIES" = "true" ]; then
+            policies+=("$STARTER_POLICIES")
+          fi
+          if [ -n "$POLICY_DIRECTORY" ]; then
+            if [ ! -d "$POLICY_DIRECTORY" ]; then
+              echo "::error::policy-directory $POLICY_DIRECTORY is not a directory in the repository."
+              failed=1
+            else
+              policies+=("$POLICY_DIRECTORY")
+            fi
+          fi
+          if [ "${#policies[@]}" -eq 0 ]; then
+            echo "::error::policy-checks is on with org-policies off and no policy-directory, so no policy would run."
+            failed=1
+          fi
+          policy_flags=()
+          for policy in "${policies[@]}"; do
+            policy_flags+=(--policy "$policy")
+            if [ -n "$(find "$policy" -name '*_test.rego' -print -quit)" ]; then
+              echo "::group::conftest verify $policy"
+              conftest verify --no-color --policy "$policy" || failed=1
+              echo "::endgroup::"
+            fi
+          done
+          data_flags=()
+          if [ -f "$POLICY_EXCEPTIONS" ]; then
+            echo "::group::Check the exceptions in $POLICY_EXCEPTIONS"
+            conftest test --no-color --parser yaml --policy "$EXCEPTIONS_POLICY" \
+              --namespace terraform.policy_exceptions "$POLICY_EXCEPTIONS" || failed=1
+            echo "::endgroup::"
+            data_flags=(--data "$POLICY_EXCEPTIONS")
+          fi
+          declare -A seen=()
+          directories=()
+          read -r -d '' -a patterns < <(printf '%s %s\0' "$WORKING_DIRECTORIES" "$MODULE_DIRECTORIES") || true
+          for pattern in "${patterns[@]}"; do
+            while IFS= read -r directory; do
+              directory="${directory%/}"
+              directory="${directory#./}"
+              if [ ! -d "$directory" ] || [[ "/$directory/" == */.* ]] || [ -n "${seen[$directory]:-}" ]; then
+                continue
+              fi
+              if [ -z "$(find "$directory" -maxdepth 1 -name '*.tf' -print -quit)" ]; then
+                continue
+              fi
+              seen[$directory]=1
+              directories+=("$directory")
+            done < <(compgen -G "$pattern" || true)
+          done
+          {
+            echo "### conftest policy checks"
+            echo
+            echo "| Directory | Result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${#policies[@]}" -gt 0 ]; then
+            for directory in "${directories[@]}"; do
+              result=pass
+              echo "::group::conftest test $directory"
+              conftest test --no-color --output github --parser hcl2 --all-namespaces \
+                "${policy_flags[@]}" "${data_flags[@]}" "$directory"/*.tf || { result=fail; failed=1; }
+              echo "::endgroup::"
+              echo "| \`$directory\` | $result |" >> "$GITHUB_STEP_SUMMARY"
+            done
+          fi
+          gates="$LINT_FAILED_GATES"
+          if [ "$failed" -ne 0 ]; then
+            gates="${gates:+$gates }policy"
+          fi
+          echo "failed-gates=$gates" >> "$GITHUB_OUTPUT"
+          exit "$failed"
 
       - name: Save the Terraform provider cache
         if: ${{ !cancelled() && steps.provider-cache.outputs.cache-hit != 'true' }}

@@ -3304,6 +3304,54 @@ Since 3.45.0 the job survives a registry.terraform.io outage (PLAT-343):
 The workflow has `permissions: contents: read`, a 20 minute timeout, and a `concurrency`
 group per caller workflow and ref that cancels superseded runs.
 
+### Policy checks
+
+Since 3.90.0 (PLAT-260), `policy-checks: true` adds a `policy` gate after the lint gates:
+[conftest](https://www.conftest.dev) evaluates Rego policies over every directory's `.tf`
+files, parsed as HCL by conftest's `hcl2` parser. It is off by default, so no caller changes.
+
+It checks the configuration, not a plan. Plans run on the WebbPulse Terraform plane and
+this workflow holds no plane credential, so no plan JSON is reachable here; plan-time
+evaluation is the plane's OPA stage (TF-130), which can load the same Rego. Values only
+known at plan time, such as a policy built from variables, are invisible to these checks.
+
+conftest is downloaded from its GitHub release at `conftest-version` and the archive must
+match one of `conftest-checksums`. Then, in order:
+
+1. **verify.** `conftest verify` runs the `*_test.rego` unit tests of each policy directory
+   that has any.
+2. **exceptions.** When the `policy-exceptions` file exists it is checked by
+   [`policies/terraform-exceptions`](../../policies/terraform-exceptions): it must hold a
+   `policy_exceptions` list whose entries each set `rule`, `resource` and `ticket`.
+3. **test.** `conftest test --all-namespaces` over each directory's `.tf` files, with the
+   exceptions file loaded as data. Every directory runs even after a failure, and
+   violations are error annotations naming the file.
+
+The org starter set, [`policies/terraform`](../../policies/terraform), has four rules. Each
+violation message starts with the rule name and the resource address:
+
+| Rule | Fails |
+| --- | --- |
+| `s3-public-acl` | an `aws_s3_bucket` or `aws_s3_bucket_acl` with a `public-read`, `public-read-write` or `authenticated-read` ACL, or a bucket or account public access block setting a protection to `false` |
+| `iam-wildcard-action` | an allowing statement whose action is `*` or `*:*`, in an `aws_iam_policy_document`, a JSON `policy`, `assume_role_policy` or `inline_policy` string, or a `jsonencode` call |
+| `ec2-instance` | an `aws_instance`, spot instance or fleet request, EC2 fleet, launch template or configuration, or Auto Scaling group |
+| `variable-type-description` | a variable without a `type` or a non-blank `description` |
+
+An exception is per resource and reviewed in the caller's repository. The address is the
+one inside its module, so it applies to that address in every directory checked:
+
+```yaml
+policy_exceptions:
+  - rule: ec2-instance
+    resource: aws_instance.bastion
+    ticket: PLAT-123
+```
+
+A caller's own policies go in `policy-directory`, evaluated alongside the starter set (or
+alone with `org-policies: false`). Any package name works, since every namespace is
+evaluated; a policy may import `data.terraform.lib` from the starter set to honour the same
+exceptions file.
+
 ### Inputs
 
 | Input | Default | Meaning |
@@ -3319,6 +3367,12 @@ group per caller workflow and ref that cancels superseded runs.
 | `registry-modules` | `git` | `git`, `checkout` or `none`: how registry module sources are installed. |
 | `mirror-private-providers` | `true` | Mirror `terraform.webbpulse.com` providers from their GitHub releases. |
 | `allowlist` | `.github/terraform-lint.toml` | TOML allowlist of tflint disables. A missing file means none. Since 3.49.0. |
+| `policy-checks` | `false` | Run the `policy` gate: conftest over every directory's `.tf` files. See [Policy checks](#policy-checks). Since 3.90.0. |
+| `org-policies` | `true` | With `policy-checks`, evaluate the org starter set in `policies/terraform`. |
+| `policy-directory` | `""` | With `policy-checks`, a directory of the caller's own Rego policies, evaluated alongside the starter set. |
+| `policy-exceptions` | `.github/terraform-policy-exceptions.yaml` | With `policy-checks`, the YAML file of per-resource exceptions. A missing file means none. |
+| `conftest-version` | `0.71.1` | conftest release to install. Change `conftest-checksums` with it. |
+| `conftest-checksums` | the 0.71.1 Linux x86_64 and arm64 archive SHA-256s | Newline separated checksums the conftest archive must match. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 ### The caller
@@ -3339,6 +3393,14 @@ A module repository:
       working-directories: examples/*
       module-directories: modules/*
       registry-modules: checkout
+```
+
+With the policy gate:
+
+```yaml
+    with:
+      working-directories: terraform
+      policy-checks: true
 ```
 
 Add `terraform-lint` to the `needs:` of the repository's `all-checks-passed` job, and

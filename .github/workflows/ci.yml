@@ -93,6 +93,71 @@ jobs:
             exit 1
           fi
 
+  terraform-policy-clean:
+    name: Terraform policy checks on a clean fixture
+    uses: ./.github/workflows/terraform-lint.yml
+    with:
+      working-directories: tests/fixtures/terraform-lint/clean
+      policy-checks: true
+      policy-directory: tests/fixtures/terraform-policy/policies
+      policy-exceptions: tests/fixtures/terraform-policy/exceptions.yaml
+
+  terraform-policy-rules:
+    name: The starter policies fail each rule and honour exceptions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install conftest
+        env:
+          CONFTEST_VERSION: "0.71.1"
+          CONFTEST_SHA256: "c3f6b2a753bd56e377a1e51a95ae3e057f926f2e9139f7d5b5dfbbaf810f7985"
+        run: |
+          set -euo pipefail
+          archive="conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz"
+          directory="${RUNNER_TEMP}/conftest"
+          mkdir -p "$directory"
+          curl -fsSL --retry 3 -o "${directory}/${archive}" \
+            "https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/${archive}"
+          echo "${CONFTEST_SHA256}  ${directory}/${archive}" | sha256sum --check --strict
+          tar -xzf "${directory}/${archive}" -C "$directory" conftest
+          echo "$directory" >> "$GITHUB_PATH"
+
+      - name: Run the policy unit tests
+        run: |
+          set -euo pipefail
+          conftest verify --no-color --policy policies/terraform
+          conftest verify --no-color --policy policies/terraform-exceptions
+
+      - name: Require a named failure for every starter rule
+        run: |
+          set -euo pipefail
+          status=0
+          output="$(conftest test --no-color --parser hcl2 --all-namespaces --policy policies/terraform tests/fixtures/terraform-policy/violations/main.tf)" || status=$?
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::The violations fixture passed the starter policies."
+            exit 1
+          fi
+          for rule in s3-public-acl iam-wildcard-action ec2-instance variable-type-description; do
+            if ! grep -q -- "- ${rule}: " <<< "$output"; then
+              echo "::error::The starter policies did not report $rule on the violations fixture."
+              exit 1
+            fi
+          done
+
+      - name: Require the exceptions file to allow every violation
+        run: |
+          set -euo pipefail
+          conftest test --no-color --parser yaml --policy policies/terraform-exceptions \
+            --namespace terraform.policy_exceptions tests/fixtures/terraform-policy/exceptions.yaml
+          conftest test --no-color --parser hcl2 --all-namespaces --policy policies/terraform \
+            --data tests/fixtures/terraform-policy/exceptions.yaml tests/fixtures/terraform-policy/violations/main.tf
+
   terraform-lint-rules:
     name: The tflint preset enforces ${{ matrix.rule }}
     runs-on: ubuntu-latest
@@ -233,7 +298,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, semgrep-gate, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, action-tests]
     if: always()
     steps:
       - name: Check out the repository
