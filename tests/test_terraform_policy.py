@@ -166,6 +166,20 @@ def test_failed_gates_output_includes_the_policy_gate() -> None:
     }
 
 
+def test_calls_with_different_inputs_do_not_share_a_concurrency_group() -> None:
+    """Two calls from one caller workflow, with and without policy checks, both run."""
+    concurrency = load("terraform-lint.yml")["concurrency"]
+    assert isinstance(concurrency, dict)
+    group = str(concurrency["group"])
+    for part in (
+        "github.workflow",
+        "github.ref",
+        "inputs.working-directories",
+        "inputs.policy-checks",
+    ):
+        assert part in group
+
+
 @pytest.mark.parametrize("rule", STARTER_RULES)
 def test_every_starter_rule_has_a_policy_and_unit_tests(rule: str) -> None:
     """Each rule has a Rego file naming it and a _test.rego beside it."""

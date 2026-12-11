@@ -3302,11 +3302,13 @@ Since 3.45.0 the job survives a registry.terraform.io outage (PLAT-343):
   provider source or a missing provider, fails on the first attempt.
 
 The workflow has `permissions: contents: read`, a 20 minute timeout, and a `concurrency`
-group per caller workflow and ref that cancels superseded runs.
+group per caller workflow, ref, `working-directories` and `policy-checks` that cancels
+superseded runs, so two calls from one workflow with different inputs do not cancel each
+other.
 
 ### Policy checks
 
-Since 3.90.0 (PLAT-260), `policy-checks: true` adds a `policy` gate after the lint gates:
+Since 3.91.0 (PLAT-260), `policy-checks: true` adds a `policy` gate after the lint gates:
 [conftest](https://www.conftest.dev) evaluates Rego policies over every directory's `.tf`
 files, parsed as HCL by conftest's `hcl2` parser. It is off by default, so no caller changes.
 
@@ -3367,7 +3369,7 @@ exceptions file.
 | `registry-modules` | `git` | `git`, `checkout` or `none`: how registry module sources are installed. |
 | `mirror-private-providers` | `true` | Mirror `terraform.webbpulse.com` providers from their GitHub releases. |
 | `allowlist` | `.github/terraform-lint.toml` | TOML allowlist of tflint disables. A missing file means none. Since 3.49.0. |
-| `policy-checks` | `false` | Run the `policy` gate: conftest over every directory's `.tf` files. See [Policy checks](#policy-checks). Since 3.90.0. |
+| `policy-checks` | `false` | Run the `policy` gate: conftest over every directory's `.tf` files. See [Policy checks](#policy-checks). Since 3.91.0. |
 | `org-policies` | `true` | With `policy-checks`, evaluate the org starter set in `policies/terraform`. |
 | `policy-directory` | `""` | With `policy-checks`, a directory of the caller's own Rego policies, evaluated alongside the starter set. |
 | `policy-exceptions` | `.github/terraform-policy-exceptions.yaml` | With `policy-checks`, the YAML file of per-resource exceptions. A missing file means none. |

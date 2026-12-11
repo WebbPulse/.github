@@ -153,7 +153,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ format('terraform-lint-{0}-{1}', github.workflow, github.ref) }}
+  group: ${{ format('terraform-lint-{0}-{1}-{2}-{3}', github.workflow, github.ref, inputs.working-directories, inputs.policy-checks) }}
   cancel-in-progress: true
 
 jobs:
