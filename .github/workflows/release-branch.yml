@@ -73,6 +73,13 @@ on:
         type: boolean
         required: false
         default: false
+      notes:
+        description: >-
+          Markdown appended to the pull request body, such as auto-release.yml's promotion
+          notes. Empty adds nothing.
+        type: string
+        required: false
+        default: ""
     secrets:
       RELEASE_APP_PRIVATE_KEY:
         description: >-
@@ -281,6 +288,7 @@ jobs:
           PRODUCTION_BRANCH: ${{ inputs.production-branch }}
           CHECK_NAME: ${{ inputs.check-name }}
           INPUT_TITLE: ${{ inputs.title }}
+          INPUT_NOTES: ${{ inputs.notes }}
           RUN_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
         run: |
           set -euo pipefail
@@ -316,6 +324,10 @@ jobs:
             if [ "$LISTED" -lt "$AHEAD" ]; then
               echo ""
               echo "Only the oldest ${LISTED} are listed; the compare API returns at most that many."
+            fi
+            if [ -n "${INPUT_NOTES:-}" ]; then
+              echo ""
+              printf '%s\n' "$INPUT_NOTES"
             fi
           } > "${WORK}/body.md"
 

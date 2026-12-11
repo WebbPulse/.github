@@ -1,14 +1,27 @@
-"""Decide which product repositories get an automatic release pull request today.
+"""Promote each product's last known good staging commit and merge opted-in releases.
 
-For each repository in the config, a release is due when `staging` carries commits that
-`main` lacks, the oldest of them is older than the threshold (12 hours by default), no
-release pull request into `main` is already open, and one of the newest staging commits
-has a passing `e2e (staging)` check run from GitHub Actions. The newest such commit is the
-one released, under the title `<tracking issue>: Release <YYYY-MM-DD>`.
+The planner (`--stage plan`) judges every repository in the config. It walks the staging
+commits `main` lacks, newest first, and promotes the newest one that is last known good:
+`all-checks-passed` and `e2e (staging)` passed on it, and the plane's apply of the
+product's staging workspace on it did not fail. Commits newer than that one are left
+behind with the reason each one is not good yet, and roll into a later night. When no
+unreleased commit is good, or the open release already pins the chosen commit, nothing
+happens. A due release is written as a JSON matrix to `GITHUB_OUTPUT` for
+auto-release.yml, which hands it to release-branch.yml, with a pull request body that
+lists the promoted commit, the pull requests and tickets it carries and the commits left
+behind.
 
-The script only reads. It writes the due releases as a JSON matrix to `GITHUB_OUTPUT`
-for auto-release.yml, which hands each one to release-branch.yml in live mode, and a
-table of every repository's outcome to the job summary.
+The merger (`--stage merge`) runs for each repository whose config sets `auto_merge`. It
+puts a pending `release-freeze` status on the staging head, judges the open release pull
+request's gates (both checks green on the head, a merge state that is not blocked, and a
+production plan with no destroy or replace unless a pull request in the batch carries
+`allow-destroy`), and merges it as a merge commit when every gate holds. After a merge it
+asserts the rule suite for the merge commit passed with no bypass and that `main` gained
+nothing but the merge commit. A failing gate is commented on the pull request, which stays
+open. The freeze lifts when the stage ends.
+
+`--stage prepare` resolves the mode and lists the opted-in repositories for the merge
+matrix without calling the API.
 """
 
 from __future__ import annotations
@@ -17,36 +30,52 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
 
 API_URL = "https://api.github.com"
 STAGING_BRANCH = "staging"
 PRODUCTION_BRANCH = "main"
-CHECK_NAME = "e2e (staging)"
+ALL_CHECKS = "all-checks-passed"
+E2E_CHECK = "e2e (staging)"
 CHECK_APP = "github-actions"
+PLANE_APP = "webbpulse-terraform"
+PLANE_CHECK = "webbpulse-terraform"
+FREEZE_CONTEXT = "release-freeze"
+ALLOW_DESTROY_LABEL = "allow-destroy"
+GATE_MARKER = "<!-- auto-release-gates -->"
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISSUE_PATTERN = re.compile(r"^([A-Z][A-Z0-9]*)-[1-9][0-9]*$")
+WORKSPACE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+TICKET_PATTERN = re.compile(r"\b([A-Z][A-Z0-9]+-[1-9][0-9]*)\b")
+PULL_PATTERN = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
+DESTROY_PATTERN = re.compile(r"\b([0-9]+) to destroy\b")
 MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
+WORKFLOWS_PREFIX = ".github/workflows/"
+COMPARE_FILE_LIMIT = 300
+MERGE_PARENTS = 2
 
 Outcome = Literal[
     "due",
     "up-to-date",
-    "not-due",
     "release-open",
     "no-green-commit",
     "rate-limited",
     "error",
 ]
+MergeOutcome = Literal["no-release", "merged", "would-merge", "held", "error"]
 Mode = Literal["dry-run", "live"]
+Stage = Literal["prepare", "plan", "merge"]
+StatusState = Literal["pending", "success", "error"]
 
 JsonValue = object
 
@@ -76,6 +105,10 @@ class ApiError(Exception):
         self.rate_limited = rate_limited
 
 
+class ReleaseInvariantError(Exception):
+    """A merged release broke an invariant: a bypassed rule suite or a diverged main."""
+
+
 class GitHub(Protocol):
     """The read-only slice of the GitHub REST API the planner needs."""
 
@@ -90,6 +123,77 @@ class GitHub(Protocol):
 
         Raises:
             ApiError: When the request does not succeed.
+        """
+        ...
+
+
+class GitHubWriter(GitHub, Protocol):
+    """The slice of the GitHub REST API the merger needs, reads and writes."""
+
+    def post(self, path: str, body: dict[str, object]) -> JsonValue:
+        """Create something at one API path.
+
+        Args:
+            path: The path after the API root.
+            body: The JSON body.
+
+        Returns:
+            The decoded JSON response.
+
+        Raises:
+            ApiError: When the request does not succeed.
+        """
+        ...
+
+    def patch(self, path: str, body: dict[str, object]) -> JsonValue:
+        """Update something at one API path.
+
+        Args:
+            path: The path after the API root.
+            body: The JSON body.
+
+        Returns:
+            The decoded JSON response.
+
+        Raises:
+            ApiError: When the request does not succeed.
+        """
+        ...
+
+
+class Merger(Protocol):
+    """Merges one pull request as a merge commit."""
+
+    def merge(self, repository: str, number: int, head_sha: str) -> None:
+        """Merge the pull request, only while its head is still the judged commit.
+
+        Args:
+            repository: The repository as owner/name.
+            number: The pull request number.
+            head_sha: The head commit the gates were judged on.
+
+        Raises:
+            ApiError: When the merge does not succeed.
+        """
+        ...
+
+
+class ApplyLookup(Protocol):
+    """Finds whether a staging workspace's apply of one commit succeeded."""
+
+    def staging_apply_problem(self, repository: str, workspace: str, sha: str) -> str | None:
+        """Explain why the apply of a commit is not known good.
+
+        Args:
+            repository: The repository as owner/name.
+            workspace: The staging workspace on the WebbPulse Terraform plane.
+            sha: The staging commit.
+
+        Returns:
+            None when the apply succeeded or the commit needed none, otherwise the reason.
+
+        Raises:
+            ApiError: When the lookup fails.
         """
         ...
 
@@ -122,42 +226,171 @@ class RestClient:
         Raises:
             ApiError: When the request does not succeed.
         """
+        return self._send("GET", path, None)
+
+    def post(self, path: str, body: dict[str, object]) -> JsonValue:
+        """Create something at one API path.
+
+        Args:
+            path: The path after the API root.
+            body: The JSON body.
+
+        Returns:
+            The decoded JSON response.
+
+        Raises:
+            ApiError: When the request does not succeed.
+        """
+        return self._send("POST", path, body)
+
+    def patch(self, path: str, body: dict[str, object]) -> JsonValue:
+        """Update something at one API path.
+
+        Args:
+            path: The path after the API root.
+            body: The JSON body.
+
+        Returns:
+            The decoded JSON response.
+
+        Raises:
+            ApiError: When the request does not succeed.
+        """
+        return self._send("PATCH", path, body)
+
+    def _send(self, method: str, path: str, body: dict[str, object] | None) -> JsonValue:
+        """Send one request.
+
+        Args:
+            method: The HTTP method.
+            path: The path after the API root, with its query string.
+            body: The JSON body, or None.
+
+        Returns:
+            The decoded JSON body, or None for an empty one.
+
+        Raises:
+            ApiError: When the request does not succeed.
+        """
+        data = None if body is None else json.dumps(body).encode("utf-8")
         request = urllib.request.Request(  # noqa: S310
             f"{self._base_url}/{path}",
+            data=data,
+            method=method,
             headers={
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {self._token}",
                 "X-GitHub-Api-Version": "2022-11-28",
                 "User-Agent": "webbpulse-auto-release",
+                "Content-Type": "application/json",
             },
         )
         try:
             with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
-                return cast("JsonValue", json.load(response))
+                raw = response.read()
         except urllib.error.HTTPError as error:
             remaining = error.headers.get("x-ratelimit-remaining")
             limited = error.code == HTTP_TOO_MANY_REQUESTS or (
                 error.code == HTTP_FORBIDDEN and remaining == "0"
             )
-            message = f"GET {path} returned HTTP {error.code}"
+            message = f"{method} {path} returned HTTP {error.code}"
             raise ApiError(message, status=error.code, rate_limited=limited) from error
         except urllib.error.URLError as error:
-            message = f"GET {path} failed: {error.reason}"
+            message = f"{method} {path} failed: {error.reason}"
             raise ApiError(message, status=0, rate_limited=False) from error
+        return cast("JsonValue", json.loads(raw)) if raw else None
+
+
+class GhMerger:
+    """Merges through the gh CLI, authenticated by GH_TOKEN in the environment."""
+
+    def merge(self, repository: str, number: int, head_sha: str) -> None:
+        """Merge as a merge commit, never a squash, never deleting the branch.
+
+        Args:
+            repository: The repository as owner/name.
+            number: The pull request number.
+            head_sha: The head commit the gates were judged on; the merge is refused if
+                the head has moved.
+
+        Raises:
+            ApiError: When gh exits non-zero.
+        """
+        command = [
+            "gh",
+            "pr",
+            "merge",
+            str(number),
+            "--repo",
+            repository,
+            "--merge",
+            "--match-head-commit",
+            head_sha,
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)  # noqa: S603
+        if result.returncode != 0:
+            message = f"gh pr merge {number} failed: {result.stderr.strip()}"
+            raise ApiError(message, status=0, rate_limited=False)
+
+
+class PlaneCheckRuns:
+    """Reads a staging apply from the check runs the WebbPulse Terraform plane publishes.
+
+    The plane reports every push run as a `webbpulse-terraform/<workspace>` check run on
+    the pushed commit and sums them in a `webbpulse-terraform` check run, the same signal
+    e2e.yml waits on. It needs no plane credential, only read access to the repository.
+    """
+
+    def __init__(self, api: GitHub) -> None:
+        """Keep the client.
+
+        Args:
+            api: The GitHub client.
+        """
+        self._api = api
+
+    def staging_apply_problem(self, repository: str, workspace: str, sha: str) -> str | None:
+        """Explain why the plane's apply of a commit is not known good.
+
+        Args:
+            repository: The repository as owner/name.
+            workspace: The staging workspace on the plane.
+            sha: The staging commit.
+
+        Returns:
+            None when the apply succeeded or the commit triggered none, otherwise the reason.
+        """
+        if newest_run(self._api, repository, sha, PLANE_CHECK, PLANE_APP) is None:
+            return f"the plane has not reported on it yet (no `{PLANE_CHECK}` check run)"
+        run = newest_run(self._api, repository, sha, f"{PLANE_CHECK}/{workspace}", PLANE_APP)
+        if run is None:
+            return None
+        state = run_state(run)
+        if state in {"success", "neutral"}:
+            return None
+        title = str(_nested(run, "output", "title") or "")
+        suffix = f" ({title})" if title else ""
+        return f"the `{workspace}` apply is {state}{suffix}"
 
 
 class Target(TypedDict):
-    """One product repository and the ticket its release pull requests reference.
+    """One product repository and how it is released.
 
     Attributes:
         repository: The repository as owner/name.
         team: The Standupless team key that owns it.
         tracking_issue: The standing release-tracking issue key, such as STUP-960.
+        auto_merge: Whether the merger may merge its release pull requests.
+        staging_workspace: The plane workspace whose apply a good commit needs, if any.
+        production_workspace: The plane workspace whose plan gates the merge, if any.
     """
 
     repository: str
     team: str
     tracking_issue: str
+    auto_merge: bool
+    staging_workspace: str | None
+    production_workspace: str | None
 
 
 class MatrixEntry(TypedDict):
@@ -167,11 +400,27 @@ class MatrixEntry(TypedDict):
         repository: The repository as owner/name.
         sha: The staging commit to release.
         title: The pull request title.
+        supersede: Whether to replace an open release of an older commit.
+        notes: Markdown appended to the pull request body.
     """
 
     repository: str
     sha: str
     title: str
+    supersede: bool
+    notes: str
+
+
+class MergeEntry(TypedDict):
+    """One opted-in repository for the merge matrix.
+
+    Attributes:
+        repository: The repository as owner/name.
+        name: The repository name alone, for scoping the App token.
+    """
+
+    repository: str
+    name: str
 
 
 @dataclass(frozen=True)
@@ -179,12 +428,34 @@ class Settings:
     """How the planner judges a repository.
 
     Attributes:
-        threshold: How long the oldest unreleased commit must have waited.
-        search_depth: How many newest staging commits to search for a green one.
+        search_depth: How many newest staging commits to search for a good one.
     """
 
-    threshold: timedelta
     search_depth: int
+
+
+@dataclass(frozen=True)
+class CommitVerdict:
+    """Whether one staging commit is known good, and why not.
+
+    Attributes:
+        sha: The commit.
+        subject: The first line of its message.
+        reasons: Why it is not good; empty when it is.
+    """
+
+    sha: str
+    subject: str
+    reasons: tuple[str, ...]
+
+    @property
+    def good(self) -> bool:
+        """Whether every check and the apply passed.
+
+        Returns:
+            True when no reason holds it back.
+        """
+        return not self.reasons
 
 
 @dataclass(frozen=True)
@@ -197,6 +468,9 @@ class Decision:
         detail: A sentence explaining it.
         sha: The commit to release, when the release is due.
         title: The pull request title, when the release is due.
+        supersede: Whether an open release of an older commit is replaced.
+        notes: The Markdown the pull request body carries.
+        left_behind: Unreleased commits newer than the promoted one, newest first.
     """
 
     repository: str
@@ -204,6 +478,43 @@ class Decision:
     detail: str
     sha: str | None = None
     title: str | None = None
+    supersede: bool = False
+    notes: str = ""
+    left_behind: tuple[CommitVerdict, ...] = ()
+
+
+@dataclass(frozen=True)
+class Gate:
+    """One merge gate's result.
+
+    Attributes:
+        name: The gate.
+        passed: Whether it holds.
+        detail: A sentence explaining it.
+    """
+
+    name: str
+    passed: bool
+    detail: str
+
+
+@dataclass(frozen=True)
+class MergeReport:
+    """What the merger did for one repository.
+
+    Attributes:
+        repository: The repository as owner/name.
+        outcome: What happened.
+        detail: A sentence explaining it.
+        number: The release pull request, when one was judged.
+        gates: Every gate judged.
+    """
+
+    repository: str
+    outcome: MergeOutcome
+    detail: str
+    number: int | None = None
+    gates: tuple[Gate, ...] = field(default_factory=tuple)
 
 
 def load_targets(path: Path) -> list[Target]:
@@ -239,6 +550,30 @@ def load_targets(path: Path) -> list[Target]:
     return targets
 
 
+def _workspace(fields: dict[str, object], key: str, repository: str, path: Path) -> str | None:
+    """Validate an optional workspace field.
+
+    Args:
+        fields: The config entry.
+        key: The field name.
+        repository: The entry's repository, for error messages.
+        path: The config file, for error messages.
+
+    Returns:
+        The workspace name, or None when absent.
+
+    Raises:
+        ConfigError: When the field is not a workspace name.
+    """
+    value = fields.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not WORKSPACE_PATTERN.fullmatch(value):
+        message = f"{path}: {repository} {key} must be a workspace name, got {value!r}."
+        raise ConfigError(message)
+    return value
+
+
 def _target(entry: object, path: Path) -> Target:
     """Validate one config entry.
 
@@ -271,7 +606,18 @@ def _target(entry: object, path: Path) -> Target:
     if match is None or match.group(1) != team:
         message = f"{path}: {repository} tracking_issue {issue!r} must be a {team}-N key."
         raise ConfigError(message)
-    return Target(repository=repository, team=team, tracking_issue=issue)
+    auto_merge = fields.get("auto_merge", False)
+    if not isinstance(auto_merge, bool):
+        message = f"{path}: {repository} auto_merge must be true or false."
+        raise ConfigError(message)
+    return Target(
+        repository=repository,
+        team=team,
+        tracking_issue=issue,
+        auto_merge=auto_merge,
+        staging_workspace=_workspace(fields, "staging_workspace", repository, path),
+        production_workspace=_workspace(fields, "production_workspace", repository, path),
+    )
 
 
 def select_targets(targets: list[Target], only: str) -> list[Target]:
@@ -304,30 +650,26 @@ def select_targets(targets: list[Target], only: str) -> list[Target]:
     return [target for target in targets if target in selected]
 
 
-def settings_from(threshold_hours: float, search_depth: int) -> Settings:
-    """Validate the threshold and search depth.
+def settings_from(search_depth: int) -> Settings:
+    """Validate the search depth.
 
     Args:
-        threshold_hours: How many hours the oldest unreleased commit must have waited.
         search_depth: How many newest staging commits to search, 1 to 100.
 
     Returns:
         The settings.
 
     Raises:
-        ConfigError: When either is out of range.
+        ConfigError: When it is out of range.
     """
     if not 1 <= search_depth <= MAX_SEARCH_DEPTH:
         message = f"--search-depth must be 1 to {MAX_SEARCH_DEPTH}, got {search_depth}."
         raise ConfigError(message)
-    if threshold_hours < 0:
-        message = f"--threshold-hours must not be negative, got {threshold_hours}."
-        raise ConfigError(message)
-    return Settings(timedelta(hours=threshold_hours), search_depth)
+    return Settings(search_depth)
 
 
 def resolve_mode(event: str, dry_run_input: str, *, has_client_id: bool) -> Mode:
-    """Decide whether this run opens pull requests or only lists them.
+    """Decide whether this run opens and merges pull requests or only lists them.
 
     A dispatch is a dry run unless its dry-run input is false. A schedule runs live
     once the release App's client id is configured, and as a dry run until then.
@@ -355,30 +697,6 @@ def resolve_mode(event: str, dry_run_input: str, *, has_client_id: bool) -> Mode
             raise ConfigError(message)
         return "live"
     return "live" if has_client_id else "dry-run"
-
-
-def _parse_time(value: str) -> datetime:
-    """Parse a GitHub timestamp.
-
-    Args:
-        value: An ISO 8601 timestamp such as 2026-12-09T10:00:00Z.
-
-    Returns:
-        The aware datetime.
-    """
-    return datetime.fromisoformat(value)
-
-
-def _hours(delta: timedelta) -> str:
-    """Format a duration in hours.
-
-    Args:
-        delta: The duration.
-
-    Returns:
-        The hours to one decimal place, such as `17.5h`.
-    """
-    return f"{delta.total_seconds() / 3600:.1f}h"
 
 
 def _as_dict(value: JsonValue, what: str) -> dict[str, object]:
@@ -436,37 +754,6 @@ def _nested(value: object, *keys: str) -> object:
     return value
 
 
-def check_state(api: GitHub, repository: str, sha: str) -> str:
-    """Return the state of the newest e2e (staging) run from GitHub Actions on a commit.
-
-    Args:
-        api: The GitHub client.
-        repository: The repository as owner/name.
-        sha: The commit.
-
-    Returns:
-        The conclusion of a completed run, the status of a running one, or `missing`.
-    """
-    name = urllib.parse.quote(CHECK_NAME, safe="")
-    body = _as_dict(
-        api.get(
-            f"repos/{repository}/commits/{sha}/check-runs?check_name={name}&filter=all&per_page=100"
-        ),
-        "check-runs",
-    )
-    runs = [
-        run
-        for run in _as_list(body.get("check_runs", []), "check-runs")
-        if _nested(run, "app", "slug") == CHECK_APP
-    ]
-    if not runs:
-        return "missing"
-    newest = max(runs, key=lambda run: (str(run.get("started_at") or ""), _int(run.get("id"))))
-    if newest.get("status") == "completed":
-        return str(newest.get("conclusion") or "missing")
-    return str(newest.get("status") or "missing")
-
-
 def _int(value: object) -> int:
     """Read an integer field, 0 when absent.
 
@@ -479,18 +766,286 @@ def _int(value: object) -> int:
     return value if isinstance(value, int) else 0
 
 
-def plan_repository(api: GitHub, target: Target, now: datetime, settings: Settings) -> Decision:
-    """Decide whether one repository gets a release pull request.
+def _subject(commit: dict[str, object]) -> str:
+    """Read the first line of a listed commit's message.
+
+    Args:
+        commit: A commit as the commits or compare API lists it.
+
+    Returns:
+        The subject, empty when absent.
+    """
+    message = _nested(commit, "commit", "message")
+    return message.split("\n", 1)[0] if isinstance(message, str) else ""
+
+
+def newest_run(
+    api: GitHub, repository: str, sha: str, name: str, app: str
+) -> dict[str, object] | None:
+    """Return the newest check run of a name from one app on a commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The commit.
+        name: The check run name.
+        app: The slug of the app whose runs count.
+
+    Returns:
+        The newest run, or None when there is none.
+    """
+    encoded = urllib.parse.quote(name, safe="")
+    body = _as_dict(
+        api.get(
+            f"repos/{repository}/commits/{sha}/check-runs"
+            f"?check_name={encoded}&filter=all&per_page=100"
+        ),
+        "check-runs",
+    )
+    runs = [
+        run
+        for run in _as_list(body.get("check_runs", []), "check-runs")
+        if _nested(run, "app", "slug") == app
+    ]
+    if not runs:
+        return None
+    return max(runs, key=lambda run: (str(run.get("started_at") or ""), _int(run.get("id"))))
+
+
+def run_state(run: dict[str, object] | None) -> str:
+    """Reduce a check run to one word.
+
+    Args:
+        run: The run, or None.
+
+    Returns:
+        The conclusion of a completed run, the status of a running one, or `missing`.
+    """
+    if run is None:
+        return "missing"
+    if run.get("status") == "completed":
+        return str(run.get("conclusion") or "missing")
+    return str(run.get("status") or "missing")
+
+
+def check_state(api: GitHub, repository: str, sha: str, name: str = E2E_CHECK) -> str:
+    """Return the state of the newest GitHub Actions check run of a name on a commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The commit.
+        name: The check run name.
+
+    Returns:
+        The conclusion of a completed run, the status of a running one, or `missing`.
+    """
+    return run_state(newest_run(api, repository, sha, name, CHECK_APP))
+
+
+def all_checks_state(api: GitHub, repository: str, sha: str) -> str:
+    """Return the all-checks-passed state that vouches for a staging commit.
+
+    CI runs on pull requests, so a squash-merged staging commit carries no
+    all-checks-passed run of its own until a release pull request is opened on it. A run
+    on the commit itself wins; otherwise the run on the head of the pull request that
+    merged it into staging vouches for it, since the staging ruleset required it there.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The staging commit.
+
+    Returns:
+        The state, or `missing` when neither the commit nor its pull request has a run.
+    """
+    state = check_state(api, repository, sha, ALL_CHECKS)
+    if state != "missing":
+        return state
+    pulls = _as_list(api.get(f"repos/{repository}/commits/{sha}/pulls"), "commit pulls")
+    for pull in pulls:
+        head = _nested(pull, "head", "sha")
+        if (
+            _nested(pull, "base", "ref") == STAGING_BRANCH
+            and pull.get("merge_commit_sha") == sha
+            and isinstance(head, str)
+        ):
+            return check_state(api, repository, head, ALL_CHECKS)
+    return "missing"
+
+
+def judge_commit(
+    api: GitHub, target: Target, sha: str, subject: str, applies: ApplyLookup
+) -> CommitVerdict:
+    """Decide whether one staging commit is known good.
+
+    Args:
+        api: The GitHub client.
+        target: The repository.
+        sha: The commit.
+        subject: Its message's first line.
+        applies: Where the staging apply is read.
+
+    Returns:
+        The verdict, with every reason it is not good.
+    """
+    repository = target["repository"]
+    reasons: list[str] = []
+    checks_passed = all_checks_state(api, repository, sha)
+    if checks_passed != "success":
+        reasons.append(f"`{ALL_CHECKS}` is {checks_passed}")
+    e2e = check_state(api, repository, sha, E2E_CHECK)
+    if e2e != "success":
+        reasons.append(f"`{E2E_CHECK}` is {e2e}")
+    workspace = target["staging_workspace"]
+    if workspace is not None:
+        problem = applies.staging_apply_problem(repository, workspace, sha)
+        if problem is not None:
+            reasons.append(problem)
+    return CommitVerdict(sha, subject, tuple(reasons))
+
+
+def _release_pulls(api: GitHub, repository: str) -> list[dict[str, object]]:
+    """List the open release pull requests into main.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+
+    Returns:
+        The open pulls whose head is `staging` or a `release/*` branch of the repository.
+    """
+    pulls = _as_list(
+        api.get(f"repos/{repository}/pulls?state=open&base={PRODUCTION_BRANCH}&per_page=100"),
+        "pulls",
+    )
+    found: list[dict[str, object]] = []
+    for pull in pulls:
+        ref = _nested(pull, "head", "ref")
+        same_repository = _nested(pull, "head", "repo", "full_name") == repository
+        if (
+            same_repository
+            and isinstance(ref, str)
+            and (ref.startswith("release/") or ref == STAGING_BRANCH)
+        ):
+            found.append(pull)
+    return found
+
+
+def pull_numbers(subjects: list[str]) -> list[int]:
+    """Read the squash-merged pull request numbers from commit subjects.
+
+    Args:
+        subjects: Commit subjects such as `STUP-1: Do a thing (#12)`.
+
+    Returns:
+        The numbers in order, without repeats.
+    """
+    numbers: list[int] = []
+    for subject in subjects:
+        match = PULL_PATTERN.search(subject)
+        if match and int(match.group(1)) not in numbers:
+            numbers.append(int(match.group(1)))
+    return numbers
+
+
+def ticket_keys(subjects: list[str]) -> list[str]:
+    """Read the ticket keys from commit subjects.
+
+    Args:
+        subjects: Commit subjects.
+
+    Returns:
+        The keys in order, without repeats.
+    """
+    keys: list[str] = []
+    for subject in subjects:
+        keys.extend(key for key in TICKET_PATTERN.findall(subject) if key not in keys)
+    return keys
+
+
+def release_notes(
+    target: Target, chosen: CommitVerdict, included: list[str], left_behind: list[CommitVerdict]
+) -> str:
+    """Render the pull request body section a promotion adds.
+
+    Args:
+        target: The repository.
+        chosen: The promoted commit.
+        included: The subjects of the commits the release carries, newest first.
+        left_behind: The unreleased commits newer than it, newest first.
+
+    Returns:
+        The Markdown.
+    """
+    workspace = target["staging_workspace"]
+    applied = f", and its `{workspace}` apply succeeded" if workspace else ""
+    lines = [
+        "## Promotion",
+        "",
+        (
+            f"Promotes `{chosen.sha}`, the last known good `{STAGING_BRANCH}` commit: "
+            f"`{ALL_CHECKS}` and `{E2E_CHECK}` passed on it{applied}."
+        ),
+        "",
+        f"## Included pull requests ({len(pull_numbers(included))})",
+        "",
+    ]
+    lines.extend(
+        f"- #{number}" + (f" {subject}" if (subject := _subject_of(number, included)) else "")
+        for number in pull_numbers(included)
+    )
+    keys = ticket_keys(included)
+    lines.extend(["", "## Tickets", "", ", ".join(keys) if keys else "None named.", ""])
+    lines.append(f"## Left behind ({len(left_behind)})")
+    lines.append("")
+    if left_behind:
+        lines.extend(
+            f"- `{verdict.sha[:7]}` {verdict.subject}: {'; '.join(verdict.reasons)}."
+            for verdict in left_behind
+        )
+    else:
+        lines.append(f"Nothing: this is the `{STAGING_BRANCH}` head.")
+    return "\n".join(lines) + "\n"
+
+
+def _subject_of(number: int, subjects: list[str]) -> str:
+    """Find the subject that names a pull request.
+
+    Args:
+        number: The pull request number.
+        subjects: Commit subjects.
+
+    Returns:
+        The subject without its `(#N)` suffix, or empty.
+    """
+    for subject in subjects:
+        match = PULL_PATTERN.search(subject)
+        if match and int(match.group(1)) == number:
+            return subject[: match.start()].rstrip()
+    return ""
+
+
+def plan_repository(
+    api: GitHub,
+    target: Target,
+    now: datetime,
+    settings: Settings,
+    applies: ApplyLookup | None = None,
+) -> Decision:
+    """Decide whether one repository gets a release pull request, and at which commit.
 
     Args:
         api: The GitHub client.
         target: The repository and its tracking issue.
         now: The current time, aware.
-        settings: The threshold and search depth.
+        settings: The search depth.
+        applies: Where staging applies are read; None reads the plane's check runs.
 
     Returns:
         The decision.
     """
+    applies = applies or PlaneCheckRuns(api)
     repository = target["repository"]
     compare = _as_dict(
         api.get(f"repos/{repository}/compare/{PRODUCTION_BRANCH}...{STAGING_BRANCH}"),
@@ -504,73 +1059,89 @@ def plan_repository(api: GitHub, target: Target, now: datetime, settings: Settin
             f"{PRODUCTION_BRANCH} has every {STAGING_BRANCH} commit.",
         )
     unreleased = _as_list(compare.get("commits", []), "compare commits")
-    dates = [
-        _parse_time(date)
-        for commit in unreleased
-        if isinstance(date := _nested(commit, "commit", "committer", "date"), str)
-    ]
-    if dates:
-        waited = now - min(dates)
-        if waited < settings.threshold:
-            return Decision(
-                repository,
-                "not-due",
-                f"{ahead} unreleased commits; the oldest has waited {_hours(waited)}, "
-                f"under {_hours(settings.threshold)}.",
-            )
-        waiting = f"{ahead} unreleased commits; the oldest has waited {_hours(waited)}."
-    else:
-        waiting = f"{ahead} unreleased commits."
-
-    pulls = _as_list(
-        api.get(f"repos/{repository}/pulls?state=open&base={PRODUCTION_BRANCH}&per_page=100"),
-        "pulls",
-    )
-    for pull in pulls:
-        ref = _nested(pull, "head", "ref")
-        same_repository = _nested(pull, "head", "repo", "full_name") == repository
-        if (
-            same_repository
-            and isinstance(ref, str)
-            and (ref.startswith("release/") or ref == STAGING_BRANCH)
-        ):
-            return Decision(
-                repository,
-                "release-open",
-                f"Release pull request #{pull.get('number')} ({ref}) is already open.",
-            )
-
     known = {str(commit.get("sha")) for commit in unreleased}
     complete = len(known) >= ahead
-    candidates = _as_list(
+    pulls = _release_pulls(api, repository)
+    if any(_nested(pull, "head", "ref") == STAGING_BRANCH for pull in pulls):
+        number = next(
+            pull.get("number") for pull in pulls if _nested(pull, "head", "ref") == STAGING_BRANCH
+        )
+        return Decision(
+            repository,
+            "release-open",
+            f"A {STAGING_BRANCH} pull request into {PRODUCTION_BRANCH} (#{number}) is open.",
+        )
+
+    listed = _as_list(
         api.get(
             f"repos/{repository}/commits?sha={STAGING_BRANCH}&per_page={settings.search_depth}"
         ),
         "commits",
     )
+    candidates = [
+        candidate for candidate in listed if not complete or str(candidate.get("sha")) in known
+    ]
+    left_behind: list[CommitVerdict] = []
+    chosen: CommitVerdict | None = None
     for candidate in candidates:
-        sha = str(candidate.get("sha"))
-        if complete and sha not in known:
+        verdict = judge_commit(api, target, str(candidate.get("sha")), _subject(candidate), applies)
+        if verdict.good:
+            chosen = verdict
             break
-        if check_state(api, repository, sha) == "success":
-            title = f"{target['tracking_issue']}: Release {now.strftime('%Y-%m-%d')}"
-            return Decision(repository, "due", waiting, sha=sha, title=title)
+        left_behind.append(verdict)
+    if chosen is None:
+        return Decision(
+            repository,
+            "no-green-commit",
+            f"{ahead} unreleased commits; none of the newest {len(candidates)} is known good.",
+            left_behind=tuple(left_behind),
+        )
+
+    position = len(left_behind)
+    older = {str(candidate.get("sha")) for candidate in candidates[position + 1 :]}
+    supersede = False
+    for pull in pulls:
+        head = _nested(pull, "head", "sha")
+        if head == chosen.sha or head not in older:
+            return Decision(
+                repository,
+                "release-open",
+                f"Release pull request #{pull.get('number')} already pins "
+                f"{str(head)[:7]}; {chosen.sha[:7]} is the last known good commit.",
+                left_behind=tuple(left_behind),
+            )
+        supersede = True
+
+    included = [_subject(candidate) for candidate in candidates[position:]]
+    title = f"{target['tracking_issue']}: Release {now.strftime('%Y-%m-%d')}"
+    verb = "Supersedes the open release with" if supersede else "Promotes"
     return Decision(
         repository,
-        "no-green-commit",
-        f"{waiting} No unreleased commit among the newest {settings.search_depth} on "
-        f"{STAGING_BRANCH} has a passing {CHECK_NAME}.",
+        "due",
+        f"{verb} {chosen.sha[:7]}: {len(included)} commits, {len(left_behind)} left behind.",
+        sha=chosen.sha,
+        title=title,
+        supersede=supersede,
+        notes=release_notes(target, chosen, included, left_behind),
+        left_behind=tuple(left_behind),
     )
 
 
-def plan(api: GitHub, targets: list[Target], now: datetime, settings: Settings) -> list[Decision]:
+def plan(
+    api: GitHub,
+    targets: list[Target],
+    now: datetime,
+    settings: Settings,
+    applies: ApplyLookup | None = None,
+) -> list[Decision]:
     """Decide every repository, stopping all queries once the rate limit is hit.
 
     Args:
         api: The GitHub client.
         targets: The repositories to judge.
         now: The current time, aware.
-        settings: The threshold and search depth.
+        settings: The search depth.
+        applies: Where staging applies are read; None reads the plane's check runs.
 
     Returns:
         One decision per target, in order.
@@ -588,7 +1159,7 @@ def plan(api: GitHub, targets: list[Target], now: datetime, settings: Settings) 
             )
             continue
         try:
-            decisions.append(plan_repository(api, target, now, settings))
+            decisions.append(plan_repository(api, target, now, settings, applies))
         except ApiError as error:
             limited = error.rate_limited
             outcome: Outcome = "rate-limited" if limited else "error"
@@ -606,9 +1177,31 @@ def matrix(decisions: list[Decision]) -> list[MatrixEntry]:
         One entry per due release.
     """
     return [
-        MatrixEntry(repository=decision.repository, sha=decision.sha, title=decision.title)
+        MatrixEntry(
+            repository=decision.repository,
+            sha=decision.sha,
+            title=decision.title,
+            supersede=decision.supersede,
+            notes=decision.notes,
+        )
         for decision in decisions
         if decision.outcome == "due" and decision.sha and decision.title
+    ]
+
+
+def merge_matrix(targets: list[Target]) -> list[MergeEntry]:
+    """List the opted-in repositories for the merge stage.
+
+    Args:
+        targets: The selected repositories.
+
+    Returns:
+        One entry per repository whose config sets auto_merge.
+    """
+    return [
+        MergeEntry(repository=target["repository"], name=target["repository"].split("/", 1)[1])
+        for target in targets
+        if target["auto_merge"]
     ]
 
 
@@ -633,8 +1226,486 @@ def summary(decisions: list[Decision], mode: Mode) -> str:
         release = ""
         if decision.outcome == "due" and decision.sha:
             release = f"{verb}: `{decision.title}` at `{decision.sha[:7]}`"
-        detail = decision.detail.replace("|", "\\|")
+        detail = decision.detail
+        if decision.left_behind:
+            behind = "; ".join(
+                f"`{verdict.sha[:7]}` {', '.join(verdict.reasons)}"
+                for verdict in decision.left_behind
+            )
+            detail = f"{detail} Left behind: {behind}."
+        detail = detail.replace("|", "\\|")
         lines.append(f"| {decision.repository} | {decision.outcome} | {release} | {detail} |")
+    return "\n".join(lines) + "\n"
+
+
+def checks_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
+    """Require both release checks green on the pull request head.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The pull request head.
+
+    Returns:
+        The gate.
+    """
+    states = {
+        ALL_CHECKS: all_checks_state(api, repository, head_sha),
+        E2E_CHECK: check_state(api, repository, head_sha, E2E_CHECK),
+    }
+    failing = [f"`{name}` is {state}" for name, state in states.items() if state != "success"]
+    if failing:
+        return Gate("checks", passed=False, detail=f"{'; '.join(failing)} on the head.")
+    return Gate("checks", passed=True, detail=f"`{ALL_CHECKS}` and `{E2E_CHECK}` passed.")
+
+
+def merge_state_gate(pull: dict[str, object]) -> Gate:
+    """Require a merge state GitHub would allow.
+
+    Args:
+        pull: The pull request as the single pull request API returns it.
+
+    Returns:
+        The gate.
+    """
+    state = str(pull.get("mergeable_state") or "unknown")
+    if state == "blocked":
+        return Gate(
+            "merge-state",
+            passed=False,
+            detail="GitHub reports it BLOCKED: a ruleset requirement is not met.",
+        )
+    if state == "dirty":
+        return Gate("merge-state", passed=False, detail="It conflicts with main.")
+    if state == "unknown":
+        return Gate(
+            "merge-state", passed=False, detail="GitHub has not computed its merge state yet."
+        )
+    return Gate("merge-state", passed=True, detail=f"The merge state is {state}.")
+
+
+def batch_pulls(api: GitHub, repository: str, head_sha: str) -> list[int]:
+    """List the pull requests a release carries, from its squash-merge subjects.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The release head.
+
+    Returns:
+        The pull request numbers.
+    """
+    compare = _as_dict(
+        api.get(f"repos/{repository}/compare/{PRODUCTION_BRANCH}...{head_sha}"), "compare"
+    )
+    commits = _as_list(compare.get("commits", []), "compare commits")
+    return pull_numbers([_subject(commit) for commit in commits])
+
+
+def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
+    """Refuse a release that changes a workflow, since the release App holds no Workflows.
+
+    SEC-30 keeps the Workflows permission off the release App, so GitHub would reject its
+    merge of such a release. An orchestrator merges those instead.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The release head.
+
+    Returns:
+        The gate: failed when the release diff touches `.github/workflows/`, or is too
+        large for the compare API to list in full.
+    """
+    name = "workflow-changes"
+    compare = _as_dict(
+        api.get(f"repos/{repository}/compare/{PRODUCTION_BRANCH}...{head_sha}"), "compare"
+    )
+    files = _as_list(compare.get("files", []), "compare files")
+    touched = sorted(
+        {
+            str(entry.get(key))
+            for entry in files
+            for key in ("filename", "previous_filename")
+            if str(entry.get(key) or "").startswith(WORKFLOWS_PREFIX)
+        }
+    )
+    if touched:
+        return Gate(
+            name,
+            passed=False,
+            detail=f"It contains workflow changes ({', '.join(touched)}); "
+            "it needs an orchestrator merge.",
+        )
+    if len(files) >= COMPARE_FILE_LIMIT:
+        return Gate(
+            name,
+            passed=False,
+            detail=f"It changes {COMPARE_FILE_LIMIT} or more files, too many to rule out "
+            "workflow changes; it needs an orchestrator merge.",
+        )
+    return Gate(name, passed=True, detail="It changes no workflow.")
+
+
+def _labels(api: GitHub, repository: str, number: int) -> set[str]:
+    """Read one pull request's label names.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        number: The pull request number.
+
+    Returns:
+        The label names.
+    """
+    labels = _as_list(api.get(f"repos/{repository}/issues/{number}/labels?per_page=100"), "labels")
+    return {str(label.get("name")) for label in labels}
+
+
+def production_plan_gate(
+    api: GitHub, repository: str, head_sha: str, workspace: str | None
+) -> Gate:
+    """Require the PLAT-365 production plan to pass with no unlabelled destroy or replace.
+
+    The plane's `webbpulse-terraform` check on the head must have passed. When the
+    production workspace planned on the head, its plan must destroy nothing, which also
+    rules out a replace since Terraform counts one as a destroy and an add, unless a pull
+    request in the batch carries the `allow-destroy` label.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The release head.
+        workspace: The production workspace, or None when the product has none.
+
+    Returns:
+        The gate.
+    """
+    name = "production-plan"
+    aggregate = run_state(newest_run(api, repository, head_sha, PLANE_CHECK, PLANE_APP))
+    if aggregate != "success":
+        return Gate(
+            name,
+            passed=False,
+            detail=f"`{PLANE_CHECK}` is {aggregate} on the head (PLAT-365).",
+        )
+    if workspace is None:
+        return Gate(name, passed=True, detail=f"`{PLANE_CHECK}` passed; no production workspace.")
+    run = newest_run(api, repository, head_sha, f"{PLANE_CHECK}/{workspace}", PLANE_APP)
+    if run is None:
+        return Gate(
+            name,
+            passed=True,
+            detail=f"`{PLANE_CHECK}` passed and `{workspace}` did not plan on the head.",
+        )
+    return _workspace_plan_gate(api, repository, head_sha, workspace, run)
+
+
+def _workspace_plan_gate(
+    api: GitHub, repository: str, head_sha: str, workspace: str, run: dict[str, object]
+) -> Gate:
+    """Judge the production workspace's plan on the release head.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The release head.
+        workspace: The production workspace.
+        run: Its `webbpulse-terraform/<workspace>` check run on the head.
+
+    Returns:
+        The gate: passed when the plan succeeded and destroys nothing, or a pull request
+        in the batch carries `allow-destroy`.
+    """
+    name = "production-plan"
+    state = run_state(run)
+    if state != "success":
+        return Gate(name, passed=False, detail=f"The `{workspace}` plan is {state}.")
+    text = str(_nested(run, "output", "summary") or "")
+    match = DESTROY_PATTERN.search(text)
+    if match is None:
+        return Gate(
+            name,
+            passed=False,
+            detail=f"The `{workspace}` plan summary names no destroy count: {text[:120]!r}.",
+        )
+    destroys = int(match.group(1))
+    if destroys == 0:
+        return Gate(name, passed=True, detail=f"The `{workspace}` plan destroys nothing.")
+    allowed = [
+        number
+        for number in batch_pulls(api, repository, head_sha)
+        if ALLOW_DESTROY_LABEL in _labels(api, repository, number)
+    ]
+    if allowed:
+        names = ", ".join(f"#{number}" for number in allowed)
+        return Gate(
+            name,
+            passed=True,
+            detail=f"The `{workspace}` plan destroys or replaces {destroys}; "
+            f"{names} carries `{ALLOW_DESTROY_LABEL}`.",
+        )
+    return Gate(
+        name,
+        passed=False,
+        detail=f"The `{workspace}` plan destroys or replaces {destroys} and no pull request "
+        f"in the batch carries `{ALLOW_DESTROY_LABEL}`.",
+    )
+
+
+def set_freeze(
+    api: GitHubWriter, repository: str, sha: str, state: StatusState, description: str
+) -> None:
+    """Set the release-freeze commit status on a staging commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The staging head.
+        state: The status state.
+        description: The status description, at most 140 characters.
+    """
+    body: dict[str, object] = {
+        "state": state,
+        "context": FREEZE_CONTEXT,
+        "description": description[:140],
+    }
+    run_url = _run_url()
+    if run_url:
+        body["target_url"] = run_url
+    api.post(f"repos/{repository}/statuses/{sha}", body)
+
+
+def _run_url() -> str:
+    """Build this workflow run's URL from the Actions environment.
+
+    Returns:
+        The URL, or empty outside Actions.
+    """
+    server = os.environ.get("GITHUB_SERVER_URL", "")
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    if server and repository and run_id:
+        return f"{server}/{repository}/actions/runs/{run_id}"
+    return ""
+
+
+def gate_comment(gates: list[Gate]) -> str:
+    """Render the comment that names each failing gate.
+
+    Args:
+        gates: Every gate judged.
+
+    Returns:
+        The comment body.
+    """
+    lines = [
+        GATE_MARKER,
+        "Auto-release left this pull request open: a merge gate is not green.",
+        "",
+        "| Gate | Result | Detail |",
+        "| --- | --- | --- |",
+    ]
+    lines.extend(
+        f"| {gate.name} | {'pass' if gate.passed else 'FAIL'} | {gate.detail.replace('|', '/')} |"
+        for gate in gates
+    )
+    run_url = _run_url()
+    if run_url:
+        lines.extend(["", f"Judged by [this run]({run_url}). The next nightly run tries again."])
+    return "\n".join(lines) + "\n"
+
+
+def upsert_gate_comment(api: GitHubWriter, repository: str, number: int, body: str) -> None:
+    """Post the gate comment, or edit the one an earlier run posted.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        number: The pull request number.
+        body: The comment body, carrying the marker.
+    """
+    comments = _as_list(
+        api.get(f"repos/{repository}/issues/{number}/comments?per_page=100"), "comments"
+    )
+    for comment in comments:
+        text = comment.get("body")
+        if isinstance(text, str) and GATE_MARKER in text:
+            if text != body:
+                api.patch(f"repos/{repository}/issues/comments/{comment.get('id')}", {"body": body})
+            return
+    api.post(f"repos/{repository}/issues/{number}/comments", {"body": body})
+
+
+def rule_suite_handoff(repository: str, merge_sha: str) -> str:
+    """Name the rule suite check the owning orchestrator must make for a merge.
+
+    SEC-30 keeps Administration, which the rule suites API needs, off the release App,
+    so the job cannot read the suite itself. The App is no bypass actor on any ruleset,
+    so its merge cannot be a bypass; the orchestrator confirms the recorded suite.
+
+    Args:
+        repository: The repository as owner/name.
+        merge_sha: The merge commit on main.
+
+    Returns:
+        The sentence the job prints.
+    """
+    return (
+        f"The owning orchestrator must verify the {PRODUCTION_BRANCH} rule suite for "
+        f"{merge_sha} on {repository} passed with no bypass."
+    )
+
+
+def assert_main_follows_staging(
+    api: GitHub, repository: str, merge_sha: str, released_sha: str
+) -> str:
+    """Assert the merge added nothing to main that staging lacks.
+
+    A merge commit can never itself be on staging, so `main` stays an ancestor of
+    `staging` in the sense that matters: the merge commit has exactly two parents, its
+    second parent is the released commit, and that commit is on staging. Everything the
+    release brought into main is then a staging commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        merge_sha: The merge commit on main.
+        released_sha: The staging commit the release merged.
+
+    Returns:
+        A sentence confirming it.
+
+    Raises:
+        ReleaseInvariantError: When the merge is not a two-parent merge of the released
+            commit, or the released commit is not on staging.
+    """
+    merge = _as_dict(api.get(f"repos/{repository}/commits/{merge_sha}"), "commit")
+    parents = _as_list(merge.get("parents", []), "parents")
+    shas = [str(parent.get("sha")) for parent in parents]
+    if len(shas) != MERGE_PARENTS or shas[1] != released_sha:
+        message = (
+            f"{merge_sha} on {repository} is not a merge commit of {released_sha}: its "
+            f"parents are {', '.join(sha[:7] for sha in shas) or 'none'}. A release must "
+            f"merge as a merge commit, never a squash or a rebase."
+        )
+        raise ReleaseInvariantError(message)
+    on_staging = _as_dict(
+        api.get(f"repos/{repository}/compare/{STAGING_BRANCH}...{released_sha}"), "compare"
+    )
+    if on_staging.get("status") not in {"behind", "identical"}:
+        message = (
+            f"{released_sha} is not on {STAGING_BRANCH} of {repository} "
+            f"(compare status {on_staging.get('status')!r}): {PRODUCTION_BRANCH} has diverged."
+        )
+        raise ReleaseInvariantError(message)
+    return (
+        f"{merge_sha[:7]} merges {released_sha[:7]}, which {STAGING_BRANCH} carries, so "
+        f"{PRODUCTION_BRANCH} gained only {STAGING_BRANCH} commits."
+    )
+
+
+def merge_repository(
+    api: GitHubWriter,
+    target: Target,
+    mode: Mode,
+    merger: Merger,
+) -> MergeReport:
+    """Judge and, when every gate holds, merge one repository's open release.
+
+    Args:
+        api: The GitHub client; in live mode it holds the release App token.
+        target: The repository.
+        mode: Dry run judges and writes nothing; live freezes, comments and merges.
+        merger: How the merge is made.
+
+    Returns:
+        The report.
+
+    Raises:
+        ReleaseInvariantError: When a merged release bypassed a ruleset or diverged main.
+    """
+    repository = target["repository"]
+    pulls = [
+        pull
+        for pull in _release_pulls(api, repository)
+        if str(_nested(pull, "head", "ref")).startswith("release/")
+    ]
+    if not pulls:
+        return MergeReport(repository, "no-release", "No release/* pull request is open.")
+    number = _int(min(pulls, key=lambda pull: _int(pull.get("number"))).get("number"))
+    pull = _as_dict(api.get(f"repos/{repository}/pulls/{number}"), "pull")
+    head_sha = str(_nested(pull, "head", "sha"))
+    staging_head = str(
+        _nested(
+            _as_dict(api.get(f"repos/{repository}/branches/{STAGING_BRANCH}"), "branch"),
+            "commit",
+            "sha",
+        )
+    )
+    live = mode == "live"
+    if live:
+        set_freeze(api, repository, staging_head, "pending", f"Validating release #{number}.")
+    try:
+        gates = [
+            checks_gate(api, repository, head_sha),
+            merge_state_gate(pull),
+            production_plan_gate(api, repository, head_sha, target["production_workspace"]),
+            workflow_changes_gate(api, repository, head_sha),
+        ]
+        if not all(gate.passed for gate in gates):
+            if live:
+                upsert_gate_comment(api, repository, number, gate_comment(gates))
+            failing = ", ".join(gate.name for gate in gates if not gate.passed)
+            return MergeReport(
+                repository, "held", f"#{number} held by {failing}.", number, tuple(gates)
+            )
+        if not live:
+            return MergeReport(
+                repository, "would-merge", f"Would merge #{number}.", number, tuple(gates)
+            )
+        merger.merge(repository, number, head_sha)
+        merged = _as_dict(api.get(f"repos/{repository}/pulls/{number}"), "pull")
+        merge_sha = merged.get("merge_commit_sha")
+        if merged.get("merged") is not True or not isinstance(merge_sha, str):
+            message = f"#{number} on {repository} reports no merge commit after the merge."
+            raise ReleaseInvariantError(message)
+        lineage = assert_main_follows_staging(api, repository, merge_sha, head_sha)
+        suite = rule_suite_handoff(repository, merge_sha)
+        return MergeReport(
+            repository,
+            "merged",
+            f"Merged #{number} as {merge_sha[:7]}. {lineage} {suite}",
+            number,
+            tuple(gates),
+        )
+    finally:
+        if live:
+            set_freeze(api, repository, staging_head, "success", "Release validation finished.")
+
+
+def merge_summary(report: MergeReport, mode: Mode) -> str:
+    """Render one merge report as a Markdown job summary.
+
+    Args:
+        report: The report.
+        mode: The run's mode.
+
+    Returns:
+        The summary.
+    """
+    lines = [
+        f"### Auto-merge: {report.repository} ({mode})",
+        "",
+        f"**{report.outcome}**: {report.detail}",
+    ]
+    if report.gates:
+        lines.extend(["", "| Gate | Result | Detail |", "| --- | --- | --- |"])
+        lines.extend(
+            f"| {gate.name} | {'pass' if gate.passed else 'FAIL'} | "
+            f"{gate.detail.replace('|', '/')} |"
+            for gate in report.gates
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -659,31 +1730,30 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     Returns:
         The parsed arguments.
     """
-    parser = argparse.ArgumentParser(description="Plan automatic release pull requests.")
+    parser = argparse.ArgumentParser(description="Plan and merge automatic releases.")
+    parser.add_argument("--stage", choices=["prepare", "plan", "merge"], default="plan")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("repos.json"))
     parser.add_argument("--only", default="", help="Comma separated repositories; empty is all.")
     parser.add_argument("--event", default="schedule")
     parser.add_argument("--dry-run-input", default="")
     parser.add_argument("--has-client-id", default="false")
-    parser.add_argument("--threshold-hours", type=float, default=12.0)
     parser.add_argument("--search-depth", type=int, default=30)
     parser.add_argument("--now", default="", help="ISO 8601 time to judge at; empty is now.")
+    parser.add_argument("--repository", default="", help="The repository the merge stage judges.")
+    parser.add_argument("--mode", choices=["dry-run", "live"], default="dry-run")
     return parser.parse_args(argv)
 
 
-def run(argv: list[str], api: GitHub | None = None) -> int:
-    """Plan the releases and write the matrix, mode and summary.
+def _prepare(args: argparse.Namespace) -> int:
+    """Resolve the mode and the merge matrix, with no API call.
 
     Args:
-        argv: The arguments after the program name.
-        api: The GitHub client; None builds one from GH_TOKEN.
+        args: The parsed arguments.
 
     Returns:
-        0 when every repository was judged, 1 when any could not be or the input was bad.
+        0, or 1 when the input is bad.
     """
-    args = parse_args(argv)
     try:
-        settings = settings_from(args.threshold_hours, args.search_depth)
         mode = resolve_mode(
             args.event, args.dry_run_input, has_client_id=args.has_client_id == "true"
         )
@@ -691,11 +1761,76 @@ def run(argv: list[str], api: GitHub | None = None) -> int:
     except ConfigError as error:
         sys.stdout.write(f"::error::{error}\n")
         return 1
-    if api is None:
-        api = RestClient(os.environ.get("GH_TOKEN", ""))
-    now = _parse_time(args.now) if args.now else datetime.now(UTC)
+    entries = merge_matrix(targets)
+    sys.stdout.write(f"Mode: {mode}. {len(entries)} repositories opted in to auto-merge.\n")
+    _append(
+        os.environ.get("GITHUB_OUTPUT"),
+        f"mode={mode}\nmerge-matrix={json.dumps(entries, separators=(',', ':'))}\n",
+    )
+    return 0
 
-    decisions = plan(api, targets, now, settings)
+
+def _merge(
+    args: argparse.Namespace,
+    api: GitHubWriter | None,
+    merger: Merger | None,
+) -> int:
+    """Run the merge stage for one repository.
+
+    Args:
+        args: The parsed arguments.
+        api: The GitHub client; None builds one from GH_TOKEN.
+        merger: How merges are made; None uses gh.
+
+    Returns:
+        0 when the release merged, would merge, was held or there was none; 1 otherwise.
+    """
+    try:
+        targets = select_targets(load_targets(args.config), args.repository)
+    except ConfigError as error:
+        sys.stdout.write(f"::error::{error}\n")
+        return 1
+    if len(targets) != 1 or not targets[0]["auto_merge"]:
+        sys.stdout.write(f"::error::{args.repository} is not one opted-in repository.\n")
+        return 1
+    mode = cast("Mode", args.mode)
+    client = api or RestClient(os.environ.get("GH_TOKEN", ""))
+    try:
+        report = merge_repository(client, targets[0], mode, merger or GhMerger())
+    except (ApiError, ReleaseInvariantError) as error:
+        report = MergeReport(targets[0]["repository"], "error", str(error))
+    level = "::error::" if report.outcome == "error" else ""
+    sys.stdout.write(f"{level}{report.repository}: {report.outcome}. {report.detail}\n")
+    for gate in report.gates:
+        sys.stdout.write(f"  {gate.name}: {'pass' if gate.passed else 'FAIL'}. {gate.detail}\n")
+    _append(os.environ.get("GITHUB_STEP_SUMMARY"), merge_summary(report, mode))
+    return 1 if report.outcome == "error" else 0
+
+
+def _plan(args: argparse.Namespace, api: GitHub | None, applies: ApplyLookup | None) -> int:
+    """Plan the releases and write the matrix, mode and summary.
+
+    Args:
+        args: The parsed arguments.
+        api: The GitHub client; None builds one from GH_TOKEN.
+        applies: Where staging applies are read; None reads the plane's check runs.
+
+    Returns:
+        0 when every repository was judged, 1 when any could not be or the input was bad.
+    """
+    try:
+        settings = settings_from(args.search_depth)
+        mode = resolve_mode(
+            args.event, args.dry_run_input, has_client_id=args.has_client_id == "true"
+        )
+        targets = select_targets(load_targets(args.config), args.only)
+    except ConfigError as error:
+        sys.stdout.write(f"::error::{error}\n")
+        return 1
+    client = api or RestClient(os.environ.get("GH_TOKEN", ""))
+    now = datetime.fromisoformat(args.now) if args.now else datetime.now(UTC)
+
+    decisions = plan(client, targets, now, settings, applies)
     releases = matrix(decisions)
     for decision in decisions:
         level = "::error::" if decision.outcome in {"error", "rate-limited"} else ""
@@ -703,6 +1838,8 @@ def run(argv: list[str], api: GitHub | None = None) -> int:
         sys.stdout.write(
             f"{level}{decision.repository}: {decision.outcome}{sha}. {decision.detail}\n"
         )
+        for verdict in decision.left_behind:
+            sys.stdout.write(f"  left behind {verdict.sha[:7]}: {'; '.join(verdict.reasons)}\n")
     sys.stdout.write(f"Mode: {mode}. {len(releases)} release pull requests due.\n")
 
     _append(
@@ -711,6 +1848,33 @@ def run(argv: list[str], api: GitHub | None = None) -> int:
     )
     _append(os.environ.get("GITHUB_STEP_SUMMARY"), summary(decisions, mode))
     return 1 if any(d.outcome in {"error", "rate-limited"} for d in decisions) else 0
+
+
+def run(
+    argv: list[str],
+    api: GitHubWriter | None = None,
+    *,
+    applies: ApplyLookup | None = None,
+    merger: Merger | None = None,
+) -> int:
+    """Run one stage.
+
+    Args:
+        argv: The arguments after the program name.
+        api: The GitHub client; None builds one from GH_TOKEN.
+        applies: Where staging applies are read; None reads the plane's check runs.
+        merger: How merges are made; None uses gh.
+
+    Returns:
+        The process exit code.
+    """
+    args = parse_args(argv)
+    stage = cast("Stage", args.stage)
+    if stage == "prepare":
+        return _prepare(args)
+    if stage == "merge":
+        return _merge(args, api, merger)
+    return _plan(args, api, applies)
 
 
 if __name__ == "__main__":

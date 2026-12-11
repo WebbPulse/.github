@@ -2,13 +2,14 @@ name: Auto release
 
 on:
   schedule:
-    - cron: "23 15 * * *"
+    - cron: "23 10 * * *"
   workflow_dispatch:
     inputs:
       dry-run:
         description: >-
-          List the repositories that would get a release pull request and open none. Off,
-          the run opens them through release-branch.yml, which needs the release App.
+          Judge every repository and report what would be merged and opened, changing
+          nothing. Off, the run merges opted-in releases whose gates pass and opens release
+          pull requests through release-branch.yml, which needs the release App.
         type: boolean
         required: false
         default: true
@@ -28,10 +29,99 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Resolve the mode
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.prepare.outputs.mode }}
+      merge-matrix: ${{ steps.prepare.outputs.merge-matrix }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: List the repositories opted in to auto-merge
+        id: prepare
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || '' }}
+          ONLY: ${{ inputs.repositories }}
+          HAS_CLIENT_ID: ${{ vars.RELEASE_APP_CLIENT_ID != '' }}
+        run: |
+          set -euo pipefail
+          python -I tools/auto-release/auto_release.py \
+            --stage prepare \
+            --event "$EVENT" \
+            --dry-run-input "$DRY_RUN" \
+            --has-client-id "$HAS_CLIENT_ID" \
+            --only "$ONLY"
+
+  merge:
+    name: Merge ${{ matrix.repository }}
+    needs: prepare
+    if: ${{ needs.prepare.outputs.merge-matrix != '[]' && needs.prepare.outputs.merge-matrix != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ needs.prepare.outputs.mode == 'live' && 'release' || '' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.merge-matrix) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Mint the release App token
+        id: token
+        if: needs.prepare.outputs.mode == 'live'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ matrix.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+
+      - name: Judge and merge the open release
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token || github.token }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+          REPOSITORY: ${{ matrix.repository }}
+        run: |
+          set -euo pipefail
+          python -I tools/auto-release/auto_release.py \
+            --stage merge \
+            --mode "$MODE" \
+            --repository "$REPOSITORY"
+
   plan:
     name: Plan the releases
+    needs: [prepare, merge]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -59,6 +149,7 @@ jobs:
         run: |
           set -euo pipefail
           python -I tools/auto-release/auto_release.py \
+            --stage plan \
             --event "$EVENT" \
             --dry-run-input "$DRY_RUN" \
             --has-client-id "$HAS_CLIENT_ID" \
@@ -82,5 +173,7 @@ jobs:
       repository: ${{ matrix.repository }}
       sha: ${{ matrix.sha }}
       title: ${{ matrix.title }}
+      supersede: ${{ matrix.supersede }}
+      notes: ${{ matrix.notes }}
       environment: release
     secrets: inherit
