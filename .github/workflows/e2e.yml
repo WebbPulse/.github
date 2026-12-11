@@ -239,9 +239,9 @@ on:
       zap-baseline:
         description: >-
           Run an OWASP ZAP baseline scan against staging after the suite. The baseline only
-          spiders and passively inspects responses; it never runs an active scan. It is
-          report only: findings never fail the job, the job never feeds the published check,
-          and it never runs for any environment other than staging.
+          spiders and passively inspects responses; it never runs an active scan. With
+          zap-fail-on off it is report only: findings never fail the job and the job never
+          feeds the published check. It never runs for any environment other than staging.
         type: boolean
         required: false
         default: false
@@ -265,6 +265,15 @@ on:
         type: number
         required: false
         default: 1
+      zap-fail-on:
+        description: >-
+          off or high. off keeps the ZAP baseline report only. high makes it a gate: the
+          suite job publishes a passing e2e check as in progress, and the ZAP job completes
+          it, failing it when any scan reports a High risk alert whose rule id the
+          zap-rules-file does not mark IGNORE or WARN, or when a scan does not finish.
+        type: string
+        required: false
+        default: "off"
       zap-image:
         description: "ZAP container image the baseline runs in, pinned by digest."
         type: string
@@ -704,6 +713,7 @@ jobs:
       checks: write
     outputs:
       owned: ${{ steps.deploy-recheck.outputs.yield != 'true' }}
+      zap-check-run-id: ${{ steps.publish.outputs.held-check-run-id }}
     env:
       E2E_ENVIRONMENT: ${{ needs.gate.outputs.environment }}
       E2E_API_BASE_URL: ${{ inputs.api-base-url != '' && inputs.api-base-url || vars.E2E_API_BASE_URL }}
@@ -1051,12 +1061,14 @@ jobs:
           if-no-files-found: ignore
 
       - name: Publish the check run
+        id: publish
         if: always() && steps.deploy-recheck.outputs.yield != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           SUITE_OUTCOME: ${{ steps.suite.outcome }}
           TERRAFORM_OUTCOME: ${{ steps.terraform.outcome }}
           JOB_STATUS: ${{ job.status }}
+          ZAP_HOLDS_CHECK: ${{ inputs.zap-baseline && inputs.zap-fail-on != 'off' && needs.gate.outputs.environment == 'staging' }}
         with:
           script: |
             const fs = require("fs");
@@ -1152,19 +1164,28 @@ jobs:
               }
             }
 
+            const held = conclusion === "success" && process.env.ZAP_HOLDS_CHECK === "true";
+            if (held) {
+              lines.push("");
+              lines.push("The suite passed. The ZAP baseline gates this check, and its job completes it.");
+            }
+
             const summary = lines.join("\n");
-            await github.rest.checks.create({
+            const outcome = held ? { status: "in_progress" } : { status: "completed", conclusion };
+            const created = await github.rest.checks.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
               name: process.env.CHECK_NAME,
               head_sha: process.env.TARGET_SHA,
-              status: "completed",
-              conclusion,
+              ...outcome,
               output: {
-                title: `${process.env.CHECK_NAME}: ${conclusion} (${mode})`,
+                title: held ? `${process.env.CHECK_NAME}: waiting for the ZAP baseline (${mode})` : `${process.env.CHECK_NAME}: ${conclusion} (${mode})`,
                 summary: summary.slice(0, 65000),
               },
             });
+            if (held) {
+              core.setOutput("held-check-run-id", String(created.data.id));
+            }
             core.summary.addRaw(summary).write();
 
   zap-baseline:
@@ -1178,13 +1199,15 @@ jobs:
       && needs.e2e.outputs.owned == 'true'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
-    continue-on-error: true
+    continue-on-error: ${{ inputs.zap-fail-on == 'off' }}
     environment: ${{ needs.gate.outputs.environment }}
     permissions:
       contents: read
       id-token: write
+      checks: write
     env:
       ZAP_ENVIRONMENT: ${{ needs.gate.outputs.environment }}
+      ZAP_FAIL_ON: ${{ inputs.zap-fail-on }}
       ZAP_TARGET_URLS: ${{ inputs.zap-target-urls != '' && inputs.zap-target-urls || (inputs.web-base-url != '' && inputs.web-base-url || vars.E2E_WEB_BASE_URL) }}
       ZAP_RULES_FILE: ${{ inputs.zap-rules-file }}
       ZAP_SPIDER_MINUTES: ${{ inputs.zap-spider-minutes }}
@@ -1229,6 +1252,10 @@ jobs:
           fi
           if ! [[ "$ZAP_SPIDER_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
             echo "::error::zap-spider-minutes must be a positive whole number, got '${ZAP_SPIDER_MINUTES}'."
+            exit 1
+          fi
+          if [ "$ZAP_FAIL_ON" != "off" ] && [ "$ZAP_FAIL_ON" != "high" ]; then
+            echo "::error::zap-fail-on must be off or high, got '${ZAP_FAIL_ON}'."
             exit 1
           fi
 
@@ -1287,10 +1314,15 @@ jobs:
 
           docker pull --quiet "$ZAP_IMAGE_REF"
 
+          if [ "$ZAP_FAIL_ON" = "high" ]; then
+            MODE_LINE="Passive scan only, gating: a High risk alert the rules file does not mark IGNORE or WARN fails this job and the e2e check."
+          else
+            MODE_LINE="Passive scan only, report only: findings do not fail this job or the e2e check."
+          fi
           {
             echo "## ZAP baseline (${ZAP_ENVIRONMENT})"
             echo ""
-            echo "Passive scan only, report only: findings do not fail this job or the e2e check. The HTML and JSON reports are in the \`zap-baseline-${ZAP_ENVIRONMENT}\` artifact."
+            echo "${MODE_LINE} The HTML and JSON reports are in the \`zap-baseline-${ZAP_ENVIRONMENT}\` artifact."
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -1340,6 +1372,56 @@ jobs:
             exit 1
           fi
 
+          if [ "$ZAP_FAIL_ON" != "high" ]; then
+            exit 0
+          fi
+
+          ACCEPTED="[]"
+          if [ -f "$ZAP_WORK_DIR/rules.tsv" ]; then
+            ACCEPTED=$(awk -F'\t' '!/^[[:space:]]*#/ && ($2 == "IGNORE" || $2 == "WARN") { gsub(/[[:space:]]/, "", $1); print $1 }' "$ZAP_WORK_DIR/rules.tsv" | jq -R -s -c 'split("\n") | map(select(length > 0))')
+          fi
+
+          BLOCKING=()
+          INDEX=0
+          for TARGET in "${TARGETS[@]}"; do
+            INDEX=$((INDEX + 1))
+            REPORT="$ZAP_WORK_DIR/report-${INDEX}.json"
+            if [ ! -f "$REPORT" ]; then
+              echo "::error::ZAP wrote no JSON report for ${TARGET}, so the gate cannot clear it."
+              BLOCKING+=("${TARGET}: no JSON report")
+              continue
+            fi
+            mapfile -t FOUND < <(jq -r --argjson accepted "$ACCEPTED" '
+              .site[]?.alerts[]?
+              | select((.riskcode | tostring) == "3")
+              | (.pluginid | tostring) as $id
+              | select($accepted | index($id) | not)
+              | "\($id) \(.alert // .name // "unnamed alert")"
+            ' "$REPORT" | sort -u)
+            for ALERT in "${FOUND[@]}"; do
+              echo "::error::New High risk ZAP alert on ${TARGET}: ${ALERT}."
+              BLOCKING+=("${TARGET}: ${ALERT}")
+            done
+          done
+
+          {
+            echo "### Gate"
+            echo ""
+            if [ "${#BLOCKING[@]}" -eq 0 ]; then
+              echo "No High risk alert outside the rules file."
+            else
+              echo "High risk alerts outside the rules file, by rule id:"
+              echo ""
+              for ALERT in "${BLOCKING[@]}"; do
+                echo "- ${ALERT}"
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${#BLOCKING[@]}" -gt 0 ]; then
+            exit 1
+          fi
+
       - name: Upload the ZAP reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1351,3 +1433,39 @@ jobs:
             ${{ env.ZAP_WORK_DIR }}/report-*.md
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Complete the e2e check run
+        if: always() && needs.e2e.outputs.zap-check-run-id != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CHECK_RUN_ID: ${{ needs.e2e.outputs.zap-check-run-id }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        with:
+          script: |
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const checkRunId = Number(process.env.CHECK_RUN_ID);
+            const scanOutcome = process.env.SCAN_OUTCOME || "skipped";
+            const conclusion = scanOutcome === "success" ? "success" : "failure";
+            const existing = await github.rest.checks.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              check_run_id: checkRunId,
+            });
+            const verdict = conclusion === "success"
+              ? "The ZAP baseline found no High risk alert outside the rules file."
+              : `The ZAP baseline gate failed (scan step: ${scanOutcome}): a High risk alert outside the rules file, or a scan that did not finish. [The job summary](${runUrl}) lists them.`;
+            const summary = [existing.data.output.summary || "", "", "### ZAP baseline", "", verdict].join("\n");
+            const title = (existing.data.output.title || existing.data.name)
+              .replace(/: waiting for the ZAP baseline \(/, `: ${conclusion} (`);
+            await github.rest.checks.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              check_run_id: checkRunId,
+              status: "completed",
+              conclusion,
+              output: {
+                title,
+                summary: summary.slice(0, 65000),
+              },
+            });
+            core.summary.addRaw(verdict).write();

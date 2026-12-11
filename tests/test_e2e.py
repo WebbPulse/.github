@@ -989,6 +989,9 @@ work = next(value.split(":", 1)[0] for value in arguments if value.endswith(":/z
 report = arguments[arguments.index("-w") + 1]
 with open(os.path.join(work, report), "w", encoding="utf-8") as handle:
     handle.write("PASS: 1, WARN-NEW: 2\\n")
+if "ZAP_JSON" in os.environ:
+    with open(os.path.join(work, arguments[arguments.index("-J") + 1]), "w", encoding="utf-8") as handle:
+        handle.write(os.environ["ZAP_JSON"])
 sys.exit(int(os.environ.get("ZAP_EXIT", "0")))
 """
 
@@ -1115,7 +1118,7 @@ def run_scan(tmp_path: Path, *, zap_exit: int = 0, **env: str) -> Scan:
         wrapper = tools / name
         wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
         wrapper.chmod(0o755)
-    for binary in ("bash", "cat", "chmod", "cp", "date", "grep", "mkdir", "mktemp", "openssl", "rm", "sed", "tr"):
+    for binary in ("awk", "bash", "cat", "chmod", "cp", "date", "grep", "jq", "mkdir", "mktemp", "openssl", "rm", "sed", "sort", "tr"):
         found = shutil.which(binary)
         assert found, f"{binary} is required to run the scan step"
         (tools / binary).symlink_to(found)
@@ -1140,6 +1143,7 @@ def run_scan(tmp_path: Path, *, zap_exit: int = 0, **env: str) -> Scan:
         "ZAP_TARGET_URLS": STAGING_URL,
         "ZAP_RULES_FILE": "",
         "ZAP_SPIDER_MINUTES": "1",
+        "ZAP_FAIL_ON": "off",
         "ZAP_IMAGE_REF": str(image),
         "GATE_SIGNING_KEY_SSM_PARAMETER": "",
         "GATE_KEY_PAIR_ID": "",
@@ -1179,6 +1183,8 @@ def test_zap_baseline_is_opt_in_with_a_digest_pinned_image() -> None:
     assert declared["zap-baseline"]["default"] is False
     for name in ("zap-target-urls", "zap-rules-file"):
         assert declared[name]["default"] == ""
+    assert declared["zap-fail-on"]["type"] == "string"
+    assert declared["zap-fail-on"]["default"] == "off"
     assert re.fullmatch(r"ghcr\.io/zaproxy/zaproxy:stable@sha256:[0-9a-f]{64}", str(declared["zap-image"]["default"]))
 
 
@@ -1201,11 +1207,14 @@ def test_zap_job_runs_only_after_an_owned_staging_suite() -> None:
     assert outputs["owned"] == "${{ steps.deploy-recheck.outputs.yield != 'true' }}"
 
 
-def test_zap_job_is_least_privilege_and_never_gates_the_check() -> None:
-    """No issues or checks permission, a timeout, and nothing waits on its result."""
+def test_zap_job_is_least_privilege_and_only_gates_when_asked() -> None:
+    """No issues permission, a timeout, nothing waits on it, and only zap-fail-on off swallows its failure."""
     job = zap_job()
-    assert job["permissions"] == {"contents": "read", "id-token": "write"}
-    assert job["continue-on-error"] is True
+    assert job["permissions"] == {"contents": "read", "id-token": "write", "checks": "write"}
+    assert job["continue-on-error"] == "${{ inputs.zap-fail-on == 'off' }}"
+    env = job["env"]
+    assert isinstance(env, dict)
+    assert env["ZAP_FAIL_ON"] == "${{ inputs.zap-fail-on }}"
     assert isinstance(job["timeout-minutes"], int)
     jobs = load_workflow()["jobs"]
     assert isinstance(jobs, dict)
@@ -1279,6 +1288,8 @@ def test_zap_scan_refuses_anything_but_staging(tmp_path: Path, environment: str)
         ({"ZAP_IMAGE_REF": "ghcr.io/zaproxy/zaproxy:stable"}, "must pin a digest"),
         ({"ZAP_SPIDER_MINUTES": "0"}, "positive whole number"),
         ({"ZAP_RULES_FILE": "zap/missing.tsv"}, "does not exist"),
+        ({"ZAP_FAIL_ON": "medium"}, "zap-fail-on must be off or high"),
+        ({"ZAP_FAIL_ON": ""}, "zap-fail-on must be off or high"),
     ],
 )
 def test_zap_scan_rejects_bad_configuration(tmp_path: Path, override: dict[str, str], message: str) -> None:
@@ -1349,3 +1360,128 @@ def test_zap_scan_sends_a_signed_gate_session_to_the_staging_domain_only(tmp_pat
     )
     assert verified.returncode == 0, verified.stdout + verified.stderr
     assert (tmp_path / "gate.pem").read_text(encoding="utf-8") not in scan.process.stdout + scan.process.stderr
+
+
+def zap_report(*alerts: tuple[str, str]) -> str:
+    """Build a ZAP traditional JSON report holding the given alerts.
+
+    Args:
+        *alerts: Pairs of plugin id and risk code, as strings the way ZAP writes them.
+
+    Returns:
+        The report as JSON text.
+    """
+    return json.dumps(
+        {
+            "site": [
+                {
+                    "@name": STAGING_URL,
+                    "alerts": [
+                        {"pluginid": plugin, "alert": f"Alert {plugin}", "riskcode": risk, "riskdesc": "x"}
+                        for plugin, risk in alerts
+                    ],
+                }
+            ]
+        }
+    )
+
+
+def write_rules(tmp_path: Path, body: str) -> str:
+    """Write a caller rules file and return its path relative to the caller checkout.
+
+    Args:
+        tmp_path: The scratch directory run_scan uses.
+        body: The rules file's text.
+
+    Returns:
+        The value for ZAP_RULES_FILE.
+    """
+    rules = tmp_path / ".zap-caller" / "zap"
+    rules.mkdir(parents=True)
+    (rules / "rules.tsv").write_text(body, encoding="utf-8")
+    return "zap/rules.tsv"
+
+
+def test_zap_fail_on_off_never_fails_on_high_alerts(tmp_path: Path) -> None:
+    """With the default off, a High alert is still report only."""
+    scan = run_scan(tmp_path, zap_exit=1, ZAP_JSON=zap_report(("40012", "3")))
+    assert scan.process.returncode == 0, scan.process.stderr
+    assert "report only" in scan.summary
+    assert "### Gate" not in scan.summary
+
+
+def test_zap_fail_on_high_fails_on_a_new_high_alert(tmp_path: Path) -> None:
+    """A High alert whose rule the rules file does not accept fails the step and is named."""
+    rules = write_rules(tmp_path, "10038\tIGNORE\t(Content Security Policy)\n")
+    report = zap_report(("40012", "3"), ("10038", "3"), ("10020", "2"))
+    scan = run_scan(tmp_path, zap_exit=2, ZAP_FAIL_ON="high", ZAP_RULES_FILE=rules, ZAP_JSON=report)
+    assert scan.process.returncode == 1
+    assert f"New High risk ZAP alert on {STAGING_URL}: 40012 Alert 40012." in scan.process.stdout
+    assert "10038" not in scan.process.stdout
+    assert "10020" not in scan.process.stdout
+    assert f"- {STAGING_URL}: 40012 Alert 40012" in scan.summary
+
+
+def test_zap_fail_on_high_passes_when_every_high_alert_is_accepted(tmp_path: Path) -> None:
+    """IGNORE and WARN both accept a rule, comments are skipped, and lower risks never block."""
+    rules = write_rules(
+        tmp_path,
+        "# 40012\tIGNORE\t(commented out)\n10038\tIGNORE\t(CSP)\n40012\tWARN\t(XSS reviewed)\n",
+    )
+    report = zap_report(("40012", "3"), ("10038", "3"), ("10020", "2"), ("10021", "1"))
+    scan = run_scan(tmp_path, zap_exit=2, ZAP_FAIL_ON="high", ZAP_RULES_FILE=rules, ZAP_JSON=report)
+    assert scan.process.returncode == 0, scan.process.stdout + scan.process.stderr
+    assert "No High risk alert outside the rules file." in scan.summary
+
+
+def test_zap_fail_on_high_does_not_accept_a_fail_rule(tmp_path: Path) -> None:
+    """A rule the file marks FAIL is not an accepted finding."""
+    rules = write_rules(tmp_path, "40012\tFAIL\t(XSS)\n")
+    scan = run_scan(tmp_path, zap_exit=1, ZAP_FAIL_ON="high", ZAP_RULES_FILE=rules, ZAP_JSON=zap_report(("40012", "3")))
+    assert scan.process.returncode == 1
+    assert "40012 Alert 40012" in scan.process.stdout
+
+
+def test_zap_fail_on_high_without_a_rules_file_blocks_every_high_alert(tmp_path: Path) -> None:
+    """With no rules file nothing is accepted."""
+    scan = run_scan(tmp_path, ZAP_FAIL_ON="high", ZAP_JSON=zap_report(("10038", "3")))
+    assert scan.process.returncode == 1
+    assert "10038 Alert 10038" in scan.process.stdout
+
+
+def test_zap_fail_on_high_fails_closed_without_a_json_report(tmp_path: Path) -> None:
+    """A finished scan that left no JSON report cannot clear the gate."""
+    scan = run_scan(tmp_path, ZAP_FAIL_ON="high")
+    assert scan.process.returncode == 1
+    assert "wrote no JSON report" in scan.process.stdout
+
+
+def test_zap_fail_on_high_holds_the_e2e_check_for_the_zap_job() -> None:
+    """A gating run publishes a passing check in progress, and the ZAP job completes it."""
+    publish = suite_step("Publish the check run")
+    assert publish["id"] == "publish"
+    env = publish["env"]
+    assert isinstance(env, dict)
+    assert env["ZAP_HOLDS_CHECK"] == (
+        "${{ inputs.zap-baseline && inputs.zap-fail-on != 'off' && needs.gate.outputs.environment == 'staging' }}"
+    )
+    script = str(publish["with"]["script"])
+    assert 'conclusion === "success" && process.env.ZAP_HOLDS_CHECK === "true"' in script
+    assert '{ status: "in_progress" }' in script
+    assert 'core.setOutput("held-check-run-id"' in script
+    outputs = suite_job()["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["zap-check-run-id"] == "${{ steps.publish.outputs.held-check-run-id }}"
+
+    complete = zap_step("Complete the e2e check run")
+    assert complete["if"] == "always() && needs.e2e.outputs.zap-check-run-id != ''"
+    complete_env = complete["env"]
+    assert isinstance(complete_env, dict)
+    assert complete_env["CHECK_RUN_ID"] == "${{ needs.e2e.outputs.zap-check-run-id }}"
+    assert complete_env["SCAN_OUTCOME"] == "${{ steps.scan.outcome }}"
+    body = str(complete["with"]["script"])
+    assert 'scanOutcome === "success" ? "success" : "failure"' in body
+    assert "checks.update" in body
+    steps = zap_job()["steps"]
+    assert isinstance(steps, list)
+    assert steps[-1] == complete
