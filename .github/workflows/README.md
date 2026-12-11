@@ -3300,6 +3300,14 @@ Since 3.45.0 the job survives a registry.terraform.io outage (PLAT-343):
   TLS failure, a timeout, or a 429, 500, 502, 503 or 504) is retried after 10 then 30
   seconds, three attempts in all. A failure for any other reason, such as a bad
   provider source or a missing provider, fails on the first attempt.
+- **tflint plugin retry.** Since 3.93.0 (PLAT-572), `tflint --init` gets the same
+  retry. Installing the aws ruleset verifies its Sigstore signature, which fetches TUF
+  metadata from `tuf-repo-cdn.sigstore.dev`; a 429 or 5xx from there, or any other
+  network error above, is retried after 10 then 30 seconds. Verification is never
+  skipped: every attempt verifies in full, a signature or checksum that does not
+  verify fails on the first attempt, and an outage that outlasts the third attempt
+  fails the `tflint` gate. The plugin directory is already cached by `setup-tflint`
+  (`cache: true`), keyed on the tflint configs, so a warm run does not download it.
 
 The workflow has `permissions: contents: read`, a 20 minute timeout, and a `concurrency`
 group per caller workflow, ref, `working-directories` and `policy-checks` that cancels

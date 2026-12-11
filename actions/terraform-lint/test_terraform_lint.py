@@ -61,6 +61,22 @@ TFLINT_STUB = """\
 #!/usr/bin/env bash
 set -euo pipefail
 echo "tflint $*" >> "$STUB_LOG"
+if [ "${1:-}" = "--init" ]; then
+  if [ -e BAD_SIGNATURE ]; then
+    echo "Failed to install a plugin; Failed to check checksums.txt signature:"
+    echo "signature verification failed"
+    exit 1
+  fi
+  if [ -e SIGSTORE_DOWN ]; then
+    remaining="$(cat SIGSTORE_DOWN)"
+    if [ "$remaining" -gt 0 ]; then
+      echo "$((remaining - 1))" > SIGSTORE_DOWN
+      echo "Failed to install a plugin; Failed to check checksums.txt signature:"
+      echo "tuf refresh failed: failed to download snapshot.json, http status code: 504"
+      exit 1
+    fi
+  fi
+fi
 for argument in "$@"; do
   case "$argument" in
     --chdir=*) directory="${argument#--chdir=}" ;;
@@ -323,6 +339,65 @@ def test_configuration_errors_are_not_retried(
     assert failed_gates(stubs) == "validate"
     assert init_attempts(stubs) == 1
     assert "retrying" not in result.stdout
+
+
+def tflint_init_attempts(environment: dict[str, str]) -> int:
+    """Count the tflint --init calls the stub saw.
+
+    Args:
+        environment: The stub environment.
+
+    Returns:
+        The number of tflint --init calls.
+    """
+    return sum(
+        line.startswith("tflint --init ") for line in log(environment).splitlines()
+    )
+
+
+def test_sigstore_outage_is_retried_until_tflint_init_passes(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """Two Sigstore 504s then a verified install pass tflint on the third attempt."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "SIGSTORE_DOWN", "2")
+    result = run(repo, stubs)
+    assert result.returncode == 0, result.stdout
+    assert tflint_init_attempts(stubs) == INIT_ATTEMPTS
+    assert "tflint --init attempt 2 of 3 hit a registry or network error" in (
+        result.stdout
+    )
+
+
+def test_sigstore_outage_fails_tflint_after_three_attempts(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A Sigstore outage that outlasts the retries fails the tflint gate."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "SIGSTORE_DOWN", "5")
+    result = run(repo, stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint"
+    assert tflint_init_attempts(stubs) == INIT_ATTEMPTS
+    assert "tflint --init failed" in result.stdout
+    assert "http status code: 504" in result.stdout
+
+
+def test_plugin_signature_failure_is_not_retried(
+    tmp_path: Path, stubs: dict[str, str]
+) -> None:
+    """A plugin signature that does not verify fails tflint on the first attempt."""
+    repo = tmp_path / "repo"
+    write(repo / "terraform" / "main.tf", "")
+    write(repo / "BAD_SIGNATURE", "")
+    result = run(repo, stubs)
+    assert result.returncode == 1
+    assert failed_gates(stubs) == "tflint"
+    assert tflint_init_attempts(stubs) == 1
+    assert "retrying" not in result.stdout
+    assert "signature verification failed" in result.stdout
 
 
 @pytest.mark.parametrize("backoff", ["ten", "-1", "nan", "inf"])
