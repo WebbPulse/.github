@@ -713,6 +713,7 @@ jobs:
       checks: write
     outputs:
       owned: ${{ steps.deploy-recheck.outputs.yield != 'true' }}
+      superseded: ${{ steps.supersede.outputs.by != '' }}
       zap-check-run-id: ${{ steps.publish.outputs.held-check-run-id }}
     env:
       E2E_ENVIRONMENT: ${{ needs.gate.outputs.environment }}
@@ -1064,6 +1065,72 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Detect a newer deploy that replaced the environment
+        id: supersede
+        if: always() && steps.deploy-recheck.outputs.yield != 'true' && inputs.deploy-workflows != ''
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          MAX_COMPARES: "20"
+        run: |
+          set -uo pipefail
+
+          if ! [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::warning::The target sha is not a full commit sha, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
+            exit 0
+          fi
+
+          mapfile -t NAMES < <(echo "$DEPLOY_WORKFLOWS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' || true)
+          NAMES_JSON=$(printf '%s\n' "${NAMES[@]}" | jq -R . | jq -sc 'map(select(. != ""))')
+
+          if ! COMMITTED=$(gh api "repos/${REPOSITORY}/commits/${TARGET_SHA}" | jq -er '.commit.committer.date'); then
+            echo "::warning::GitHub did not return the commit date of ${TARGET_SHA}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
+            exit 0
+          fi
+
+          if ! CANDIDATES=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&created=%3E%3D${COMMITTED}&per_page=100" \
+            | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" \
+              '[.workflow_runs[]
+                | select(.head_sha != $sha
+                    and (.name as $name | $names | index($name))
+                    and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
+                    and .conclusion != "skipped")]
+               | sort_by(.created_at, .id)
+               | unique_by(.head_sha)
+               | sort_by(.created_at, .id)
+               | .[]
+               | "\(.head_sha) \(.name) run \(.id)"'); then
+            echo "::warning::GitHub did not list the deploy runs on ${BRANCH}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
+            exit 0
+          fi
+
+          COMPARED=0
+          while read -r OTHER DEPLOY; do
+            if [ -z "$OTHER" ]; then
+              continue
+            fi
+            if [ "$COMPARED" -ge "$MAX_COMPARES" ]; then
+              echo "::warning::Stopped after comparing ${MAX_COMPARES} commits with ${TARGET_SHA}; the check keeps the suite's result."
+              break
+            fi
+            COMPARED=$(( COMPARED + 1 ))
+            if ! STATUS=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${OTHER}" | jq -er '.status'); then
+              echo "::warning::GitHub could not compare ${TARGET_SHA} with ${OTHER}; skipping ${DEPLOY}."
+              continue
+            fi
+            if [ "$STATUS" = "ahead" ]; then
+              echo "::notice::${DEPLOY} deployed ${OTHER}, a newer commit on ${BRANCH}, so ${E2E_ENVIRONMENT} no longer holds ${TARGET_SHA}. This run publishes a neutral check; the newer commit's run publishes the real result."
+              echo "by=${OTHER}" >> "$GITHUB_OUTPUT"
+              echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<<"$CANDIDATES"
+
+          echo "No deploy of a newer commit on ${BRANCH} has started, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
+
       - name: Publish the check run
         id: publish
         if: always() && steps.deploy-recheck.outputs.yield != 'true'
@@ -1072,6 +1139,8 @@ jobs:
           SUITE_OUTCOME: ${{ steps.suite.outcome }}
           TERRAFORM_OUTCOME: ${{ steps.terraform.outcome }}
           JOB_STATUS: ${{ job.status }}
+          SUPERSEDED_BY: ${{ steps.supersede.outputs.by }}
+          SUPERSEDING_DEPLOY: ${{ steps.supersede.outputs.deploy }}
           ZAP_HOLDS_CHECK: ${{ inputs.zap-baseline && inputs.zap-fail-on != 'off' && needs.gate.outputs.environment == 'staging' }}
         with:
           script: |
@@ -1135,7 +1204,10 @@ jobs:
             const suiteOutcome = process.env.SUITE_OUTCOME || "skipped";
             const mode = process.env.MODE === "read-only" ? "read-only" : "full";
             const jobStatus = process.env.JOB_STATUS;
-            const conclusion = jobStatus === "success" ? "success" : jobStatus === "cancelled" ? "cancelled" : "failure";
+            const suiteConclusion = jobStatus === "success" ? "success" : jobStatus === "cancelled" ? "cancelled" : "failure";
+            const supersededBy = process.env.SUPERSEDED_BY || "";
+            const superseded = supersededBy !== "" && suiteConclusion !== "cancelled";
+            const conclusion = superseded ? "neutral" : suiteConclusion;
 
             const lines = [];
             lines.push(`[View the workflow run](${runUrl})`);
@@ -1144,6 +1216,11 @@ jobs:
             lines.push("");
             if (mode === "read-only") {
               lines.push("A read-only run is anonymous: no sign in, no mutations, and every signed-in test is skipped.");
+              lines.push("");
+            }
+
+            if (superseded) {
+              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The environment no longer held this commit, so the suite's own result (${suiteConclusion}) is reported as neutral, neither a pass nor a failure. The newer commit's run publishes the real result.`);
               lines.push("");
             }
 
@@ -1183,7 +1260,11 @@ jobs:
               head_sha: process.env.TARGET_SHA,
               ...outcome,
               output: {
-                title: held ? `${process.env.CHECK_NAME}: waiting for the ZAP baseline (${mode})` : `${process.env.CHECK_NAME}: ${conclusion} (${mode})`,
+                title: held
+                  ? `${process.env.CHECK_NAME}: waiting for the ZAP baseline (${mode})`
+                  : superseded
+                    ? `${process.env.CHECK_NAME}: superseded by ${supersededBy.slice(0, 7)} (${mode})`
+                    : `${process.env.CHECK_NAME}: ${conclusion} (${mode})`,
                 summary: summary.slice(0, 65000),
               },
             });
@@ -1201,6 +1282,7 @@ jobs:
       && needs.gate.outputs.run == 'true'
       && needs.gate.outputs.environment == 'staging'
       && needs.e2e.outputs.owned == 'true'
+      && needs.e2e.outputs.superseded != 'true'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
     continue-on-error: ${{ inputs.zap-fail-on == 'off' }}
