@@ -393,7 +393,9 @@ jobs:
           echo "Authenticated the $CODEARTIFACT_INDEX index."
 
       - name: Install dependencies
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         run: |
@@ -403,11 +405,19 @@ jobs:
 
       - name: Ruff check
         if: inputs.ruff-target != ''
-        run: ruff check --output-format=github ${{ inputs.ruff-target }}
+        env:
+          RUFF_TARGET: ${{ inputs.ruff-target }}
+        run: |
+          eval "set -- $RUFF_TARGET"
+          ruff check --output-format=github "$@"
 
       - name: Ruff format check
         if: inputs.ruff-target != ''
-        run: ruff format --check --diff ${{ inputs.ruff-target }}
+        env:
+          RUFF_TARGET: ${{ inputs.ruff-target }}
+        run: |
+          eval "set -- $RUFF_TARGET"
+          ruff format --check --diff "$@"
 
       - name: Extra lint commands
         if: inputs.lint-commands != ''
@@ -505,7 +515,9 @@ jobs:
           echo "Authenticated the $CODEARTIFACT_INDEX index."
 
       - name: Install dependencies
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         run: |
@@ -514,7 +526,9 @@ jobs:
           echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
 
       - name: Type check
-        run: ${{ inputs.typecheck-command }}
+        env:
+          TYPECHECK_COMMAND: ${{ inputs.typecheck-command }}
+        run: eval "$TYPECHECK_COMMAND"
 
   security:
     name: Security
@@ -599,7 +613,9 @@ jobs:
           echo "Authenticated the $CODEARTIFACT_INDEX index."
 
       - name: Install dependencies
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         run: |
@@ -707,7 +723,9 @@ jobs:
           echo "Authenticated the $CODEARTIFACT_INDEX index."
 
       - name: Install dependencies
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         run: |
@@ -738,6 +756,8 @@ jobs:
           COV_BRANCH: ${{ inputs.coverage_min_branches != '' && '--cov-branch' || '' }}
           DOMAIN: ${{ matrix.domain }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
+          COVERAGE_SOURCE: ${{ inputs.coverage-source }}
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
         run: |
           set -euo pipefail
           PATHS=$(python3 - <<'PY'
@@ -764,12 +784,12 @@ jobs:
             PYTEST_WORKERS=""
           fi
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
-            --cov=${{ inputs.coverage-source }} ${COV_BRANCH:-} \
+            --cov=$COVERAGE_SOURCE ${COV_BRANCH:-} \
             --cov-report=term-missing \
             --cov-report=xml:coverage-$DOMAIN.xml \
             --junitxml=pytest-$DOMAIN.xml \
             --no-cov-on-fail \
-            $PATHS ${{ inputs.pytest-args }}"
+            $PATHS $PYTEST_ARGS"
 
       - name: Upload the coverage report
         if: always()
@@ -867,7 +887,9 @@ jobs:
           echo "Authenticated the $CODEARTIFACT_INDEX index."
 
       - name: Install dependencies
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         run: |
@@ -897,6 +919,8 @@ jobs:
           COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', 'shared') || '' }}
           COV_BRANCH: ${{ inputs.coverage_min_branches != '' && '--cov-branch' || '' }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
+          COVERAGE_SOURCE: ${{ inputs.coverage-source }}
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
         run: |
           set -euo pipefail
           PATHS=$(python3 - <<'PY'
@@ -925,12 +949,12 @@ jobs:
             PYTEST_WORKERS=""
           fi
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
-            --cov=${{ inputs.coverage-source }} ${COV_BRANCH:-} \
+            --cov=$COVERAGE_SOURCE ${COV_BRANCH:-} \
             --cov-report=term-missing \
             --cov-report=xml:coverage-shared.xml \
             --junitxml=pytest-shared.xml \
             --no-cov-on-fail \
-            $PATHS ${{ inputs.pytest-args }}"
+            $PATHS $PYTEST_ARGS"
 
       - name: Coverage summary
         if: always()
@@ -1158,7 +1182,9 @@ jobs:
           echo "Authenticated the $CODEARTIFACT_INDEX index."
 
       - name: Install dependencies
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         run: |

@@ -259,7 +259,7 @@ def test_file_ticket_fails_on_a_non_created_answer() -> None:
 
 def test_file_command_refuses_to_run_without_a_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The file command fails before any request when the API key secret is not passed."""
-    monkeypatch.delenv(mutation_score.API_KEY_ENV, raising=False)
+    monkeypatch.delenv(mutation_score.STANDUPLESS_ENV_NAME, raising=False)
     ticket = write_json(tmp_path / "ticket.json", {"title": "t"})
 
     status = mutation_score.main(
@@ -430,7 +430,7 @@ def test_file_command_with_linear_and_no_key_warns_and_files_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Choosing Linear before its secret exists is a warning, not a failed run."""
-    monkeypatch.delenv(mutation_score.LINEAR_API_KEY_ENV, raising=False)
+    monkeypatch.delenv(mutation_score.LINEAR_ENV_NAME, raising=False)
     ticket = write_json(tmp_path / "ticket.json", {"title": "t"})
 
     status = mutation_score.main(["file", "--ticket", str(ticket), "--tracker", "linear"])
@@ -441,7 +441,7 @@ def test_file_command_with_linear_and_no_key_warns_and_files_nothing(
 
 def test_file_command_files_in_linear_with_its_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """With the key set the file command files the ticket through the Linear backend."""
-    monkeypatch.setenv(mutation_score.LINEAR_API_KEY_ENV, "k")
+    monkeypatch.setenv(mutation_score.LINEAR_ENV_NAME, "k")
     filed: list[mutation_score.TicketPayload] = []
 
     def fake_file(_self: mutation_score.LinearTracker, ticket: mutation_score.TicketPayload) -> str:
@@ -461,7 +461,7 @@ def test_file_command_for_standupless_needs_its_url_and_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The Standupless backend refuses to run without its origin and workspace."""
-    monkeypatch.setenv(mutation_score.API_KEY_ENV, "k")
+    monkeypatch.setenv(mutation_score.STANDUPLESS_ENV_NAME, "k")
     ticket = write_json(tmp_path / "ticket.json", {"title": "t"})
 
     assert mutation_score.main(["file", "--ticket", str(ticket)]) == 1

@@ -453,7 +453,9 @@ jobs:
       - name: Build
         if: steps.resolve.outputs.enabled == 'true'
         working-directory: ${{ inputs.working-directory }}
-        run: ${{ inputs.build-command }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: eval "$BUILD_COMMAND"
 
       - name: Configure AWS credentials via OIDC
         if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain == ''

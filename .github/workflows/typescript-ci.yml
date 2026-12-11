@@ -439,19 +439,27 @@ jobs:
 
       - name: Lint
         if: inputs.lint-command != ''
-        run: ${{ inputs.lint-command }}
+        env:
+          LINT_COMMAND: ${{ inputs.lint-command }}
+        run: eval "$LINT_COMMAND"
 
       - name: Format check
         if: inputs.format-check-command != ''
-        run: ${{ inputs.format-check-command }}
+        env:
+          FORMAT_CHECK_COMMAND: ${{ inputs.format-check-command }}
+        run: eval "$FORMAT_CHECK_COMMAND"
 
       - name: Type check
         if: inputs.typecheck-command != ''
-        run: ${{ inputs.typecheck-command }}
+        env:
+          TYPECHECK_COMMAND: ${{ inputs.typecheck-command }}
+        run: eval "$TYPECHECK_COMMAND"
 
       - name: Unit tests
         if: inputs.test-command != ''
-        run: ${{ inputs.test-command }}
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: eval "$TEST_COMMAND"
 
       - name: Gate the unit test coverage
         if: inputs.test-command != '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '')
@@ -487,7 +495,9 @@ jobs:
 
       - name: Build
         if: inputs.build-command != ''
-        run: ${{ inputs.build-command }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: eval "$BUILD_COMMAND"
 
   playwright:
     name: Playwright end to end tests
@@ -643,10 +653,16 @@ jobs:
         run: uv sync --locked
 
       - name: Install Playwright browsers
-        run: npx --no playwright install --with-deps ${{ inputs.playwright-browsers }}
+        env:
+          PLAYWRIGHT_BROWSERS: ${{ inputs.playwright-browsers }}
+        run: |
+          eval "set -- $PLAYWRIGHT_BROWSERS"
+          npx --no playwright install --with-deps "$@"
 
       - name: Run Playwright tests
-        run: ${{ inputs.playwright-command }}
+        env:
+          PLAYWRIGHT_COMMAND: ${{ inputs.playwright-command }}
+        run: eval "$PLAYWRIGHT_COMMAND"
 
       - name: Upload the Playwright report
         if: always()
@@ -822,7 +838,9 @@ jobs:
         run: python3 "$RUNNER_TEMP/property-tests/property_settings.py"
 
       - name: Run the property tests
-        run: ${{ inputs.property_tests_command }}
+        env:
+          PROPERTY_TESTS_COMMAND: ${{ inputs.property_tests_command }}
+        run: eval "$PROPERTY_TESTS_COMMAND"
 
   all-checks-passed:
     name: all-checks-passed

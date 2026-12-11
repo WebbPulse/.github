@@ -1327,3 +1327,87 @@ def test_playwright_upload_uses_the_derived_name_and_keeps_traces() -> None:
     ]
     assert inputs["if-no-files-found"] == "ignore"
     assert upload["if"] == "always()"
+
+
+def run_scripts(document: dict[str, object]) -> list[tuple[str, str]]:
+    """Return every step's run script in a workflow or a composite action.
+
+    Args:
+        document: A parsed workflow or action.yml.
+
+    Returns:
+        Pairs of the step's name and its run script.
+    """
+    jobs = document.get("jobs")
+    runs = document.get("runs")
+    step_lists: list[list[dict[str, object]]] = []
+    if isinstance(jobs, dict):
+        step_lists.extend(load_steps(job) for job in jobs.values() if isinstance(job, dict))
+    if isinstance(runs, dict):
+        step_lists.append(load_steps(runs))
+    return [
+        (str(step.get("name", step.get("id", ""))), script)
+        for steps in step_lists
+        for step in steps
+        if isinstance(script := step.get("run"), str)
+    ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted([*WORKFLOWS.glob("*.yml"), *(ROOT / "actions").glob("*/action.yml")]),
+    ids=lambda p: str(p.relative_to(ROOT)),
+)
+def test_run_scripts_take_expressions_through_env(path: Path) -> None:
+    """No run script interpolates an expression; each reads it from env instead."""
+    offenders = [
+        name for name, script in run_scripts(parse(path.read_text(encoding="utf-8"))) if "${{" in script
+    ]
+    assert offenders == []
+
+
+def run_step_script(
+    tmp_path: Path, workflow: str, job: str, name: str, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run one step's script the way the runner's default bash shell does.
+
+    Args:
+        tmp_path: A scratch directory that holds stub commands on PATH.
+        workflow: The workflow file name under .github/workflows.
+        job: The job id.
+        name: The step name.
+        env: Environment values the step's env block would set.
+
+    Returns:
+        The completed process.
+    """
+    matches = [step for step in load_steps(workflow_jobs(workflow)[job]) if step.get("name") == name]
+    assert len(matches) == 1
+    script = matches[0]["run"]
+    assert isinstance(script, str)
+    return subprocess.run(  # noqa: S603
+        ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_ruff_target_keeps_shell_word_splitting_and_quotes(tmp_path: Path) -> None:
+    """ruff-target splits into paths as the inline expression did, quotes included."""
+    stub = tmp_path / "ruff"
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    result = run_step_script(tmp_path, "python-ci.yml", "lint", "Ruff check", {"RUFF_TARGET": 'app "tests dir"'})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["check", "--output-format=github", "app", "tests dir"]
+
+
+def test_command_inputs_run_as_scripts_and_stop_at_the_first_failure(tmp_path: Path) -> None:
+    """A multi-line command input runs line by line and fails the step at its first failure."""
+    result = run_step_script(
+        tmp_path, "typescript-ci.yml", "typescript-ci", "Lint", {"LINT_COMMAND": "echo one\nfalse\necho two"}
+    )
+    assert result.returncode != 0
+    assert result.stdout.splitlines() == ["one"]

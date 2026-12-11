@@ -991,7 +991,9 @@ jobs:
       - name: Install the e2e dependency group
         if: steps.deploy-recheck.outputs.yield != 'true'
         working-directory: ${{ inputs.working-directory }}
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         if: steps.deploy-recheck.outputs.yield != 'true'
@@ -1035,12 +1037,14 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         env:
           E2E_DIRECTORY: ${{ inputs.e2e-directory }}
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
         run: |
           set -euo pipefail
+          eval "set -- $PYTEST_ARGS"
           python -m pytest "$E2E_DIRECTORY" \
             -rs \
             --junitxml=e2e-results.xml \
-            ${{ inputs.pytest-args }}
+            "$@"
 
       - name: Upload the browser artifacts
         if: failure()

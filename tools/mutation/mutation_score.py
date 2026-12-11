@@ -26,8 +26,8 @@ MUTMUT_UNDETECTED = frozenset({"survived", "no tests"})
 STRYKER_DETECTED = frozenset({"Killed", "Timeout"})
 STRYKER_UNDETECTED = frozenset({"Survived", "NoCoverage"})
 SURVIVOR_LIMIT = 200
-API_KEY_ENV = "STANDUPLESS_API_KEY"
-LINEAR_API_KEY_ENV = "LINEAR_API_KEY"
+STANDUPLESS_ENV_NAME = "STANDUPLESS_API_KEY"
+LINEAR_ENV_NAME = "LINEAR_API_KEY"
 LINEAR_API_URL = "https://api.linear.app/graphql"
 LINEAR_MEDIUM_PRIORITY = 3
 LINEAR_ISSUE_CREATE = (
@@ -581,14 +581,14 @@ def make_tracker(args: argparse.Namespace) -> Tracker | None:
         The tracker, or None when it cannot file.
     """
     if args.tracker == "linear":
-        linear_key = os.environ.get(LINEAR_API_KEY_ENV, "")
+        linear_key = os.environ.get(LINEAR_ENV_NAME, "")
         if not linear_key:
-            print(f"::warning::{LINEAR_API_KEY_ENV} is empty, so the ticket was not filed in Linear.", file=sys.stderr)
+            print(f"::warning::{LINEAR_ENV_NAME} is empty, so the ticket was not filed in Linear.", file=sys.stderr)
             return None
         return LinearTracker(api_key=linear_key, state_id=args.linear_state_id)
-    api_key = os.environ.get(API_KEY_ENV, "")
+    api_key = os.environ.get(STANDUPLESS_ENV_NAME, "")
     if not api_key:
-        print(f"::error::{API_KEY_ENV} is empty, so the ticket cannot be filed.", file=sys.stderr)
+        print(f"::error::{STANDUPLESS_ENV_NAME} is empty, so the ticket cannot be filed.", file=sys.stderr)
         return None
     if not args.api_url or not args.workspace_id:
         print("::error::--api-url and --workspace-id are required to file in Standupless.", file=sys.stderr)
