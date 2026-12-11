@@ -1,4 +1,4 @@
-"""Plan which lambda-api deploy targets exist yet, verify their aliases after a deploy, and smoke them by invoke."""
+"""Plan which lambda-api deploy targets exist yet and what each needs, verify their aliases after a deploy, and smoke them by invoke."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 NOT_FOUND_MARKER = "(ResourceNotFoundException)"
 ACCESS_DENIED_MARKER = "(AccessDeniedException)"
@@ -29,6 +30,10 @@ class PresenceError(Exception):
 
 class VerifyError(Exception):
     """The aliases could not be checked, or do not serve what this run published."""
+
+
+class PublishPlanError(Exception):
+    """What a function needs published could not be decided, reported to the workflow as an annotation."""
 
 
 class SmokeError(Exception):
@@ -50,6 +55,76 @@ class Published:
 
     version: str
     code_sha256: str
+
+
+PublishAction = Literal["code", "config", "none"]
+
+CONFIGURATION_FIELDS: tuple[str, ...] = (
+    "Role",
+    "Handler",
+    "Runtime",
+    "MemorySize",
+    "Timeout",
+    "Environment",
+    "Layers",
+    "Architectures",
+    "EphemeralStorage",
+    "TracingConfig",
+    "VpcConfig",
+    "DeadLetterConfig",
+    "KMSKeyArn",
+    "FileSystemConfigs",
+    "LoggingConfig",
+    "SnapStart",
+    "PackageType",
+)
+
+
+@dataclass(frozen=True)
+class PublishDecision:
+    """What one function needs this run to publish, and why.
+
+    Attributes:
+        action: code runs UpdateFunctionCode with publish, config publishes $LATEST as it stands,
+            none publishes nothing and leaves the aliases where they are.
+        version: The version every alias already serves when action is none, otherwise empty.
+        code_sha256: The CodeSha256 of $LATEST, which PublishVersion is pinned to under config.
+        drift: The configuration fields, and CodeSha256, in which $LATEST differs from an alias's
+            version. Names only: environment values are never reported.
+    """
+
+    action: PublishAction
+    version: str
+    code_sha256: str
+    drift: tuple[str, ...]
+
+    def as_json(self) -> dict[str, object]:
+        """Render the decision as the JSON object the workflow reads.
+
+        Returns:
+            The decision's fields, with drift as a list.
+        """
+        return {
+            "action": self.action,
+            "version": self.version,
+            "code_sha256": self.code_sha256,
+            "drift": list(self.drift),
+        }
+
+    def describe(self, function: str) -> str:
+        """Say in one line what the run will do for the function and why.
+
+        Args:
+            function: The function name.
+
+        Returns:
+            The line, for the job log and summary.
+        """
+        if self.action == "code":
+            return f"{function}: publishing the new code."
+        if self.action == "config":
+            return f"{function}: the code is unchanged, but $LATEST differs from live in {', '.join(self.drift)}; publishing it."
+        return f"{function}: code and configuration unchanged; every alias stays on version {self.version}."
 
 
 @dataclass(frozen=True)
@@ -411,6 +486,233 @@ def verify(args: argparse.Namespace, runner: Runner) -> None:
         )
 
 
+def read_lambda_json(command: Sequence[str], what: str, runner: Runner) -> dict[str, object]:
+    """Run an AWS CLI read that prints a JSON object, and return the object.
+
+    Args:
+        command: The AWS CLI command, ending in --output json.
+        what: What is being read, for the error message.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        The parsed object.
+
+    Raises:
+        PublishPlanError: The command failed or did not print a JSON object.
+    """
+    result = runner(command)
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f"exit code {result.returncode}"
+        raise PublishPlanError(f"Could not read {what}: {detail}. Nothing has been published or moved.")
+    try:
+        parsed: object = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise PublishPlanError(f"Could not read {what}: the answer is not JSON.") from error
+    if not isinstance(parsed, dict):
+        raise PublishPlanError(f"Could not read {what}: the answer is not a JSON object.")
+    return {str(key): value for key, value in parsed.items()}
+
+
+def function_configuration(function: str, qualifier: str, region: str, runner: Runner) -> dict[str, object]:
+    """Read one version's configuration with GetFunctionConfiguration.
+
+    Args:
+        function: The function name.
+        qualifier: The version; empty reads the unqualified function, which is $LATEST.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        The configuration as Lambda reports it.
+
+    Raises:
+        PublishPlanError: The read failed.
+    """
+    qualifier_args = ["--qualifier", qualifier] if qualifier else []
+    return read_lambda_json(
+        [
+            "aws",
+            "lambda",
+            "get-function-configuration",
+            "--region",
+            region,
+            "--function-name",
+            function,
+            *qualifier_args,
+            "--output",
+            "json",
+        ],
+        f"the configuration of {function} {qualifier or '$LATEST'}",
+        runner,
+    )
+
+
+def comparable(field: str, value: object) -> object:
+    """Normalise one configuration field so equal settings compare equal whatever order Lambda lists them in.
+
+    Args:
+        field: The GetFunctionConfiguration field name.
+        value: Its value, or None when Lambda left it out.
+
+    Returns:
+        A value that compares equal exactly when the settings are the same.
+    """
+    if field == "Layers" and isinstance(value, list):
+        return sorted(str(layer.get("Arn", "")) if isinstance(layer, dict) else str(layer) for layer in value) or None
+    if field == "Environment" and isinstance(value, dict):
+        variables = value.get("Variables")
+        return variables if isinstance(variables, dict) and variables else None
+    if field == "VpcConfig" and isinstance(value, dict):
+        settings = {
+            key: sorted(str(item) for item in entry) if isinstance(entry, list) else entry
+            for key, entry in value.items()
+            if key != "VpcId" and entry not in (None, "", False, [])
+        }
+        return settings or None
+    if value in (None, {}, []):
+        return None
+    return value
+
+
+def configuration_drift(latest: dict[str, object], served: dict[str, object]) -> list[str]:
+    """Name the fields in which a version's configuration and code differ from $LATEST.
+
+    Args:
+        latest: The configuration of $LATEST.
+        served: The configuration of the version an alias points at.
+
+    Returns:
+        The differing field names, CodeSha256 first, in a fixed order; empty when they match.
+    """
+    fields = ("CodeSha256", *CONFIGURATION_FIELDS)
+    return [field for field in fields if comparable(field, latest.get(field)) != comparable(field, served.get(field))]
+
+
+def alias_target(function: str, alias: str, region: str, runner: Runner) -> tuple[str, bool]:
+    """Read where an alias points, and whether it splits traffic with another version.
+
+    Args:
+        function: The function name.
+        alias: The alias name.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        The alias's version, and True when its routing config weights another version.
+
+    Raises:
+        PublishPlanError: The read failed or named no version.
+    """
+    answer = read_lambda_json(
+        [
+            "aws",
+            "lambda",
+            "get-alias",
+            "--region",
+            region,
+            "--function-name",
+            function,
+            "--name",
+            alias,
+            "--output",
+            "json",
+        ],
+        f"alias {alias} of {function}",
+        runner,
+    )
+    version = answer.get("FunctionVersion")
+    if not isinstance(version, str) or not version:
+        raise PublishPlanError(f"Alias {alias} of {function} names no version. Nothing has been published or moved.")
+    routing = answer.get("RoutingConfig")
+    weights = routing.get("AdditionalVersionWeights") if isinstance(routing, dict) else None
+    return version, bool(weights)
+
+
+def decide_publish(
+    function: str,
+    aliases: Sequence[str],
+    source_code_hash: str,
+    region: str,
+    runner: Runner,
+) -> PublishDecision:
+    """Decide whether a function needs its new code published, only its configuration, or nothing.
+
+    Without source_code_hash the zip cannot be compared with $LATEST, so the code is always
+    published, as before; Lambda then publishes $LATEST's configuration along with it.
+
+    Args:
+        function: The function name.
+        aliases: The aliases this run moves.
+        source_code_hash: The zip's base64 sha256, empty when the caller did not give it.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        The decision.
+
+    Raises:
+        PublishPlanError: A read failed.
+    """
+    if not source_code_hash:
+        return PublishDecision(action="code", version="", code_sha256="", drift=())
+    latest = function_configuration(function, "", region, runner)
+    latest_sha = str(latest.get("CodeSha256", ""))
+    if latest_sha != source_code_hash:
+        return PublishDecision(action="code", version="", code_sha256=latest_sha, drift=("CodeSha256",))
+    drift: list[str] = []
+    versions: set[str] = set()
+    for alias in aliases:
+        version, weighted = alias_target(function, alias, region, runner)
+        versions.add(version)
+        if weighted and "RoutingConfig" not in drift:
+            drift.append("RoutingConfig")
+        if version == "$LATEST":
+            continue
+        for field in configuration_drift(latest, function_configuration(function, version, region, runner)):
+            if field not in drift:
+                drift.append(field)
+    if drift or len(versions) != 1 or versions == {"$LATEST"}:
+        return PublishDecision(
+            action="config",
+            version="",
+            code_sha256=latest_sha,
+            drift=tuple(drift) or ("FunctionVersion",),
+        )
+    return PublishDecision(action="none", version=versions.pop(), code_sha256=latest_sha, drift=())
+
+
+def publish_plan(args: argparse.Namespace, runner: Runner) -> dict[str, PublishDecision]:
+    """Decide what every deployed function needs published, and write the decisions for the workflow.
+
+    Args:
+        args: Parsed publish-plan arguments.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        Each deployed function mapped to its decision.
+
+    Raises:
+        PublishPlanError: The targets file is malformed or a read failed.
+    """
+    try:
+        targets = load_targets(Path(args.targets))
+    except PresenceError as error:
+        raise PublishPlanError(str(error)) from error
+    decisions = {
+        function: decide_publish(function, aliases, args.source_code_hash, args.region, runner)
+        for function, aliases in targets.items()
+    }
+    Path(args.out).write_text(
+        json.dumps(
+            {function: decision.as_json() for function, decision in decisions.items()},
+            separators=(",", ":"),
+        )
+    )
+    for function, decision in decisions.items():
+        print(decision.describe(function))
+    return decisions
+
+
 def smoke_event(path: str) -> dict[str, object]:
     """Build an API Gateway HTTP API payload v2 GET event for a path, as the Lambda Web Adapter accepts it.
 
@@ -602,7 +904,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         argv: Arguments after the program name.
 
     Returns:
-        The parsed namespace, with command set to presence, verify or smoke.
+        The parsed namespace, with command set to presence, publish-plan, verify or smoke.
     """
     parser = argparse.ArgumentParser(description="Plan and verify a lambda-api deploy.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -621,6 +923,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     verify_parser.add_argument("--region", required=True)
     verify_parser.add_argument("--source-code-hash", default="")
 
+    publish_plan_parser = commands.add_parser("publish-plan")
+    publish_plan_parser.add_argument("--targets", required=True)
+    publish_plan_parser.add_argument("--region", required=True)
+    publish_plan_parser.add_argument("--source-code-hash", default="")
+    publish_plan_parser.add_argument("--out", required=True)
+
     smoke_parser = commands.add_parser("smoke")
     smoke_parser.add_argument("--targets", required=True)
     smoke_parser.add_argument("--requested", required=True)
@@ -634,7 +942,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str], runner: Runner = aws_runner, sleeper: Sleeper = time.sleep) -> int:
-    """Run the presence, verify or smoke command.
+    """Run the presence, publish-plan, verify or smoke command.
 
     Args:
         argv: Arguments after the program name.
@@ -656,10 +964,13 @@ def main(argv: list[str], runner: Runner = aws_runner, sleeper: Sleeper = time.s
         if args.result_out:
             Path(args.result_out).write_text(f"invoke={line}\n")
         return code
-    if args.command == "verify":
+    if args.command in {"publish-plan", "verify"}:
         try:
-            verify(args, runner)
-        except VerifyError as error:
+            if args.command == "publish-plan":
+                publish_plan(args, runner)
+            else:
+                verify(args, runner)
+        except (PublishPlanError, VerifyError) as error:
             print(f"::error::{error}", file=sys.stderr)
             return 1
         return 0

@@ -111,10 +111,10 @@ on:
         default: ""
     outputs:
       published-versions:
-        description: "JSON object mapping each function name to the version this run published."
+        description: "JSON object mapping each function name to the version its aliases serve after this run: the version it published, or the version they already served when neither the code nor the configuration changed."
         value: ${{ jobs.deploy.outputs.published-versions }}
       alias-moves:
-        description: "JSON list of {function, alias, from, to} for every alias this run moved."
+        description: "JSON list of {function, alias, from, to} for every alias this run moved. An alias already on an unchanged version is not moved and not listed."
         value: ${{ jobs.deploy.outputs.alias-moves }}
       skipped:
         description: "true when s3-key was empty and nothing was deployed. With allow-unprovisioned, also true when the targets were unset or none of the target functions was provisioned."
@@ -322,6 +322,22 @@ jobs:
             echo "${FUNCTION}:${ALIAS} is on version ${FROM}."
           done < <(jq -r 'to_entries[] | .key as $f | .value[] | [$f, .] | @tsv' "$STATE_DIR/targets.json")
 
+      - name: Decide what each function needs published
+        if: steps.presence.outputs.any-present == 'true'
+        env:
+          SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          while read -r FUNCTION; do
+            aws lambda wait function-updated-v2 --region "$AWS_REGION_INPUT" --function-name "$FUNCTION"
+          done < <(jq -r 'keys[]' "$STATE_DIR/targets.json")
+          python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py publish-plan \
+            --targets "$STATE_DIR/targets.json" \
+            --region "$AWS_REGION_INPUT" \
+            --source-code-hash "$SOURCE_CODE_HASH" \
+            --out "$STATE_DIR/decisions.json"
+
       - name: Publish a version of each function
         id: publish
         if: steps.presence.outputs.any-present == 'true'
@@ -340,9 +356,32 @@ jobs:
           fi
 
           while read -r FUNCTION; do
+            ACTION=$(jq -r --arg function "$FUNCTION" '.[$function].action' "$STATE_DIR/decisions.json")
+            if [ "$ACTION" = "none" ]; then
+              VERSION=$(jq -r --arg function "$FUNCTION" '.[$function].version' "$STATE_DIR/decisions.json")
+              CODE_SHA=$(jq -r --arg function "$FUNCTION" '.[$function].code_sha256' "$STATE_DIR/decisions.json")
+              jq --arg function "$FUNCTION" --arg version "$VERSION" --arg sha "$CODE_SHA" \
+                '.[$function] = {version: $version, code_sha256: $sha}' \
+                "$STATE_DIR/published.json" > "$STATE_DIR/published.next"
+              mv "$STATE_DIR/published.next" "$STATE_DIR/published.json"
+              echo "${FUNCTION} code and configuration are unchanged, so nothing was published; its aliases stay on version ${VERSION}."
+              continue
+            fi
+
             aws lambda wait function-updated-v2 --region "$AWS_REGION_INPUT" --function-name "$FUNCTION"
 
-            if ! VERSION=$(aws lambda update-function-code \
+            if [ "$ACTION" = "config" ]; then
+              LATEST_SHA=$(jq -r --arg function "$FUNCTION" '.[$function].code_sha256' "$STATE_DIR/decisions.json")
+              if ! VERSION=$(aws lambda publish-version \
+                  --region "$AWS_REGION_INPUT" \
+                  --function-name "$FUNCTION" \
+                  --code-sha256 "$LATEST_SHA" \
+                  --query Version \
+                  --output text); then
+                echo "::error::PublishVersion failed on ${FUNCTION}. No alias has moved."
+                exit 1
+              fi
+            elif ! VERSION=$(aws lambda update-function-code \
                 --region "$AWS_REGION_INPUT" \
                 --function-name "$FUNCTION" \
                 --s3-bucket "$BUCKET" \
@@ -355,7 +394,7 @@ jobs:
               exit 1
             fi
             if ! [[ "$VERSION" =~ ^[0-9]+$ ]]; then
-              echo "::error::UpdateFunctionCode on ${FUNCTION} returned version '${VERSION}' rather than a published version. No alias has moved."
+              echo "::error::Publishing ${FUNCTION} returned version '${VERSION}' rather than a published version. No alias has moved."
               exit 1
             fi
 
@@ -398,6 +437,10 @@ jobs:
             ALIAS=$(jq -r '.alias' <<< "$ENTRY")
             FROM=$(jq -r '.from' <<< "$ENTRY")
             TO=$(jq -r --arg function "$FUNCTION" '.[$function].version' "$STATE_DIR/published.json")
+            if [ "$(jq -r --arg function "$FUNCTION" '.[$function].action' "$STATE_DIR/decisions.json")" = "none" ]; then
+              echo "${FUNCTION}:${ALIAS} already serves version ${TO}, so it is left where it is."
+              continue
+            fi
             if aws lambda update-alias \
                 --region "$AWS_REGION_INPUT" \
                 --function-name "$FUNCTION" \
@@ -524,6 +567,8 @@ jobs:
           [ -f "$PLAN" ] || : > "$PLAN"
           [ -f "$MOVED" ] || : > "$MOVED"
           [ -f "$PUBLISHED" ] || echo '{}' > "$PUBLISHED"
+          DECISIONS="$STATE_DIR/decisions.json"
+          [ -f "$DECISIONS" ] || echo '{}' > "$DECISIONS"
           {
             echo "## Lambda deploy: ${ENVIRONMENT}"
             echo
@@ -543,12 +588,22 @@ jobs:
             echo
             echo "| Function | Alias | Before | After | Status |"
             echo "| --- | --- | --- | --- | --- |"
-            jq -r -s --slurpfile moved "$MOVED" --slurpfile published "$PUBLISHED" '
+            jq -r -s --slurpfile moved "$MOVED" --slurpfile published "$PUBLISHED" --slurpfile decisions "$DECISIONS" '
               .[] as $p
               | ([$moved[] | select(.function == $p.function and .alias == $p.alias)] | first) as $m
               | ($published[0][$p.function].version // "") as $v
-              | "| `\($p.function)` | `\($p.alias)` | \($p.from) | \(if $m then $m.to elif $v != "" then "\($v) published" else "-" end) | \(if $m then "moved" else "**not moved**" end) |"
+              | ($decisions[0][$p.function].action // "") as $a
+              | "| `\($p.function)` | `\($p.alias)` | \($p.from) | \(if $m then $m.to elif $a == "none" then $p.from elif $v != "" then "\($v) published" else "-" end) | \(if $m then "moved" elif $a == "none" then "unchanged" else "**not moved**" end) |"
             ' "$PLAN"
+            if [ "$(jq 'length' "$DECISIONS")" != "0" ]; then
+              echo
+              echo "| Function | Published | Why |"
+              echo "| --- | --- | --- |"
+              jq -r '
+                to_entries[]
+                | "| `\(.key)` | \(if .value.action == "code" then "new code" elif .value.action == "config" then "configuration only" else "nothing" end) | \(if .value.action == "none" then "code and configuration match the version every alias serves" elif (.value.drift | length) > 0 then "differs in \(.value.drift | join(", "))" else "source-code-hash not given" end) |"
+              ' "$DECISIONS"
+            fi
             if [ -f "$STATE_DIR/verify.txt" ]; then
               echo
               echo "Alias check: $(sed 's/^verify=//' "$STATE_DIR/verify.txt")"

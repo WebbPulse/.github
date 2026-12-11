@@ -67,8 +67,9 @@ One line each, pointing at the section that documents the inputs, secrets and be
   arm64 zip of a Python Lambda monolith with precompiled bytecode, smoke-imports every
   entrypoint, and uploads it to S3 under its content hash.
 - [`lambda-api-deploy.yml`](.github/workflows/README.md#lambda-api-deployyml) publishes
-  that zip to every function of a `lambda-api` module, moves and verifies the aliases,
-  and smoke tests them by invoke and by URL.
+  that zip to every function of a `lambda-api` module, or only its new configuration
+  when the code is unchanged (since 3.84.0), moves and verifies the aliases, and smoke
+  tests them by invoke and by URL.
 - [`spa-deploy.yml`](.github/workflows/README.md#spa-deployyml) builds a frontend, syncs
   it to S3 in three ordered passes so the site is never briefly broken, and invalidates
   CloudFront. It resolves the deploy environment from the branch and reads its target

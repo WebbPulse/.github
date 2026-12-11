@@ -1298,6 +1298,25 @@ with an HTTP API v2 `GET` event (`smoke-invoke-function`), and optionally probes
 Deploys to one environment run one at a time (`concurrency` on the environment, never
 cancelled).
 
+Since 3.84.0 (PLAT-276) it first decides, per function, what needs publishing. With
+`source-code-hash` set it reads `$LATEST` and the version each target alias serves, and:
+
+- publishes the new code, as before, when `$LATEST`'s CodeSha256 is not the zip's;
+- runs `publish-version` pinned to `$LATEST`'s CodeSha256 when the code is unchanged but
+  the served version differs from `$LATEST` in its code or in any of `Role`, `Handler`,
+  `Runtime`, `MemorySize`, `Timeout`, environment variables, layer ARNs, `Architectures`,
+  `EphemeralStorage`, `TracingConfig`, `VpcConfig`, `DeadLetterConfig`, `KMSKeyArn`,
+  `FileSystemConfigs`, `LoggingConfig`, `SnapStart` or `PackageType`, or when the
+  aliases are on different versions, on `$LATEST`, or weighted; so a Terraform-only
+  change applied under `code_delivery = "ci"` reaches `live` on the next deploy, which the
+  `lambda-api` module's `api_live_alias_serves_current_configuration` check (2.66.0) flags;
+- publishes nothing and moves no alias when neither changed. `published-versions` then
+  names the version the aliases already serve, `alias-moves` leaves them out, and the
+  check and smokes still run.
+
+The job summary lists each decision and the drifted field names; environment values are
+never printed. Without `source-code-hash` every function publishes its code, as before.
+
 An empty `s3-key` skips the deploy with a notice, so it can follow a zip job that
 skipped its upload; `require-deploy: true` turns that, and a missing target function,
 into a failure. `allow-unprovisioned: true` lets the first deploy run before the
@@ -1336,8 +1355,8 @@ checked out at `tooling-ref`.
 
 | Output | Notes |
 | --- | --- |
-| `published-versions` | JSON object of function name to the version this run published. |
-| `alias-moves` | JSON list of `{function, alias, from, to}` for every alias moved. |
+| `published-versions` | JSON object of function name to the version its aliases serve after this run: the one it published, or, since 3.84.0, the one they already served when nothing changed. |
+| `alias-moves` | JSON list of `{function, alias, from, to}` for every alias moved; an unchanged function's aliases are not moved. |
 | `skipped` | `true` when nothing was deployed. |
 | `deployed-functions` | JSON list of the target functions deployed to. |
 | `skipped-functions` | JSON list of targets skipped because they do not exist yet. |
