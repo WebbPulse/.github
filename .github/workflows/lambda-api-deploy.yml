@@ -1,0 +1,574 @@
+name: Lambda API Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment the job binds to. The role variable is read from it, and deploys to one environment run one at a time."
+        type: string
+        required: true
+      s3-bucket:
+        description: "Bucket holding the zip, python-lambda-zip.yml's s3-bucket output."
+        type: string
+        required: true
+      s3-key:
+        description: "Key of the zip, python-lambda-zip.yml's s3-key output. Empty skips the deploy: the job succeeds with a summary line and makes no AWS call, so it can follow a zip job that skipped its upload."
+        type: string
+        required: true
+      s3-object-version:
+        description: "Version id of the object. Empty deploys the current object at the key."
+        type: string
+        required: false
+        default: ""
+      source-code-hash:
+        description: "Base64 sha256 of the zip. When set, every published version's CodeSha256 must equal it, or no alias moves."
+        type: string
+        required: false
+        default: ""
+      deploy-targets:
+        description: >-
+          JSON object mapping each function name to the list of aliases that move to its new
+          version, the lambda-api module's deploy_targets output, for example
+          {"app-production-api": ["live"], "app-production-worker": ["live"]}. Empty reads the
+          variable named by deploy-targets-variable.
+        type: string
+        required: false
+        default: ""
+      deploy-targets-variable:
+        description: "Environment variable holding deploy-targets."
+        type: string
+        required: false
+        default: "LAMBDA_DEPLOY_TARGETS"
+      aws-region:
+        description: "AWS region of the functions and the bucket."
+        type: string
+        required: false
+        default: "us-west-2"
+      role-to-assume:
+        description: "IAM role ARN assumed through GitHub OIDC. Empty reads the variable named by role-arn-variable."
+        type: string
+        required: false
+        default: ""
+      role-arn-variable:
+        description: "Environment variable holding the role ARN."
+        type: string
+        required: false
+        default: "AWS_DEPLOY_ROLE_ARN"
+      smoke-url:
+        description: "Base URL checked after the aliases move, for example the API's execute-api URL. Empty reads the variable named by smoke-url-variable; when that is empty or unset too, the check is skipped."
+        type: string
+        required: false
+        default: ""
+      smoke-url-variable:
+        description: "Environment variable holding smoke-url, for example API_URL. Empty reads no variable."
+        type: string
+        required: false
+        default: ""
+      smoke-path:
+        description: "Path appended to smoke-url. The check passes on any 2xx answer."
+        type: string
+        required: false
+        default: "/health"
+      smoke-invoke-function:
+        description: "A function in deploy-targets whose aliases are invoked directly after they move, with an HTTP API v2 GET event for smoke-invoke-path; each must answer statusCode 200. This tests the version just published even while the HTTP API still routes elsewhere. Empty, the default, skips it. The deploy role needs lambda:InvokeFunction on the aliases."
+        type: string
+        required: false
+        default: ""
+      smoke-invoke-path:
+        description: "Path of the GET event the invoke smoke sends."
+        type: string
+        required: false
+        default: "/health"
+      smoke-attempts:
+        description: "How many times the smoke check is tried, five seconds apart, before the job fails."
+        type: number
+        required: false
+        default: 6
+      require-deploy:
+        description: "true fails the job when it would publish nothing: an empty s3-key, or a target function that does not exist. false, the default, skips those with a notice and succeeds."
+        type: boolean
+        required: false
+        default: false
+      allow-unprovisioned:
+        description: "true lets a first deploy that runs before the Terraform apply succeed with a notice: an empty deploy-targets and unset targets variable, and a target function Lambda answers ResourceNotFoundException for, are skipped as not provisioned yet, even with require-deploy. AccessDeniedException always fails: grant the deploy role GetFunction on the planned function ARN. Never covers an empty s3-key or a failed publish. false, the default, fails on those as before."
+        type: boolean
+        required: false
+        default: false
+      runner:
+        description: "Runner label."
+        type: string
+        required: false
+        default: "ubuntu-24.04"
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/lambda-api-deploy this workflow checks out and runs. Empty,
+          the default, uses the commit this workflow was called at (job.workflow_sha), so a
+          caller that pins uses: by SHA runs the script from that same SHA. Set it only to
+          override that commit. On WebbPulse/.github itself the commit under test is used
+          instead.
+        type: string
+        required: false
+        default: ""
+    outputs:
+      published-versions:
+        description: "JSON object mapping each function name to the version this run published."
+        value: ${{ jobs.deploy.outputs.published-versions }}
+      alias-moves:
+        description: "JSON list of {function, alias, from, to} for every alias this run moved."
+        value: ${{ jobs.deploy.outputs.alias-moves }}
+      skipped:
+        description: "true when s3-key was empty and nothing was deployed. With allow-unprovisioned, also true when the targets were unset or none of the target functions was provisioned."
+        value: ${{ jobs.deploy.outputs.skipped }}
+      deployed-functions:
+        description: "JSON list of the target functions that exist and that this run deployed to. [] when nothing was deployed."
+        value: ${{ jobs.deploy.outputs.deployed-functions }}
+      skipped-functions:
+        description: "JSON list of the target functions skipped because they do not exist yet. Terraform has not created them; the next deploy after the apply ships them."
+        value: ${{ jobs.deploy.outputs.skipped-functions }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: lambda-api-deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      published-versions: ${{ steps.publish.outputs.published-versions }}
+      alias-moves: ${{ steps.aliases.outputs.alias-moves }}
+      skipped: ${{ (inputs.allow-unprovisioned && steps.presence.outputs.any-present == 'false') && 'true' || steps.values.outputs.skipped }}
+      deployed-functions: ${{ steps.presence.outputs.deployed-functions || '[]' }}
+      skipped-functions: ${{ steps.presence.outputs.skipped-functions || '[]' }}
+    env:
+      AWS_REGION_INPUT: ${{ inputs.aws-region }}
+    steps:
+      - name: Resolve and validate the inputs
+        id: values
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          BUCKET: ${{ inputs.s3-bucket }}
+          KEY: ${{ inputs.s3-key }}
+          REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
+          ALLOW_UNPROVISIONED: ${{ inputs.allow-unprovisioned }}
+          TARGETS_INPUT: ${{ inputs.deploy-targets }}
+          TARGETS_VARIABLE: ${{ inputs.deploy-targets-variable }}
+          TARGETS_FROM_VARIABLE: ${{ inputs.deploy-targets-variable != '' && vars[inputs.deploy-targets-variable] || '' }}
+          SMOKE_URL_INPUT: ${{ inputs.smoke-url }}
+          SMOKE_URL_FROM_VARIABLE: ${{ inputs.smoke-url-variable != '' && vars[inputs.smoke-url-variable] || '' }}
+          SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
+          SMOKE_INVOKE_PATH: ${{ inputs.smoke-invoke-path }}
+          ROLE_INPUT: ${{ inputs.role-to-assume }}
+          ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
+          ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          mkdir -p "$STATE_DIR"
+
+          if [ -z "$KEY" ]; then
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            echo "skip-reason=s3-key" >> "$GITHUB_OUTPUT"
+            if [ "$REQUIRE_DEPLOY" = "true" ]; then
+              echo "::error::require-deploy is true, but s3-key is empty, so the deploy to ${ENVIRONMENT} would publish nothing. The zip job skipped its upload; check that the environment sets its artifact bucket."
+              exit 1
+            fi
+            echo "::notice::s3-key is empty, so the deploy to ${ENVIRONMENT} is skipped. Nothing was published and no alias moved."
+            exit 0
+          fi
+          DEPLOY_TARGETS="${TARGETS_INPUT:-$TARGETS_FROM_VARIABLE}"
+          SMOKE_URL="${SMOKE_URL_INPUT:-$SMOKE_URL_FROM_VARIABLE}"
+          if [ -z "$DEPLOY_TARGETS" ] && [ -n "$BUCKET" ] && [ "$ALLOW_UNPROVISIONED" = "true" ]; then
+            echo "::notice::deploy-targets is empty and vars.${TARGETS_VARIABLE} is not set on the ${ENVIRONMENT} environment, so the deploy is skipped as not provisioned yet. Set the variable from the lambda-api module's deploy_targets output after the Terraform apply."
+            {
+              echo "skipped=true"
+              echo "skip-reason=deploy-targets"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+          if [ -z "$BUCKET" ]; then
+            echo "::error::s3-key is set, but s3-bucket is empty."
+            exit 1
+          fi
+
+          if [ -z "$DEPLOY_TARGETS" ]; then
+            echo "::error::deploy-targets is empty and vars.${TARGETS_VARIABLE} is not set on the ${ENVIRONMENT} environment."
+            exit 1
+          fi
+          if ! printf '%s' "$DEPLOY_TARGETS" | jq -e '
+              type == "object"
+              and length > 0
+              and all(to_entries[];
+                (.key | test("^[A-Za-z0-9_-]{1,64}$"))
+                and (.value | (type == "string") or (type == "array" and length > 0 and all(.[]; type == "string"))))
+            ' > /dev/null 2>&1; then
+            echo "::error::deploy-targets must be a non-empty JSON object mapping each function name to a non-empty list of alias names."
+            exit 1
+          fi
+          printf '%s' "$DEPLOY_TARGETS" \
+            | jq -c 'with_entries(.value |= (if type == "string" then [.] else . end | unique))' \
+            > "$STATE_DIR/targets.json"
+          BAD_ALIAS=$(jq -r '[.[][] | select(test("^(?!^[0-9]+$)[A-Za-z0-9_-]{1,128}$") | not)] | first // ""' "$STATE_DIR/targets.json")
+          if [ -n "$BAD_ALIAS" ]; then
+            echo "::error::'${BAD_ALIAS}' is not an alias name. An alias is 1 to 128 letters, digits, hyphens and underscores, and not a number."
+            exit 1
+          fi
+
+          if [ -n "$SMOKE_INVOKE_FUNCTION" ] && ! jq -e --arg function "$SMOKE_INVOKE_FUNCTION" 'has($function)' "$STATE_DIR/targets.json" > /dev/null; then
+            echo "::error::smoke-invoke-function ${SMOKE_INVOKE_FUNCTION} is not one of the deploy targets."
+            exit 1
+          fi
+          if [ -n "$SMOKE_INVOKE_FUNCTION" ] && [[ "$SMOKE_INVOKE_PATH" != /* ]]; then
+            echo "::error::smoke-invoke-path must start with /."
+            exit 1
+          fi
+
+          if [ -n "$SMOKE_URL" ] && ! [[ "$SMOKE_URL" =~ ^https?:// ]]; then
+            echo "::error::smoke-url must start with http:// or https://."
+            exit 1
+          fi
+
+          ROLE="${ROLE_INPUT:-$ROLE_FROM_VARIABLE}"
+          if [ -z "$ROLE" ]; then
+            echo "::error::role-to-assume is empty and vars.${ROLE_VARIABLE} is not set on the ${ENVIRONMENT} environment."
+            exit 1
+          fi
+          {
+            echo "role=${ROLE}"
+            echo "smoke-url=${SMOKE_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials via OIDC
+        if: steps.values.outputs.skipped != 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ steps.values.outputs.role }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        if: steps.values.outputs.skipped != 'true'
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the deploy script
+        if: steps.values.outputs.skipped != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .lambda-api-deploy-tooling
+          sparse-checkout: tools/lambda-api-deploy
+          persist-credentials: false
+
+      - name: Skip the functions that do not exist yet
+        id: presence
+        if: steps.values.outputs.skipped != 'true'
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
+          ALLOW_UNPROVISIONED: ${{ inputs.allow-unprovisioned }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          STRICT_ARGS=()
+          if [ "$REQUIRE_DEPLOY" = "true" ]; then
+            STRICT_ARGS+=(--require-deploy)
+          fi
+          if [ "$ALLOW_UNPROVISIONED" = "true" ]; then
+            STRICT_ARGS+=(--allow-unprovisioned)
+          fi
+          python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py presence \
+            --targets "$STATE_DIR/targets.json" \
+            --requested-out "$STATE_DIR/requested.json" \
+            --region "$AWS_REGION_INPUT" \
+            --environment "$ENVIRONMENT" \
+            "${STRICT_ARGS[@]}"
+
+      - name: Read the current alias versions
+        if: steps.presence.outputs.any-present == 'true'
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          : > "$STATE_DIR/plan.jsonl"
+          while IFS=$'\t' read -r FUNCTION ALIAS; do
+            if ! FROM=$(aws lambda get-alias \
+                --region "$AWS_REGION_INPUT" \
+                --function-name "$FUNCTION" \
+                --name "$ALIAS" \
+                --query FunctionVersion \
+                --output text); then
+              echo "::error::Could not read alias ${ALIAS} of ${FUNCTION}. Nothing has been published or moved."
+              exit 1
+            fi
+            jq -cn --arg function "$FUNCTION" --arg alias "$ALIAS" --arg from "$FROM" \
+              '{function: $function, alias: $alias, from: $from}' >> "$STATE_DIR/plan.jsonl"
+            echo "${FUNCTION}:${ALIAS} is on version ${FROM}."
+          done < <(jq -r 'to_entries[] | .key as $f | .value[] | [$f, .] | @tsv' "$STATE_DIR/targets.json")
+
+      - name: Publish a version of each function
+        id: publish
+        if: steps.presence.outputs.any-present == 'true'
+        env:
+          BUCKET: ${{ inputs.s3-bucket }}
+          KEY: ${{ inputs.s3-key }}
+          OBJECT_VERSION: ${{ inputs.s3-object-version }}
+          SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          echo '{}' > "$STATE_DIR/published.json"
+          OBJECT_VERSION_ARGS=()
+          if [ -n "$OBJECT_VERSION" ]; then
+            OBJECT_VERSION_ARGS=(--s3-object-version "$OBJECT_VERSION")
+          fi
+
+          while read -r FUNCTION; do
+            aws lambda wait function-updated-v2 --region "$AWS_REGION_INPUT" --function-name "$FUNCTION"
+
+            if ! VERSION=$(aws lambda update-function-code \
+                --region "$AWS_REGION_INPUT" \
+                --function-name "$FUNCTION" \
+                --s3-bucket "$BUCKET" \
+                --s3-key "$KEY" \
+                "${OBJECT_VERSION_ARGS[@]}" \
+                --publish \
+                --query Version \
+                --output text); then
+              echo "::error::UpdateFunctionCode failed on ${FUNCTION}. No alias has moved."
+              exit 1
+            fi
+            if ! [[ "$VERSION" =~ ^[0-9]+$ ]]; then
+              echo "::error::UpdateFunctionCode on ${FUNCTION} returned version '${VERSION}' rather than a published version. No alias has moved."
+              exit 1
+            fi
+
+            aws lambda wait function-updated-v2 --region "$AWS_REGION_INPUT" --function-name "$FUNCTION"
+            aws lambda wait published-version-active --region "$AWS_REGION_INPUT" --function-name "$FUNCTION" --qualifier "$VERSION"
+
+            CODE_SHA=$(aws lambda get-function-configuration \
+              --region "$AWS_REGION_INPUT" \
+              --function-name "$FUNCTION" \
+              --qualifier "$VERSION" \
+              --query CodeSha256 \
+              --output text)
+            if [ -n "$SOURCE_CODE_HASH" ] && [ "$CODE_SHA" != "$SOURCE_CODE_HASH" ]; then
+              echo "::error::${FUNCTION} version ${VERSION} has CodeSha256 ${CODE_SHA}, not the expected ${SOURCE_CODE_HASH}. No alias has moved."
+              exit 1
+            fi
+
+            jq --arg function "$FUNCTION" --arg version "$VERSION" --arg sha "$CODE_SHA" \
+              '.[$function] = {version: $version, code_sha256: $sha}' \
+              "$STATE_DIR/published.json" > "$STATE_DIR/published.next"
+            mv "$STATE_DIR/published.next" "$STATE_DIR/published.json"
+            echo "Published ${FUNCTION} version ${VERSION}, CodeSha256 ${CODE_SHA}."
+          done < <(jq -r 'keys[]' "$STATE_DIR/targets.json")
+
+          if [ -z "$SOURCE_CODE_HASH" ]; then
+            echo "::notice::source-code-hash was not given, so the published code was not checked against it."
+          fi
+          echo "published-versions=$(jq -c 'map_values(.version)' "$STATE_DIR/published.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Move the aliases
+        id: aliases
+        if: steps.presence.outputs.any-present == 'true'
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          : > "$STATE_DIR/moved.jsonl"
+          FAILED=""
+          while read -r ENTRY; do
+            FUNCTION=$(jq -r '.function' <<< "$ENTRY")
+            ALIAS=$(jq -r '.alias' <<< "$ENTRY")
+            FROM=$(jq -r '.from' <<< "$ENTRY")
+            TO=$(jq -r --arg function "$FUNCTION" '.[$function].version' "$STATE_DIR/published.json")
+            if aws lambda update-alias \
+                --region "$AWS_REGION_INPUT" \
+                --function-name "$FUNCTION" \
+                --name "$ALIAS" \
+                --function-version "$TO" \
+                --routing-config '{"AdditionalVersionWeights":{}}' \
+                --output json > /dev/null; then
+              jq -c --arg to "$TO" '. + {to: $to}' <<< "$ENTRY" >> "$STATE_DIR/moved.jsonl"
+              echo "Moved ${FUNCTION}:${ALIAS} from ${FROM} to ${TO}."
+            else
+              FAILED="${FUNCTION}:${ALIAS}"
+              break
+            fi
+          done < "$STATE_DIR/plan.jsonl"
+
+          echo "alias-moves=$(jq -cs '.' "$STATE_DIR/moved.jsonl")" >> "$GITHUB_OUTPUT"
+          if [ -n "$FAILED" ]; then
+            MOVED=$(jq -r '"\(.function):\(.alias)"' "$STATE_DIR/moved.jsonl" | paste -sd, -)
+            echo "::error::UpdateAlias failed on ${FAILED}. Already moved: ${MOVED:-none}. Not moved: ${FAILED} and every alias after it. The job summary has the rollback commands."
+            exit 1
+          fi
+
+      - name: Verify the aliases serve the published code
+        if: steps.presence.outputs.any-present == 'true'
+        env:
+          SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          if python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py verify \
+              --targets "$STATE_DIR/targets.json" \
+              --published "$STATE_DIR/published.json" \
+              --region "$AWS_REGION_INPUT" \
+              --source-code-hash "$SOURCE_CODE_HASH"; then
+            echo "verify=every alias serves the version this run published, with the expected CodeSha256" > "$STATE_DIR/verify.txt"
+          else
+            echo "verify=FAILED, see the job log" > "$STATE_DIR/verify.txt"
+            exit 1
+          fi
+
+      - name: Smoke the published alias by invoke
+        if: inputs.smoke-invoke-function != '' && steps.presence.outputs.any-present == 'true'
+        env:
+          SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
+          SMOKE_INVOKE_PATH: ${{ inputs.smoke-invoke-path }}
+          SMOKE_ATTEMPTS: ${{ inputs.smoke-attempts }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py smoke \
+            --targets "$STATE_DIR/targets.json" \
+            --requested "$STATE_DIR/requested.json" \
+            --function "$SMOKE_INVOKE_FUNCTION" \
+            --path "$SMOKE_INVOKE_PATH" \
+            --region "$AWS_REGION_INPUT" \
+            --attempts "$SMOKE_ATTEMPTS" \
+            --result-out "$STATE_DIR/invoke.txt"
+
+      - name: Smoke check
+        if: steps.values.outputs.smoke-url != '' && steps.presence.outputs.any-present == 'true'
+        env:
+          SMOKE_URL: ${{ steps.values.outputs.smoke-url }}
+          SMOKE_PATH: ${{ inputs.smoke-path }}
+          SMOKE_ATTEMPTS: ${{ inputs.smoke-attempts }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          URL="${SMOKE_URL%/}"
+          if [ -n "$SMOKE_PATH" ]; then
+            URL="${URL}/${SMOKE_PATH#/}"
+          fi
+          STATUS=""
+          for ATTEMPT in $(seq 1 "$SMOKE_ATTEMPTS"); do
+            STATUS=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 15 "$URL" || true)
+            if [[ "$STATUS" =~ ^2[0-9][0-9]$ ]]; then
+              echo "${URL} answered ${STATUS} on attempt ${ATTEMPT}."
+              echo "smoke=${URL} answered ${STATUS}" > "$STATE_DIR/smoke.txt"
+              exit 0
+            fi
+            echo "${URL} answered '${STATUS}' on attempt ${ATTEMPT} of ${SMOKE_ATTEMPTS}."
+            if [ "$ATTEMPT" -lt "$SMOKE_ATTEMPTS" ]; then
+              sleep 5
+            fi
+          done
+          echo "smoke=${URL} answered ${STATUS:-nothing}, FAILED" > "$STATE_DIR/smoke.txt"
+          echo "::error::The smoke check of ${URL} failed after ${SMOKE_ATTEMPTS} attempts. The aliases have already moved; the job summary has the rollback commands."
+          exit 1
+
+      - name: Summarise the deploy
+        if: always()
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          BUCKET: ${{ inputs.s3-bucket }}
+          KEY: ${{ inputs.s3-key }}
+          OBJECT_VERSION: ${{ inputs.s3-object-version }}
+          SOURCE_CODE_HASH: ${{ inputs.source-code-hash }}
+          SKIPPED: ${{ steps.values.outputs.skipped }}
+          SKIP_REASON: ${{ steps.values.outputs.skip-reason }}
+          REQUIRE_DEPLOY: ${{ inputs.require-deploy }}
+          TARGETS_VARIABLE: ${{ inputs.deploy-targets-variable }}
+          SKIPPED_FUNCTIONS: ${{ steps.presence.outputs.skipped-functions }}
+          ANY_PRESENT: ${{ steps.presence.outputs.any-present }}
+        run: |
+          set -uo pipefail
+          if [ "$SKIPPED" = "true" ]; then
+            {
+              echo "## Lambda deploy: ${ENVIRONMENT}"
+              echo
+              if [ "$SKIP_REASON" = "deploy-targets" ]; then
+                echo "**Deploy skipped: not provisioned yet.** deploy-targets is empty and \`vars.${TARGETS_VARIABLE}\` is not set, so nothing was published and no alias moved. Set it from the lambda-api module's \`deploy_targets\` output after the Terraform apply."
+              elif [ "$REQUIRE_DEPLOY" = "true" ]; then
+                echo "**Deploy failed: s3-key is empty and require-deploy is true.** No zip was uploaded upstream, so nothing was published and no alias moved."
+              else
+                echo "**Deploy skipped: s3-key is empty.** No zip was uploaded upstream, so nothing was published and no alias moved."
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          mkdir -p "$STATE_DIR"
+          PLAN="$STATE_DIR/plan.jsonl"
+          MOVED="$STATE_DIR/moved.jsonl"
+          PUBLISHED="$STATE_DIR/published.json"
+          [ -f "$PLAN" ] || : > "$PLAN"
+          [ -f "$MOVED" ] || : > "$MOVED"
+          [ -f "$PUBLISHED" ] || echo '{}' > "$PUBLISHED"
+          {
+            echo "## Lambda deploy: ${ENVIRONMENT}"
+            echo
+            echo "Object: \`s3://${BUCKET}/${KEY}\`${OBJECT_VERSION:+ version \`${OBJECT_VERSION}\`}"
+            if [ -n "$SOURCE_CODE_HASH" ]; then
+              echo
+              echo "Expected CodeSha256: \`${SOURCE_CODE_HASH}\`"
+            fi
+            if [ -n "$SKIPPED_FUNCTIONS" ] && [ "$SKIPPED_FUNCTIONS" != "[]" ]; then
+              echo
+              echo "**Skipped, not created yet:** $(jq -r 'map("`\(.)`") | join(", ")' <<< "$SKIPPED_FUNCTIONS"). Terraform has not created them; the first deploy after the apply ships them."
+            fi
+            if [ "$ANY_PRESENT" = "false" ]; then
+              echo
+              echo "**Nothing deployed:** none of the target functions exist yet, so nothing was published and no alias moved."
+            fi
+            echo
+            echo "| Function | Alias | Before | After | Status |"
+            echo "| --- | --- | --- | --- | --- |"
+            jq -r -s --slurpfile moved "$MOVED" --slurpfile published "$PUBLISHED" '
+              .[] as $p
+              | ([$moved[] | select(.function == $p.function and .alias == $p.alias)] | first) as $m
+              | ($published[0][$p.function].version // "") as $v
+              | "| `\($p.function)` | `\($p.alias)` | \($p.from) | \(if $m then $m.to elif $v != "" then "\($v) published" else "-" end) | \(if $m then "moved" else "**not moved**" end) |"
+            ' "$PLAN"
+            if [ -f "$STATE_DIR/verify.txt" ]; then
+              echo
+              echo "Alias check: $(sed 's/^verify=//' "$STATE_DIR/verify.txt")"
+            fi
+            if [ -f "$STATE_DIR/invoke.txt" ]; then
+              echo
+              echo "Invoke smoke: $(sed 's/^invoke=//' "$STATE_DIR/invoke.txt")"
+            fi
+            if [ -f "$STATE_DIR/smoke.txt" ]; then
+              echo
+              echo "Smoke check: $(sed 's/^smoke=//' "$STATE_DIR/smoke.txt")"
+            fi
+            if [ -s "$MOVED" ]; then
+              echo
+              echo "### Rollback"
+              echo
+              echo '```sh'
+              jq -r --arg region "$AWS_REGION_INPUT" '
+                "aws lambda update-alias --region \($region) --function-name \(.function) --name \(.alias) --function-version \(.from)"
+              ' "$MOVED"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
