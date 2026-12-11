@@ -94,6 +94,33 @@ on:
         type: boolean
         required: false
         default: false
+      canary:
+        description: >-
+          The lambda-api module's canary output as JSON, for example
+          {"application_name": "app-production-api", "deployment_group_name": "live",
+          "deployment_config_name": "app-production-api-canary", "function_name": "app-production-api",
+          "alias_name": "live"}. When set, that one alias moves through a CodeDeploy deployment, which
+          shifts traffic in steps and rolls back when an alarm fires, instead of update-alias; every
+          other alias moves as before. Empty or null reads the variable named by canary-variable; when
+          that is empty too, no canary runs.
+        type: string
+        required: false
+        default: ""
+      canary-variable:
+        description: "Environment variable holding canary, for example LAMBDA_CANARY. Empty, the default, reads no variable."
+        type: string
+        required: false
+        default: ""
+      canary-wait-minutes:
+        description: "How long the job waits for the canary deployment to succeed. Past it the job stops the deployment, which rolls the alias back, and fails. Must be less than timeout-minutes."
+        type: number
+        required: false
+        default: 15
+      timeout-minutes:
+        description: "Timeout of the deploy job. Raise it with canary-wait-minutes for canary steps that take longer than the default."
+        type: number
+        required: false
+        default: 20
       runner:
         description: "Runner label."
         type: string
@@ -133,7 +160,7 @@ jobs:
   deploy:
     name: Deploy to ${{ inputs.environment }}
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     environment: ${{ inputs.environment }}
     concurrency:
       group: lambda-api-deploy-${{ inputs.environment }}
@@ -168,6 +195,11 @@ jobs:
           ROLE_INPUT: ${{ inputs.role-to-assume }}
           ROLE_VARIABLE: ${{ inputs.role-arn-variable }}
           ROLE_FROM_VARIABLE: ${{ vars[inputs.role-arn-variable] }}
+          CANARY_INPUT: ${{ inputs.canary }}
+          CANARY_VARIABLE: ${{ inputs.canary-variable }}
+          CANARY_FROM_VARIABLE: ${{ inputs.canary-variable != '' && vars[inputs.canary-variable] || '' }}
+          CANARY_WAIT_MINUTES: ${{ inputs.canary-wait-minutes }}
+          TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
@@ -220,6 +252,36 @@ jobs:
           if [ -n "$BAD_ALIAS" ]; then
             echo "::error::'${BAD_ALIAS}' is not an alias name. An alias is 1 to 128 letters, digits, hyphens and underscores, and not a number."
             exit 1
+          fi
+
+          CANARY="$CANARY_INPUT"
+          if [ -z "$CANARY" ] || [ "$CANARY" = "null" ]; then
+            CANARY="$CANARY_FROM_VARIABLE"
+          fi
+          rm -f "$STATE_DIR/canary.json"
+          if [ -n "$CANARY" ] && [ "$CANARY" != "null" ]; then
+            if ! printf '%s' "$CANARY" | jq -e '
+                type == "object"
+                and all(.application_name, .deployment_group_name, .function_name, .alias_name;
+                  type == "string" and test("^[A-Za-z0-9_.+=,@-]{1,128}$"))
+                and ((.deployment_config_name // "") | type == "string" and test("^[A-Za-z0-9_.+=,@-]{0,100}$"))
+              ' > /dev/null 2>&1; then
+              echo "::error::canary${CANARY_VARIABLE:+ (or vars.${CANARY_VARIABLE})} must be the lambda-api module's canary output: a JSON object with application_name, deployment_group_name, function_name and alias_name, and optionally deployment_config_name."
+              exit 1
+            fi
+            printf '%s' "$CANARY" \
+              | jq -c '{application_name, deployment_group_name, deployment_config_name: (.deployment_config_name // ""), function_name, alias_name}' \
+              > "$STATE_DIR/canary.json"
+            if ! jq -e --slurpfile canary "$STATE_DIR/canary.json" \
+                '(.[$canary[0].function_name] // []) | index($canary[0].alias_name) != null' \
+                "$STATE_DIR/targets.json" > /dev/null; then
+              echo "::error::The canary alias $(jq -r '"\(.function_name):\(.alias_name)"' "$STATE_DIR/canary.json") is not one of the deploy targets."
+              exit 1
+            fi
+            if ! [[ "$CANARY_WAIT_MINUTES" =~ ^[0-9]+$ ]] || [ "$CANARY_WAIT_MINUTES" -lt 1 ] || [ "$CANARY_WAIT_MINUTES" -ge "$TIMEOUT_MINUTES" ]; then
+              echo "::error::canary-wait-minutes must be a whole number of at least 1 and less than timeout-minutes (${TIMEOUT_MINUTES})."
+              exit 1
+            fi
           fi
 
           if [ -n "$SMOKE_INVOKE_FUNCTION" ] && ! jq -e --arg function "$SMOKE_INVOKE_FUNCTION" 'has($function)' "$STATE_DIR/targets.json" > /dev/null; then
@@ -427,11 +489,21 @@ jobs:
       - name: Move the aliases
         id: aliases
         if: steps.presence.outputs.any-present == 'true'
+        env:
+          CANARY_WAIT_MINUTES: ${{ inputs.canary-wait-minutes }}
+          CANARY_POLL_SECONDS: "15"
         run: |
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
           : > "$STATE_DIR/moved.jsonl"
           FAILED=""
+          FAILED_REASON=""
+          CANARY_FUNCTION=""
+          CANARY_ALIAS=""
+          if [ -f "$STATE_DIR/canary.json" ]; then
+            CANARY_FUNCTION=$(jq -r '.function_name' "$STATE_DIR/canary.json")
+            CANARY_ALIAS=$(jq -r '.alias_name' "$STATE_DIR/canary.json")
+          fi
           while read -r ENTRY; do
             FUNCTION=$(jq -r '.function' <<< "$ENTRY")
             ALIAS=$(jq -r '.alias' <<< "$ENTRY")
@@ -440,6 +512,85 @@ jobs:
             if [ "$(jq -r --arg function "$FUNCTION" '.[$function].action' "$STATE_DIR/decisions.json")" = "none" ]; then
               echo "${FUNCTION}:${ALIAS} already serves version ${TO}, so it is left where it is."
               continue
+            fi
+            if [ "$FUNCTION" = "$CANARY_FUNCTION" ] && [ "$ALIAS" = "$CANARY_ALIAS" ]; then
+              if ! CURRENT=$(aws lambda get-alias \
+                  --region "$AWS_REGION_INPUT" \
+                  --function-name "$FUNCTION" \
+                  --name "$ALIAS" \
+                  --query FunctionVersion \
+                  --output text); then
+                FAILED="${FUNCTION}:${ALIAS}"
+                FAILED_REASON="Could not read alias ${ALIAS} of ${FUNCTION} before the canary."
+                break
+              fi
+              if [ "$CURRENT" = "$TO" ]; then
+                echo "${FUNCTION}:${ALIAS} already serves version ${TO}, so no canary deployment was started."
+                echo "canary=${FUNCTION}:${ALIAS} already served version ${TO}, no deployment started" > "$STATE_DIR/canary.txt"
+                continue
+              fi
+              if ! [[ "$CURRENT" =~ ^[0-9]+$ ]]; then
+                FAILED="${FUNCTION}:${ALIAS}"
+                FAILED_REASON="Alias ${ALIAS} of ${FUNCTION} serves '${CURRENT}', not a published version, so CodeDeploy cannot shift it."
+                break
+              fi
+              APPSPEC=$(printf '{"version":0.0,"Resources":[{"api":{"Type":"AWS::Lambda::Function","Properties":{"Name":"%s","Alias":"%s","CurrentVersion":"%s","TargetVersion":"%s"}}}]}' \
+                "$FUNCTION" "$ALIAS" "$CURRENT" "$TO")
+              REVISION=$(jq -cn --arg content "$APPSPEC" '{revisionType: "AppSpecContent", appSpecContent: {content: $content}}')
+              CONFIG_ARGS=()
+              CONFIG_NAME=$(jq -r '.deployment_config_name' "$STATE_DIR/canary.json")
+              if [ -n "$CONFIG_NAME" ]; then
+                CONFIG_ARGS=(--deployment-config-name "$CONFIG_NAME")
+              fi
+              if ! DEPLOYMENT_ID=$(aws deploy create-deployment \
+                  --region "$AWS_REGION_INPUT" \
+                  --application-name "$(jq -r '.application_name' "$STATE_DIR/canary.json")" \
+                  --deployment-group-name "$(jq -r '.deployment_group_name' "$STATE_DIR/canary.json")" \
+                  "${CONFIG_ARGS[@]}" \
+                  --revision "$REVISION" \
+                  --query deploymentId \
+                  --output text); then
+                FAILED="${FUNCTION}:${ALIAS}"
+                FAILED_REASON="CreateDeployment failed for the canary of ${FUNCTION}:${ALIAS}; the alias still serves ${CURRENT}."
+                break
+              fi
+              echo "Started CodeDeploy deployment ${DEPLOYMENT_ID} shifting ${FUNCTION}:${ALIAS} from ${CURRENT} to ${TO}."
+              DEADLINE=$((SECONDS + CANARY_WAIT_MINUTES * 60))
+              STATUS=""
+              while true; do
+                STATUS=$(aws deploy get-deployment \
+                  --region "$AWS_REGION_INPUT" \
+                  --deployment-id "$DEPLOYMENT_ID" \
+                  --query deploymentInfo.status \
+                  --output text || echo "Unknown")
+                case "$STATUS" in
+                  Succeeded | Failed | Stopped) break ;;
+                esac
+                if [ "$SECONDS" -ge "$DEADLINE" ]; then
+                  break
+                fi
+                echo "Deployment ${DEPLOYMENT_ID} is ${STATUS}."
+                sleep "$CANARY_POLL_SECONDS"
+              done
+              if [ "$STATUS" = "Succeeded" ]; then
+                jq -c --arg from "$CURRENT" --arg to "$TO" '. + {from: $from, to: $to}' <<< "$ENTRY" >> "$STATE_DIR/moved.jsonl"
+                echo "canary=deployment ${DEPLOYMENT_ID} shifted ${FUNCTION}:${ALIAS} from ${CURRENT} to ${TO}" > "$STATE_DIR/canary.txt"
+                echo "Canary deployment ${DEPLOYMENT_ID} moved ${FUNCTION}:${ALIAS} from ${CURRENT} to ${TO}."
+                continue
+              fi
+              FAILED="${FUNCTION}:${ALIAS}"
+              if [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Stopped" ]; then
+                FAILED_REASON="Canary deployment ${DEPLOYMENT_ID} of ${FUNCTION}:${ALIAS} ended ${STATUS}; CodeDeploy rolled the alias back to ${CURRENT}."
+              else
+                aws deploy stop-deployment \
+                  --region "$AWS_REGION_INPUT" \
+                  --deployment-id "$DEPLOYMENT_ID" \
+                  --auto-rollback-enabled \
+                  --output json > /dev/null || true
+                FAILED_REASON="Canary deployment ${DEPLOYMENT_ID} of ${FUNCTION}:${ALIAS} was still ${STATUS} after ${CANARY_WAIT_MINUTES} minutes, so it was stopped and rolled back to ${CURRENT}."
+              fi
+              echo "canary=deployment ${DEPLOYMENT_ID} ${STATUS}, FAILED and rolled back to ${CURRENT}" > "$STATE_DIR/canary.txt"
+              break
             fi
             if aws lambda update-alias \
                 --region "$AWS_REGION_INPUT" \
@@ -459,7 +610,7 @@ jobs:
           echo "alias-moves=$(jq -cs '.' "$STATE_DIR/moved.jsonl")" >> "$GITHUB_OUTPUT"
           if [ -n "$FAILED" ]; then
             MOVED=$(jq -r '"\(.function):\(.alias)"' "$STATE_DIR/moved.jsonl" | paste -sd, -)
-            echo "::error::UpdateAlias failed on ${FAILED}. Already moved: ${MOVED:-none}. Not moved: ${FAILED} and every alias after it. The job summary has the rollback commands."
+            echo "::error::${FAILED_REASON:-UpdateAlias failed on ${FAILED}.} Already moved: ${MOVED:-none}. Not moved: ${FAILED} and every alias after it. The job summary has the rollback commands."
             exit 1
           fi
 
@@ -607,6 +758,10 @@ jobs:
             if [ -f "$STATE_DIR/verify.txt" ]; then
               echo
               echo "Alias check: $(sed 's/^verify=//' "$STATE_DIR/verify.txt")"
+            fi
+            if [ -f "$STATE_DIR/canary.txt" ]; then
+              echo
+              echo "Canary: $(sed 's/^canary=//' "$STATE_DIR/canary.txt")"
             fi
             if [ -f "$STATE_DIR/invoke.txt" ]; then
               echo

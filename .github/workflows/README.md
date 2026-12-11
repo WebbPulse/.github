@@ -1323,6 +1323,17 @@ skipped its upload; `require-deploy: true` turns that, and a missing target func
 into a failure. `allow-unprovisioned: true` lets the first deploy run before the
 Terraform apply has created the functions.
 
+Since 3.89.0 (PLAT-545) it can shift one alias through a CodeDeploy canary instead of
+`update-alias`. Pass the `lambda-api` module's `canary` output (2.74.0, `canary_enabled`)
+as `canary`, or store it in an environment variable named by `canary-variable`. After the
+versions publish, the job reads the canary alias's current version and, when it differs
+from the one just published, runs `aws deploy create-deployment` with an `AppSpecContent`
+revision naming the function, the alias, `CurrentVersion` and `TargetVersion`. It polls
+the deployment every 15 seconds for up to `canary-wait-minutes` and fails when it ends
+`Failed` or `Stopped`, which is CodeDeploy rolling the alias back on an alarm. Still
+running at the deadline, it is stopped with auto-rollback and the job fails. Every other
+alias moves with `update-alias` as before, and with no canary set nothing changes.
+
 Moved here from WebbPulse-Artifacts unchanged in behaviour. The planner and checker live
 in [`tools/lambda-api-deploy`](../../tools/lambda-api-deploy/deploy_targets.py),
 checked out at `tooling-ref`.
@@ -1349,6 +1360,10 @@ checked out at `tooling-ref`.
 | `smoke-attempts` | number | `6` | Tries, five seconds apart. |
 | `require-deploy` | boolean | `false` | Fail rather than skip when nothing would be published. |
 | `allow-unprovisioned` | boolean | `false` | Skip, with a notice, targets Terraform has not created yet. `AccessDeniedException` always fails. |
+| `canary` | string | `""` | The `lambda-api` module's `canary` output as JSON. Its alias moves through a CodeDeploy deployment. Empty or `null` reads `vars[canary-variable]`; empty too runs no canary. |
+| `canary-variable` | string | `""` | Empty reads no variable. |
+| `canary-wait-minutes` | number | `15` | How long to wait for the canary; past it the deployment is stopped and rolled back. Must be less than `timeout-minutes`. |
+| `timeout-minutes` | number | `20` | The job's timeout. Raise it with `canary-wait-minutes` for longer canary steps. |
 | `runner` | string | `ubuntu-24.04` | |
 | `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/lambda-api-deploy` runs. Empty uses `job.workflow_sha`. |
 
@@ -1372,6 +1387,9 @@ to the deploy role. The caller grants `contents: read` and `id-token: write`.
   built from the names so a function not created yet reads as `ResourceNotFoundException`.
 - `lambda:GetAlias` and `lambda:UpdateAlias` on every target alias.
 - `lambda:InvokeFunction` on the aliases of `smoke-invoke-function`, when it is set.
+- `RunCanaryDeployments`, with `canary_enabled`: `codedeploy:CreateDeployment`,
+  `GetDeployment` and `StopDeployment` (among others) on the canary's application,
+  deployment group and deployment config.
 - `s3:GetObject` and `s3:GetObjectVersion` under the artifact prefix.
 
 ### The caller

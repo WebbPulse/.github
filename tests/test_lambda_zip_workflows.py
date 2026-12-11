@@ -88,7 +88,15 @@ def test_every_script_the_workflow_runs_ships_in_its_sparse_checkout(name: str) 
 def test_the_job_is_bounded_least_privilege_and_serialised(name: str) -> None:
     """The job has a timeout, only the OIDC and read scopes, and a non-cancelling concurrency group."""
     job = only_job(name)
-    assert isinstance(job["timeout-minutes"], int)
+    timeout = job["timeout-minutes"]
+    if isinstance(timeout, str):
+        match = re.fullmatch(r"\$\{\{ inputs\.([a-z-]+) \}\}", timeout)
+        assert match is not None, timeout
+        declaration = inputs_of(name)[match.group(1)]
+        assert declaration["type"] == "number"
+        assert isinstance(declaration["default"], int)
+    else:
+        assert isinstance(timeout, int)
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
     concurrency = job["concurrency"]
     assert isinstance(concurrency, dict)
