@@ -64,7 +64,7 @@ on:
         description: "uv version installed on the runner."
         type: string
         required: false
-        default: "0.12.10"
+        default: "0.13.14"
       max-unzipped-mb:
         description: "Fail when the unzipped package passes this many MiB. Lambda's own hard limit is 250."
         type: number
