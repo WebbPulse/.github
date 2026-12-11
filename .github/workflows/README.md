@@ -3514,8 +3514,8 @@ Since 3.71.0 (PLAT-141) nobody pushes these tags by hand. Merging a pull request
 squash commit subject ends in `, release X.Y.Z` runs `.github/workflows/release.yml`, which calls
 [`release-tag.yml`](#release-tagyml) to create `vX.Y.Z` and move `v3` as the WebbPulse
 Release App, the only bypass actor on the `release-tags` ruleset. The workflow reads the
-squash commit, not the pull request: GitHub titles a one-commit squash with that commit's
-own subject, so the commit subject must carry the suffix as well as the pull request title.
+squash commit, and every WebbPulse repository squashes with the pull request title as the
+subject (PLAT-472), so the suffix belongs in the pull request title.
 
 A caller that wants no moving target at all pins the SHA instead, with the tag in a
 comment, exactly as this repository pins third party actions:
