@@ -1221,3 +1221,109 @@ def test_resolve_tooling_ref_fails_instead_of_checking_out_the_default_branch(
     assert result.returncode == 1
     assert "tooling-ref" in result.stdout
     assert output == ""
+
+
+def playwright_report_steps() -> tuple[dict[str, object], dict[str, object]]:
+    """Return typescript-ci.yml's Playwright report naming and upload steps.
+
+    Returns:
+        The naming step and the upload step.
+    """
+    steps = load_steps(workflow_jobs("typescript-ci.yml")["playwright"])
+    names = [step.get("name") for step in steps]
+    naming = steps[names.index("Name the Playwright report")]
+    upload = steps[names.index("Upload the Playwright report")]
+    return naming, upload
+
+
+def report_name(tmp_path: Path, report: str, working_directory: str) -> str:
+    """Run the naming step's script and return the artifact name it writes.
+
+    Args:
+        tmp_path: A scratch directory for the step's output file.
+        report: The playwright-report-name input.
+        working_directory: The working-directory input.
+
+    Returns:
+        The name the step writes to GITHUB_OUTPUT.
+    """
+    naming, _ = playwright_report_steps()
+    output = tmp_path / "github_output"
+    output.write_text("", encoding="utf-8")
+    environment = {
+        **os.environ,
+        "GITHUB_OUTPUT": str(output),
+        "REPORT_NAME": report,
+        "WORKING_DIRECTORY": working_directory,
+    }
+    subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", str(naming["run"])],
+        env=environment,
+        check=True,
+    )
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    key, _, value = lines[0].partition("=")
+    assert key == "name"
+    return value
+
+
+def test_playwright_report_name_input_defaults_to_derived() -> None:
+    """Callers that never set the report name keep working without a change."""
+    value = typescript_ci_input("playwright-report-name")
+    assert value["type"] == "string"
+    assert value["required"] is False
+    assert value["default"] == ""
+
+
+@pytest.mark.parametrize(
+    ("report", "working_directory", "expected"),
+    [
+        ("", "frontend", "playwright-report-frontend"),
+        ("", "frontend/dashboard", "playwright-report-frontend-dashboard"),
+        ("", "frontend/status-page", "playwright-report-frontend-status-page"),
+        ("", "./apps/web/", "playwright-report-apps-web"),
+        ("", "apps/web app_v2.1", "playwright-report-apps-web-app_v2.1"),
+        ("", ".", "playwright-report"),
+        ("", "", "playwright-report"),
+        ("e2e-chromium", "frontend", "e2e-chromium"),
+    ],
+)
+def test_playwright_report_name_is_unique_per_working_directory(
+    tmp_path: Path, report: str, working_directory: str, expected: str
+) -> None:
+    """An empty input derives the name from the directory; a set input wins."""
+    assert report_name(tmp_path, report, working_directory) == expected
+
+
+def test_playwright_report_names_differ_for_two_callers_in_one_run(
+    tmp_path: Path,
+) -> None:
+    """Two calls from different directories never collide on one artifact name."""
+    dashboard = report_name(tmp_path, "", "frontend/dashboard")
+    status_page = report_name(tmp_path, "", "frontend/status-page")
+    assert dashboard != status_page
+
+
+def test_playwright_report_is_named_before_anything_can_fail() -> None:
+    """The name is set first and ungated, so a failed checkout still uploads."""
+    steps = load_steps(workflow_jobs("typescript-ci.yml")["playwright"])
+    naming, _ = playwright_report_steps()
+    assert steps[0] == naming
+    assert "if" not in naming
+    assert naming["working-directory"] == "."
+
+
+def test_playwright_upload_uses_the_derived_name_and_keeps_traces() -> None:
+    """The upload takes the step's name and carries test-results/ for retained traces."""
+    naming, upload = playwright_report_steps()
+    inputs = upload["with"]
+    assert isinstance(inputs, dict)
+    assert inputs["name"] == f"${{{{ steps.{naming['id']}.outputs.name }}}}"
+    paths = str(inputs["path"]).splitlines()
+    assert paths == [
+        "${{ inputs.working-directory }}/playwright-report/",
+        "${{ inputs.working-directory }}/test-results/",
+    ]
+    assert inputs["if-no-files-found"] == "ignore"
+    assert upload["if"] == "always()"
