@@ -250,16 +250,19 @@ def start_floci_script() -> str:
     [
         (f"floci/floci:2.2.0@{FLOCI_DIGEST}", 0, None),
         (f"floci/floci@{FLOCI_DIGEST}", 0, None),
-        ("floci/floci:2.2.0", 0, "::warning::"),
+        ("floci/floci:2.2.0", 1, "::error::"),
         ("floci/floci:2.2.0@sha256:abc", 1, "::error::"),
         ("floci/floci:latest", 1, "::error::"),
+        (f"floci/floci:latest@{FLOCI_DIGEST}", 1, "::error::"),
+        (f"floci/floci:nightly-2026@{FLOCI_DIGEST}", 1, "::error::"),
+        (f"localhost:5000/floci/floci:2.2.0@{FLOCI_DIGEST}", 0, None),
         ("floci/floci", 1, "::error::"),
     ],
 )
-def test_floci_image_wants_a_digest_and_warns_on_a_bare_tag(
+def test_floci_image_must_pin_a_digest(
     tmp_path: Path, image: str, status: int, annotation: str | None
 ) -> None:
-    """Digests run quietly, exact tags still run with a warning, the rest fail."""
+    """Digest-pinned exact tags run quietly; tag-only, moving and bare images fail."""
     docker = tmp_path / "docker"
     docker.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     docker.chmod(0o755)

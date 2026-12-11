@@ -18,9 +18,12 @@ Static checks over every tracked file, each one silent when its ecosystem is abs
   still resolve from the registry with no lockfile.
 * `image-digest`: every `FROM`, `COPY --from` and `RUN --mount` `from` image,
   `# syntax=` directive, Terraform `image` and `image_uri`, workflow container,
-  service and image input default, compose `image:`, and image that a script passes
-  to `docker` or `podman` `run`, `create` or `pull` pins an `@sha256:` digest.
-  Images the same file builds or tags are exempt.
+  service and image input default, compose `image:`, image that a script passes
+  to `docker` or `podman` `run`, `create` or `pull`, and image a job passes to a
+  reusable workflow under `with:` pins an `@sha256:` digest. A `with:` value is an
+  image when its input name ends in `image` and it reads as an image reference, or
+  when it reads as `registry/name:tag` under any name. Images the same file builds or
+  tags are exempt.
 * `terraform-lock`: every Terraform root and tested module commits
   `.terraform.lock.hcl` with an `h1:` hash for linux_amd64, linux_arm64 and
   darwin_arm64.
@@ -125,6 +128,17 @@ PYTHON_EXECUTABLE = re.compile(r"python[\d.]*")
 PIP_EXECUTABLE = re.compile(r"pip[\d.]*")
 COMMAND_KEY = re.compile(r"(?:^|[-_])(?:command|commands|cmd)$")
 IMAGE_KEY = re.compile(r"(?:^|[-_])image$")
+IMAGE_PATH_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+IMAGE_TAG = r"[\w][\w.-]{0,127}"
+IMAGE_REFERENCE = re.compile(
+    rf"(?:[A-Za-z0-9.-]+(?::\d+)?/)?{IMAGE_PATH_COMPONENT}(?:/{IMAGE_PATH_COMPONENT})*"
+    rf"(?::{IMAGE_TAG})?(?:@sha256:[0-9a-f]{{64}})?"
+)
+REGISTRY_IMAGE = re.compile(
+    rf"[A-Za-z0-9.-]+(?::\d+)?(?:/{IMAGE_PATH_COMPONENT})+:{IMAGE_TAG}"
+    r"(?:@sha256:[0-9a-f]{64})?"
+)
+YAML_STRING_TAG = "tag:yaml.org,2002:str"
 COMPOSE_NAME = re.compile(r"(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml")
 PARSER_DIRECTIVE = re.compile(r"#\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*(\S.*?)\s*")
 HEREDOC = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
@@ -1360,6 +1374,47 @@ def with_commands(
             yield from scalar_script(repository, source, value)
 
 
+def passed_image(key: str, node: Node) -> bool:
+    """Decide whether a `with:` input value names a container image.
+
+    Args:
+        key: The input's name.
+        node: The value passed for it.
+
+    Returns:
+        True for a literal string that reads as an image reference under an input
+        named `image` or `*-image`, or that reads as `registry/name:tag` under any
+        name. Expressions, empty values, multi-line text and YAML booleans and
+        numbers are not images, so `push-image: true`, a time such as `12:30` and a
+        URL such as `https://host/path:1` are left alone.
+
+    """
+    if not isinstance(node, ScalarNode) or node.tag != YAML_STRING_TAG:
+        return False
+    value = node.value.strip()
+    if not value or "${{" in value:
+        return False
+    if IMAGE_KEY.search(key) and IMAGE_REFERENCE.fullmatch(value):
+        return True
+    return REGISTRY_IMAGE.fullmatch(value) is not None
+
+
+def with_images(path: str, node: Node | None) -> Iterator[Finding]:
+    """Check the images a job passes to a reusable workflow under `with:`.
+
+    Args:
+        path: The file, for the findings.
+        node: The job's `with:` mapping.
+
+    Yields:
+        A finding for each input value that names an image without a digest.
+
+    """
+    for key, value in mapping_items(node):
+        if passed_image(key.value, value):
+            yield from yaml_image_findings(path, value)
+
+
 def input_image_defaults(path: str, inputs: Node | None) -> Iterator[Finding]:
     """Check the defaults of image inputs, which every caller that omits them pulls.
 
@@ -1435,7 +1490,7 @@ def steps_findings(
 def workflow_findings(
     repository: Repository, source: Source, document: Node
 ) -> Iterator[Finding]:
-    """Check a workflow's scripts, command inputs, images and tooling refs.
+    """Check a workflow's scripts, command and image inputs, images and tooling refs.
 
     Args:
         repository: The repository.
@@ -1467,6 +1522,7 @@ def workflow_findings(
                 else mapping_get(service, "image"),
             )
         yield from with_commands(repository, source, mapping_get(job, "with"))
+        yield from with_images(path, mapping_get(job, "with"))
         yield from tooling_ref_findings(path, job)
         yield from steps_findings(repository, source, mapping_get(job, "steps"))
 
