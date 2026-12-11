@@ -1,0 +1,302 @@
+name: Release tag
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: >-
+          GitHub Environment that holds the release tag App key, `release-tag` by default. Its
+          only deployment branch is the default branch. A caller using a reusable workflow
+          cannot declare one itself, so it is passed here, and the tagging job reads the App key
+          from that Environment's RELEASE_TAG_APP_PRIVATE_KEY secret. GitHub hands a called job
+          its Environment's secrets only when the caller passes `secrets: inherit`.
+        type: string
+        required: false
+        default: "release-tag"
+      app-client-id:
+        description: >-
+          Client id of the WebbPulse Release GitHub App, the only bypass actor on the
+          repository's release-tags ruleset. Its installation needs Contents write on the
+          caller. Empty reads the RELEASE_TAG_APP_CLIENT_ID variable of the caller or of the
+          environment.
+        type: string
+        required: false
+        default: ""
+      major-tag:
+        description: >-
+          Also move the `vMAJOR` tag, such as `v3`, to the release commit as a new annotated
+          tag. It only ever moves forward: a `vMAJOR` already at a newer commit is left alone.
+        type: boolean
+        required: false
+        default: false
+      create-release:
+        description: "Create a GitHub release for the tag with generated notes, unless one exists."
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      RELEASE_TAG_APP_PRIVATE_KEY:
+        description: >-
+          Private key of the WebbPulse Release App. Normally not passed: the caller passes
+          `secrets: inherit` and the key is read from the secret of the same name in the
+          environment input's Environment.
+        required: false
+    outputs:
+      result:
+        description: "One of `tagged`, `already-tagged`, `not-a-release`."
+        value: ${{ jobs.tag.outputs.result || jobs.detect.outputs.result }}
+      tag:
+        description: "The `vX.Y.Z` tag of the release commit, empty when it is not a release."
+        value: ${{ jobs.detect.outputs.tag }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('release-tag-{0}', github.repository) }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    name: Detect the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.detect.outputs.result }}
+      tag: ${{ steps.detect.outputs.tag }}
+      repository-name: ${{ steps.detect.outputs.repository-name }}
+    steps:
+      - name: Check the run is on the default branch
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" != "push" ] && [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "::error::Release tags are cut only from a push to the default branch (or a dispatch on it), not a '${EVENT_NAME}' event. Call this workflow from 'on: push: branches: [${DEFAULT_BRANCH:-main}]'."
+            exit 1
+          fi
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
+            echo "::error::Release tags are cut only on the default branch '${DEFAULT_BRANCH}', not '${REF}'. A tag on any other branch would publish a commit that never landed."
+            exit 1
+          fi
+
+      - name: Read the commit subject and check the tag
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+
+          echo "repository-name=${REPOSITORY#*/}" >> "$GITHUB_OUTPUT"
+
+          MESSAGE=$HEAD_MESSAGE
+          if [ -z "$MESSAGE" ]; then
+            MESSAGE=$(gh api "repos/${REPOSITORY}/commits/${SHA}" | jq -r '.commit.message')
+          fi
+          SUBJECT=${MESSAGE%%$'\n'*}
+          SUBJECT=${SUBJECT%$'\r'}
+
+          PATTERN=', release ([0-9]+\.[0-9]+\.[0-9]+)( \(#[0-9]+\))?$'
+          if ! [[ "$SUBJECT" =~ $PATTERN ]]; then
+            echo "'${SUBJECT}' does not end in ', release X.Y.Z', so ${SHA} is not a release."
+            echo "${SHA} is not a release commit; nothing was tagged." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "result=not-a-release" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TAG="v${BASH_REMATCH[1]}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          peel() {
+            local type=$1 target=$2 depth=0
+            while [ "$type" = "tag" ] && [ "$depth" -lt 5 ]; do
+              read -r type target < <(gh api "repos/${REPOSITORY}/git/tags/${target}" | jq -r '"\(.object.type) \(.object.sha)"')
+              depth=$((depth + 1))
+            done
+            echo "$target"
+          }
+
+          EXISTING=$(gh api "repos/${REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null | jq -r '"\(.object.type) \(.object.sha)"' || true)
+          if [ -z "$EXISTING" ]; then
+            echo "${SHA} is release ${TAG}, which is not tagged yet."
+            echo "result=release" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          read -r TYPE TARGET <<<"$EXISTING"
+          COMMIT=$(peel "$TYPE" "$TARGET")
+          if [ "$COMMIT" != "$SHA" ]; then
+            echo "::error::${TAG} already exists at ${COMMIT}, not ${SHA}. A release tag never moves: bump the version in a new release commit instead."
+            exit 1
+          fi
+          echo "${TAG} already points at ${SHA}; finishing the release without retagging."
+          echo "result=already-tagged" >> "$GITHUB_OUTPUT"
+
+  tag:
+    name: Tag the release
+    needs: detect
+    if: needs.detect.outputs.result == 'release' || needs.detect.outputs.result == 'already-tagged'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.tag.outputs.result || needs.detect.outputs.result }}
+    steps:
+      - name: Check the release tag App credentials
+        id: credentials
+        env:
+          CLIENT_ID: ${{ inputs.app-client-id || vars.RELEASE_TAG_APP_CLIENT_ID }}
+          HAS_KEY: ${{ secrets.RELEASE_TAG_APP_PRIVATE_KEY != '' }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$ENVIRONMENT" ]; then
+            WHERE="the '${ENVIRONMENT}' Environment"
+          else
+            WHERE="an Environment named by the environment input (none is set)"
+          fi
+          FAILED=0
+          if [ "$HAS_KEY" != "true" ]; then
+            echo "::error::No release tag App private key. Set the RELEASE_TAG_APP_PRIVATE_KEY secret in ${WHERE} and call this workflow with 'secrets: inherit'. Without 'secrets: inherit' GitHub gives a called workflow none of the Environment's secrets."
+            FAILED=1
+          fi
+          if [ -z "$CLIENT_ID" ]; then
+            echo "::error::No release tag App client id. Set the RELEASE_TAG_APP_CLIENT_ID variable on the repository or in ${WHERE}, or pass the app-client-id input."
+            FAILED=1
+          fi
+          if [ "$FAILED" -ne 0 ]; then
+            exit 1
+          fi
+          echo "client-id=${CLIENT_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Mint the release tag token
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ steps.credentials.outputs.client-id }}
+          private-key: ${{ secrets.RELEASE_TAG_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.detect.outputs.repository-name }}
+          permission-contents: write
+
+      - name: Create the version tag
+        id: tag
+        if: needs.detect.outputs.result == 'release'
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          WORK=$(mktemp -d)
+          jq -n --arg tag "$TAG" --arg sha "$SHA" '{tag: $tag, message: $tag, object: $sha, type: "commit"}' > "${WORK}/tag.json"
+          OBJECT=$(gh api "repos/${REPOSITORY}/git/tags" --method POST --input "${WORK}/tag.json" | jq -r '.sha')
+          jq -n --arg ref "refs/tags/${TAG}" --arg sha "$OBJECT" '{ref: $ref, sha: $sha}' > "${WORK}/ref.json"
+          gh api "repos/${REPOSITORY}/git/refs" --method POST --input "${WORK}/ref.json" >/dev/null
+          echo "Tagged ${SHA} as ${TAG}."
+          echo "result=tagged" >> "$GITHUB_OUTPUT"
+
+      - name: Move the major tag
+        id: major
+        if: inputs.major-tag
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          MAJOR="${TAG%%.*}"
+          peel() {
+            local type=$1 target=$2 depth=0
+            while [ "$type" = "tag" ] && [ "$depth" -lt 5 ]; do
+              read -r type target < <(gh api "repos/${REPOSITORY}/git/tags/${target}" | jq -r '"\(.object.type) \(.object.sha)"')
+              depth=$((depth + 1))
+            done
+            echo "$target"
+          }
+
+          EXISTING=$(gh api "repos/${REPOSITORY}/git/ref/tags/${MAJOR}" 2>/dev/null | jq -r '"\(.object.type) \(.object.sha)"' || true)
+          if [ -n "$EXISTING" ]; then
+            read -r TYPE TARGET <<<"$EXISTING"
+            CURRENT=$(peel "$TYPE" "$TARGET")
+            if [ "$CURRENT" = "$SHA" ]; then
+              echo "${MAJOR} already points at ${SHA}."
+              echo "moved=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            RELATION=$(gh api "repos/${REPOSITORY}/compare/${CURRENT}...${SHA}" | jq -r '.status')
+            if [ "$RELATION" != "ahead" ]; then
+              echo "::warning::${MAJOR} is at ${CURRENT}, which ${SHA} does not descend from (compare status '${RELATION}'), so ${MAJOR} is left where it is. A major tag only moves forward."
+              echo "moved=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          WORK=$(mktemp -d)
+          jq -n --arg tag "$MAJOR" --arg message "${MAJOR}, at ${TAG}" --arg sha "$SHA" '{tag: $tag, message: $message, object: $sha, type: "commit"}' > "${WORK}/tag.json"
+          OBJECT=$(gh api "repos/${REPOSITORY}/git/tags" --method POST --input "${WORK}/tag.json" | jq -r '.sha')
+          if [ -n "$EXISTING" ]; then
+            jq -n --arg sha "$OBJECT" '{sha: $sha, force: true}' > "${WORK}/ref.json"
+            gh api "repos/${REPOSITORY}/git/refs/tags/${MAJOR}" --method PATCH --input "${WORK}/ref.json" >/dev/null
+          else
+            jq -n --arg ref "refs/tags/${MAJOR}" --arg sha "$OBJECT" '{ref: $ref, sha: $sha}' > "${WORK}/ref.json"
+            gh api "repos/${REPOSITORY}/git/refs" --method POST --input "${WORK}/ref.json" >/dev/null
+          fi
+          echo "Moved ${MAJOR} to ${SHA}."
+          echo "moved=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create the GitHub release
+        id: release
+        if: inputs.create-release
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ github.repository }}
+          TAG: ${{ needs.detect.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1; then
+            echo "A release for ${TAG} already exists."
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gh release create "$TAG" --repo "$REPOSITORY" --verify-tag --title "$TAG" --generate-notes
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+      - name: Summarise the release
+        env:
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          RESULT: ${{ steps.tag.outputs.result || needs.detect.outputs.result }}
+          MOVED: ${{ steps.major.outputs.moved }}
+          CREATED: ${{ steps.release.outputs.created }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "### Release ${TAG}"
+            echo ""
+            echo "- Tag: [\`${TAG}\`](${SERVER_URL}/${REPOSITORY}/tree/${TAG}) at \`${SHA}\` (${RESULT})"
+            if [ -n "$MOVED" ]; then
+              echo "- Major tag moved: ${MOVED}"
+            fi
+            if [ -n "$CREATED" ]; then
+              echo "- GitHub release created: ${CREATED}"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
