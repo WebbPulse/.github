@@ -140,7 +140,8 @@ DIRECTIVES = re.compile(
     r"|prettier-ignore\b|(?:istanbul|c8|v8)\s+ignore\b|<reference\s|<amd-module\b"
     r"|shellcheck\s+(?:disable|enable|source|shell|external-sources)="
     r"|tflint-ignore(?:-file)?:|nolint\b|go:\w|lint:(?:ignore|file-ignore)\b"
-    r"|yamllint\s+(?:disable|enable)|zizmor:\s*ignore\b|yaml-language-server:)"
+    r"|yamllint\s+(?:disable|enable)|zizmor:\s*ignore\b|yaml-language-server:"
+    r"|nosec\b|checkov:skip=)"
 )
 CODES = r"\s*:\s*[A-Z]+[0-9]+"
 UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -186,6 +187,14 @@ UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"nolint\b(?!:)"),
         "a bare nolint disables every linter on the line; name the linter",
+    ),
+    (
+        re.compile(r"nosec\b(?!\s*:?\s*B[0-9]+)"),
+        "a bare nosec hides every bandit finding on the line; name the test ID",
+    ),
+    (
+        re.compile(r"checkov:skip=(?![A-Z][A-Z0-9]*_[A-Z0-9_]+)"),
+        "a checkov skip without a check ID; name the check",
     ),
 )
 SHELLCHECK_FILE_SCOPE = re.compile(r"shellcheck\s+disable=")

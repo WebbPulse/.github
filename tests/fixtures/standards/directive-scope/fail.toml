@@ -4,8 +4,10 @@ expect = [
   "app/service.py:4: directive-scope",
   "app/service.py:5: directive-scope",
   "app/service.py:6: directive-scope",
+  "app/service.py:7: directive-scope",
   "cmd/main.go:4: directive-scope",
   "infra/main.tf:1: directive-scope",
+  "infra/main.tf:6: directive-scope",
   "scripts/run.sh:2: directive-scope",
   "web/src/client.ts:1: directive-scope",
   "web/src/client.ts:2: directive-scope",
@@ -24,6 +26,7 @@ title = "PLAT-1: Add the service"
 import os  # noqa
 VALUE: int = os.environ  # type: ignore
 OTHER: int = os.environ  # pyright: ignore
+import subprocess  # nosec
 '''
 "web/src/client.ts" = '''
 // @ts-nocheck
@@ -44,6 +47,10 @@ func run() string {
 # tflint-ignore-file: terraform_typed_variables
 variable "a" {
   description = "A."
+}
+resource "aws_dynamodb_table" "b" {
+  #checkov:skip=
+  name = "b"
 }
 '''
 "scripts/run.sh" = '''
