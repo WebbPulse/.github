@@ -3455,6 +3455,7 @@ both keys are present, the Environment's `RELEASE_APP_PRIVATE_KEY` wins.
 | `search-depth` | number | `30` | Staging commits searched when `sha` is empty, 1 to 100. |
 | `title` | string | `""` | Empty means `Release <YYYY-MM-DD> at <sha7>`. |
 | `supersede` | boolean | `false` | Replace an open release of an older commit. |
+| `notes` | string | `""` | Markdown appended to the pull request body. Since 3.79.0 (PLAT-505), for [`auto-release.yml`](#auto-releaseyml)'s promotion notes. |
 
 | Secret | Notes |
 | --- | --- |
@@ -3628,38 +3629,97 @@ merging a `, release X.Y.Z` pull request tags `vX.Y.Z` and moves `v3`.
 
 ## `auto-release.yml`
 
-Since 3.73.0 (PLAT-378). Once a day, opens a release pull request for every product
-whose `staging` has been ahead of `main` for more than 12 hours, so no product sits on
-unreleased work until someone remembers to cut a release. It is not a reusable workflow:
-it runs here, in WebbPulse/.github, on a schedule (15:23 UTC), and needs nothing from the
-products. It opens pull requests only; the owning orchestrator merges them in its loop.
+Since 3.73.0 (PLAT-378). Every night, promotes each product's last known good `staging`
+commit to a release pull request, so no product sits on unreleased work until someone
+remembers to cut a release. Since 3.79.0 (PLAT-505) it also merges the open release of
+every product that opts in, once every gate is green. It is not a reusable workflow: it
+runs here, in WebbPulse/.github, and needs nothing from the products.
 
-### What it decides
+The schedule is `23 10 * * *` UTC, 02:23 Pacific in winter and 03:23 in summer (GitHub
+cron has no time zone). Since 3.79.0 (PLAT-505); it was 15:23 UTC daily.
+
+### Jobs
+
+| Job | What it does |
+| --- | --- |
+| `prepare` | Resolves the mode and lists the repositories whose `repos.json` entry sets `auto_merge`. No API call. |
+| `merge` | One job per opted-in repository, one at a time: judges its open `release/*` pull request and merges it when every gate holds. Since 3.79.0 (PLAT-505). |
+| `plan` | Judges every repository and picks the commit to promote. Runs after `merge` even when a merge job failed, so a merged release is not cut again. |
+| `release` | Hands each due promotion to [`release-branch.yml`](#release-branchyml). |
+
+### What it promotes
 
 [`tools/auto-release/auto_release.py`](../../tools/auto-release/auto_release.py) judges
 each repository in [`tools/auto-release/repos.json`](../../tools/auto-release/repos.json),
-reading with the run's default token (every product repository is public):
+reading with the run's default token (every product repository is public). It walks the
+`staging` commits `main` lacks, newest first, and promotes the newest one that is **last
+known good**. Since 3.79.0 (PLAT-505) that means:
+
+- `all-checks-passed` passed on it. CI runs on pull requests, so for a squash-merged
+  commit with no run of its own, the run on the head of the pull request that merged it
+  into `staging` counts.
+- `e2e (staging)` from GitHub Actions passed on it. The newest run counts, not any green
+  one.
+- The plane's apply of the repository's `staging_workspace` on it did not fail. This reads
+  the check runs the WebbPulse Terraform plane publishes on the pushed commit, the same
+  signal `e2e.yml` waits on, so it needs no plane credential: the aggregate
+  `webbpulse-terraform` check must exist, and `webbpulse-terraform/<staging_workspace>`,
+  when the commit triggered a run, must be `success` or `neutral`. An apply held for
+  confirmation or still running is not good yet. A repository with no `staging_workspace`
+  skips this check.
+
+Commits newer than the promoted one are **left behind** with the reasons each is not good,
+and roll into a later night. The 12 hour wait of 3.73.0 is gone: a good commit is promoted
+the night it is good.
 
 | Outcome | Meaning |
 | --- | --- |
 | `up-to-date` | `main` already has every `staging` commit. |
-| `not-due` | The oldest commit `main` lacks, by committer date, is under 12 hours old. There is no other wait. |
-| `release-open` | A `release/*` or `staging` pull request into `main` is already open, so no second one is opened. |
-| `no-green-commit` | None of the newest 30 `staging` commits that `main` lacks has a passing `e2e (staging)` run from GitHub Actions. |
-| `due` | The newest such commit is released under the title `<KEY-N>: Release <YYYY-MM-DD>`. |
+| `no-green-commit` | None of the newest 30 `staging` commits `main` lacks is known good. Nothing is opened or commented. |
+| `release-open` | A `staging` pull request into `main` is open, or an open `release/*` pull request already pins the chosen commit or a newer one. |
+| `due` | The chosen commit is released under the title `<KEY-N>: Release <YYYY-MM-DD>`. When an open release pins an older commit, it is superseded. |
 | `error`, `rate-limited` | A request failed. The run goes on with the other repositories and fails at the end. A rate limit refusal stops every later request at once, with no retry, so the run never spends the budget other workflows share. |
-
-A quiet day costs one compare call per repository; a due one adds the open pull requests,
-one commit listing, and one check-runs call per commit searched.
 
 ### Releasing
 
 A due repository goes to [`release-branch.yml`](#release-branchyml) with its `repository`
-input (added in 3.73.0), the chosen `sha` and the title, bound to this repository's
-`release` Environment with `secrets: inherit`. That flow re-verifies the commit, pins a
-`release/<date>-<sha7>` branch at it and opens the pull request through the release App,
-exactly as a product's own Release workflow does. At most two repositories release at a
-time, and each gets its own `release-branch-<repository>` concurrency group.
+input (added in 3.73.0), the chosen `sha`, the title, `supersede` and `notes`, bound to
+this repository's `release` Environment with `secrets: inherit`. That flow re-verifies the
+commit, pins a `release/<date>-<sha7>` branch at it and opens the pull request through the
+release App, exactly as a product's own Release workflow does. The notes add three
+sections to the body: the promoted sha and why it is good, the included pull requests and
+ticket keys read from the squash-merge subjects, and the commits left behind with their
+reasons. At most two repositories release at a time.
+
+### Merging
+
+Since 3.79.0 (PLAT-505). A repository opts in with `"auto_merge": true` in `repos.json`;
+the default is `false`, and only WebbPulse-Portfolio opts in today. For its open
+`release/*` pull request, the `merge` job:
+
+1. Sets a pending `release-freeze` commit status on the `staging` head, so nobody merges
+   to staging while the release is validated, and sets it to `success` when the job ends,
+   whatever the result.
+2. Judges three gates:
+
+   | Gate | Passes when |
+   | --- | --- |
+   | `checks` | `all-checks-passed` and `e2e (staging)` passed on the pull request head. |
+   | `merge-state` | GitHub's `mergeable_state` is not `blocked`, `dirty` or `unknown`. A BLOCKED release is never merged around. |
+   | `production-plan` | The plane's `webbpulse-terraform` check passed on the head (PLAT-365), and the `webbpulse-terraform/<production_workspace>` plan, when one ran, destroys nothing. Terraform counts a replace as a destroy, so a replace needs the label too. A pull request in the batch carrying `allow-destroy` lets a destroy through. |
+
+3. When every gate holds, merges with `gh pr merge --merge --match-head-commit <sha>`:
+   a merge commit, never a squash, never deleting the branch, and refused if the head
+   moved after the gates were judged.
+4. After the merge, asserts that the rule suite GitHub recorded for the merge commit on
+   `main` is `pass`, never `bypass`, polling for up to two minutes while GitHub records
+   it. It also asserts that the merge commit's parents are `main`'s old head and the
+   released commit, and that `staging` still carries that commit, so `main` gained
+   nothing `staging` lacks but the merge commit itself. Either failure fails the job.
+
+When a gate fails, the job comments the gate table on the pull request, editing its own
+earlier comment rather than adding another, and leaves the pull request open for the next
+night or a person.
 
 ### Tracking issues
 
@@ -3674,7 +3734,7 @@ key is not in its own team.
 
 | Trigger | Mode |
 | --- | --- |
-| `workflow_dispatch`, `dry-run` on (the default) | Dry run: the job summary lists each repository's outcome and the pull requests that would open. |
+| `workflow_dispatch`, `dry-run` on (the default) | Dry run: the job summaries list each repository's outcome, what would be merged and the pull requests that would open. Nothing is written. |
 | `workflow_dispatch`, `dry-run` off | Live. Fails at once when `RELEASE_APP_CLIENT_ID` is not set. |
 | `schedule` | Live once `RELEASE_APP_CLIENT_ID` is set on this repository, a dry run until then. |
 
@@ -3685,6 +3745,12 @@ needs, on WebbPulse/.github, the `RELEASE_APP_CLIENT_ID` repository variable and
 `release` Environment holding `RELEASE_APP_PRIVATE_KEY` with a deployment branch policy
 of `main`, and the App installed on every product repository with Contents and Pull
 requests write. Without the key, `release-branch.yml`'s first step fails naming it.
+
+The `merge` job mints its token, scoped to the one repository, with Contents write, Pull
+requests write, Workflows write (a release that changes `.github/workflows` cannot merge
+without it), Commit statuses write (`release-freeze`), Checks read and Administration read
+(the rule suites API). Until the App holds all of them the token request fails and the
+job fails without merging; the `plan` and `release` jobs still run.
 
 ---
 

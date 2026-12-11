@@ -478,6 +478,7 @@ def open_release(tmp_path: Path, fixture: dict[str, object], **env: str) -> Resu
         "RELEASE_DATE": "2026-12-09",
         "SUPERSEDED": "[]",
         "INPUT_TITLE": "",
+        "INPUT_NOTES": "",
         "RUN_URL": "https://github.com/WebbPulse/Example/actions/runs/1",
     }
     return run_step(tmp_path, "open", fixture, **(defaults | env))
@@ -532,6 +533,36 @@ def test_open_uses_the_caller_title(tmp_path: Path) -> None:
         if call["key"] == "POST repos/WebbPulse/Example/pulls"
     )
     assert created["payload"]["title"] == "Release 2026-12-09: attachments"
+
+
+def test_open_appends_the_caller_notes(tmp_path: Path) -> None:
+    """Caller notes, such as the promotion and left-behind lists, end the body verbatim."""
+    notes = (
+        "## Left behind (1)\n\n- `ddddddd` STUP-3: Newest: `e2e (staging)` is failure."
+    )
+    result = open_release(tmp_path, open_fixture(), INPUT_NOTES=notes)
+
+    created = next(
+        call
+        for call in result.calls
+        if call["key"] == "POST repos/WebbPulse/Example/pulls"
+    )
+    body = created["payload"]["body"]
+    assert body.rstrip("\n").endswith(notes)
+    assert body.index("## Commits (2)") < body.index("## Left behind (1)")
+
+
+def test_open_without_notes_adds_nothing(tmp_path: Path) -> None:
+    """With no notes the body ends at the commit list."""
+    result = open_release(tmp_path, open_fixture())
+
+    created = next(
+        call
+        for call in result.calls
+        if call["key"] == "POST repos/WebbPulse/Example/pulls"
+    )
+    body = created["payload"]["body"]
+    assert body.rstrip("\n").endswith("bbbbbbb STUP-1: Older change")
 
 
 def test_open_reuses_a_branch_already_at_the_sha(tmp_path: Path) -> None:

@@ -1,12 +1,14 @@
-"""Behaviour of auto-release.yml and the planner behind it, tools/auto-release."""
+"""Behaviour of auto-release.yml and the planner and merger behind it, tools/auto-release."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import re
+import subprocess
 import sys
-from datetime import UTC, datetime, timedelta
+import urllib.parse
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +16,7 @@ import pytest
 import yaml
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import ModuleType
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,8 +29,14 @@ NEW = "c" * 40
 MIDDLE = "b" * 40
 OLD = "a" * 40
 RELEASED = "9" * 40
+PR_HEAD = "e" * 40
+STAGING_HEAD = "f" * 40
+MERGE_SHA = "1" * 40
+MAIN_BEFORE = "2" * 40
+STAGING_WORKSPACE = "Example-staging"
+PRODUCTION_WORKSPACE = "Example"
 NOW = datetime(2026, 12, 9, 20, 0, tzinfo=UTC)
-CHECK_QUERY = "check-runs?check_name=e2e%20%28staging%29&filter=all&per_page=100"
+RULE_SUITES = f"repos/{REPO}/rulesets/rule-suites?ref=main&time_period=hour&per_page=100"
 
 
 def load_planner() -> ModuleType:
@@ -51,10 +60,14 @@ planner = load_planner()
 class FakeGitHub:
     """Serves canned API bodies by exact path and records each request.
 
+    A check-runs query or a commit's pull request list with no canned body serves an
+    empty list, so tests only spell out the runs that exist.
+
     Attributes:
         bodies: Path mapped to the body served.
         failures: Path mapped to the ApiError raised instead.
         calls: Each requested path in order.
+        writes: Each write as (method, path, body), in order.
     """
 
     def __init__(
@@ -71,6 +84,7 @@ class FakeGitHub:
         self.bodies = bodies
         self.failures = failures or {}
         self.calls: list[str] = []
+        self.writes: list[tuple[str, str, dict[str, object]]] = []
 
     def get(self, path: str) -> object:
         """Serve one path.
@@ -87,24 +101,94 @@ class FakeGitHub:
         self.calls.append(path)
         if path in self.failures:
             raise self.failures[path]
-        if path not in self.bodies:
-            message = f"GET {path} returned HTTP 404"
-            raise planner.ApiError(message, status=404, rate_limited=False)
-        return self.bodies[path]
+        if path in self.bodies:
+            return self.bodies[path]
+        if "/check-runs?" in path:
+            return {"check_runs": []}
+        if re.search(r"/commits/[0-9a-f]{40}/pulls$", path):
+            return []
+        message = f"GET {path} returned HTTP 404"
+        raise planner.ApiError(message, status=404, rate_limited=False)
+
+    def post(self, path: str, body: dict[str, object]) -> object:
+        """Record a create.
+
+        Args:
+            path: The requested path.
+            body: The JSON body.
+
+        Returns:
+            An empty object.
+        """
+        self.writes.append(("POST", path, body))
+        return {}
+
+    def patch(self, path: str, body: dict[str, object]) -> object:
+        """Record an update.
+
+        Args:
+            path: The requested path.
+            body: The JSON body.
+
+        Returns:
+            An empty object.
+        """
+        self.writes.append(("PATCH", path, body))
+        return {}
 
 
-def commit(sha: str, hours_ago: float) -> dict[str, object]:
-    """Build one commit as the compare API lists it.
+class FakeMerger:
+    """Records merges and marks the pull request merged in the fake API.
+
+    Attributes:
+        api: The fake API to update.
+        merges: Each merge as (repository, number, head sha).
+        parents: The parents the merge commit gets.
+    """
+
+    def __init__(self, api: FakeGitHub, parents: list[str] | None = None) -> None:
+        """Keep the API to update.
+
+        Args:
+            api: The fake API.
+            parents: The merge commit's parents; default main's old head and the release.
+        """
+        self.api = api
+        self.merges: list[tuple[str, int, str]] = []
+        self.parents = parents if parents is not None else [MAIN_BEFORE, NEW]
+
+    def merge(self, repository: str, number: int, head_sha: str) -> None:
+        """Record the merge and serve the pull request as merged.
+
+        Args:
+            repository: The repository.
+            number: The pull request number.
+            head_sha: The judged head.
+        """
+        self.merges.append((repository, number, head_sha))
+        path = f"repos/{repository}/pulls/{number}"
+        current = self.api.bodies[path]
+        assert isinstance(current, dict)
+        self.api.bodies[path] = current | {"merged": True, "merge_commit_sha": MERGE_SHA}
+        self.api.bodies[f"repos/{repository}/commits/{MERGE_SHA}"] = {
+            "sha": MERGE_SHA,
+            "parents": [{"sha": sha} for sha in self.parents],
+        }
+
+
+def checks_path(sha: str, name: str, repo: str = REPO) -> str:
+    """Build the check-runs query path for one check name on a commit.
 
     Args:
-        sha: The commit sha.
-        hours_ago: How long before NOW it was committed.
+        sha: The commit.
+        name: The check run name.
+        repo: The repository.
 
     Returns:
-        The commit mapping.
+        The path.
     """
-    date = (NOW - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"sha": sha, "commit": {"committer": {"date": date}}}
+    encoded = urllib.parse.quote(name, safe="")
+    return f"repos/{repo}/commits/{sha}/check-runs?check_name={encoded}&filter=all&per_page=100"
 
 
 def run_of(
@@ -113,6 +197,7 @@ def run_of(
     started: str = "2026-12-09T10:00:00Z",
     run_id: int = 1,
     app: str = "github-actions",
+    summary: str = "",
 ) -> dict[str, object]:
     """Build one check run.
 
@@ -121,6 +206,7 @@ def run_of(
         started: When it started.
         run_id: The run id, the tie breaker.
         app: The publishing app's slug.
+        summary: The output summary.
 
     Returns:
         The check run mapping.
@@ -131,21 +217,75 @@ def run_of(
         "conclusion": conclusion,
         "started_at": started,
         "app": {"slug": app},
+        "output": {"title": "", "summary": summary},
     }
 
 
-def pull(number: int, ref: str, repo: str = REPO) -> dict[str, object]:
+def runs(sha: str, name: str, *found: dict[str, object], repo: str = REPO) -> dict[str, object]:
+    """Serve check runs of one name on one commit.
+
+    Args:
+        sha: The commit.
+        name: The check run name.
+        *found: The runs.
+        repo: The repository.
+
+    Returns:
+        Path mapped to body.
+    """
+    return {checks_path(sha, name, repo): {"check_runs": list(found)}}
+
+
+def green(sha: str, repo: str = REPO) -> dict[str, object]:
+    """Serve every run a known good staging commit carries.
+
+    Args:
+        sha: The commit.
+        repo: The repository.
+
+    Returns:
+        Path mapped to body.
+    """
+    return (
+        runs(sha, "all-checks-passed", run_of("success"), repo=repo)
+        | runs(sha, "e2e (staging)", run_of("success"), repo=repo)
+        | runs(sha, "webbpulse-terraform", run_of("success", app="webbpulse-terraform"), repo=repo)
+    )
+
+
+def listed(sha: str, subject: str) -> dict[str, object]:
+    """Build one commit as the commits and compare APIs list it.
+
+    Args:
+        sha: The commit.
+        subject: Its message.
+
+    Returns:
+        The commit mapping.
+    """
+    return {"sha": sha, "commit": {"message": subject}, "parents": [{"sha": "0" * 40}]}
+
+
+DEFAULT_COMMITS = [
+    listed(OLD, "STUP-1: Oldest change (#11)\n\nBody"),
+    listed(MIDDLE, "STUP-2: Middle change (#12)"),
+    listed(NEW, "STUP-3: Newest change (#13)"),
+]
+
+
+def pull(number: int, ref: str, head: str = NEW, repo: str = REPO) -> dict[str, object]:
     """Build one open pull request into main.
 
     Args:
         number: The pull request number.
         ref: The head branch.
+        head: The head commit.
         repo: The head repository.
 
     Returns:
         The pull request mapping.
     """
-    return {"number": number, "head": {"ref": ref, "repo": {"full_name": repo}}}
+    return {"number": number, "head": {"ref": ref, "sha": head, "repo": {"full_name": repo}}}
 
 
 def responses(
@@ -154,68 +294,78 @@ def responses(
     unreleased: list[dict[str, object]] | None = None,
     ahead: int | None = None,
     pulls: list[dict[str, object]] | None = None,
-    staging: list[str] | None = None,
-    runs: dict[str, list[dict[str, object]]] | None = None,
+    staging: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """Build the API bodies for one repository.
+    """Build the compare, pull and commit listing bodies for one repository.
 
     Args:
         repo: The repository.
-        unreleased: The commits main lacks, oldest first; default three, the oldest 20h old.
+        unreleased: The commits main lacks, oldest first; default OLD, MIDDLE, NEW.
         ahead: The compare ahead_by; default the number of unreleased commits.
         pulls: The open pull requests into main.
         staging: The staging commits newest first; default the unreleased ones newest first.
-        runs: Each commit's e2e (staging) runs; default none.
 
     Returns:
         Path mapped to body.
     """
     if unreleased is None:
-        unreleased = [commit(OLD, 20), commit(MIDDLE, 10), commit(NEW, 1)]
+        unreleased = DEFAULT_COMMITS
     if staging is None:
-        staging = [str(entry["sha"]) for entry in reversed(unreleased)]
-    bodies: dict[str, object] = {
+        staging = list(reversed(unreleased))
+    return {
         f"repos/{repo}/compare/main...staging": {
             "ahead_by": len(unreleased) if ahead is None else ahead,
             "commits": unreleased,
         },
         f"repos/{repo}/pulls?state=open&base=main&per_page=100": pulls or [],
-        f"repos/{repo}/commits?sha=staging&per_page=30": [{"sha": sha} for sha in staging],
+        f"repos/{repo}/commits?sha=staging&per_page=30": staging,
     }
-    for sha in staging:
-        bodies[f"repos/{repo}/commits/{sha}/{CHECK_QUERY}"] = {
-            "check_runs": (runs or {}).get(sha, [])
-        }
-    return bodies
 
 
-def target(repo: str = REPO, issue: str = "STUP-960") -> dict[str, str]:
+def target(
+    repo: str = REPO,
+    issue: str = "STUP-960",
+    *,
+    auto_merge: bool = False,
+    staging_workspace: str | None = STAGING_WORKSPACE,
+    production_workspace: str | None = PRODUCTION_WORKSPACE,
+) -> dict[str, object]:
     """Build one configured repository.
 
     Args:
         repo: The repository.
         issue: Its tracking issue.
+        auto_merge: Whether the merger may merge it.
+        staging_workspace: The plane workspace a good commit's apply runs in.
+        production_workspace: The plane workspace whose plan gates the merge.
 
     Returns:
         The target mapping.
     """
-    return {"repository": repo, "team": issue.split("-", maxsplit=1)[0], "tracking_issue": issue}
+    return {
+        "repository": repo,
+        "team": issue.split("-", maxsplit=1)[0],
+        "tracking_issue": issue,
+        "auto_merge": auto_merge,
+        "staging_workspace": staging_workspace,
+        "production_workspace": production_workspace,
+    }
 
 
-SETTINGS = planner.Settings(timedelta(hours=12), 30)
+SETTINGS = planner.Settings(30)
 
 
-def decide(api: FakeGitHub, repo: str = REPO) -> Any:  # noqa: ANN401
+def decide(api: FakeGitHub, entry: dict[str, object] | None = None) -> Any:  # noqa: ANN401
     """Plan one repository at NOW with the default settings.
 
     Args:
         api: The fake API.
-        repo: The repository.
+        entry: The target; default target().
 
     Returns:
         The decision.
     """
-    return planner.plan_repository(api, target(repo), NOW, SETTINGS)
+    return planner.plan_repository(api, entry or target(), NOW, SETTINGS)
 
 
 def test_a_repository_with_nothing_unreleased_is_up_to_date() -> None:
@@ -228,109 +378,256 @@ def test_a_repository_with_nothing_unreleased_is_up_to_date() -> None:
     assert api.calls == [f"repos/{REPO}/compare/main...staging"]
 
 
-def test_staging_ahead_for_under_12_hours_is_not_due() -> None:
-    """The oldest unreleased commit decides, and a young one stops before any other call."""
-    api = FakeGitHub(responses(unreleased=[commit(MIDDLE, 11.5), commit(NEW, 1)]))
+def test_a_green_head_is_promoted_with_nothing_left_behind() -> None:
+    """When the staging head is known good it is the release, and the notes say so."""
+    api = FakeGitHub(responses() | green(NEW))
 
     decision = decide(api)
 
-    assert decision.outcome == "not-due"
-    assert "11.5h, under 12.0h" in decision.detail
-    assert len(api.calls) == 1
+    assert decision.outcome == "due"
+    assert decision.sha == NEW
+    assert decision.title == "STUP-960: Release 2026-12-09"
+    assert decision.supersede is False
+    assert decision.left_behind == ()
+    assert "Nothing: this is the `staging` head." in decision.notes
+    assert f"Promotes `{NEW}`" in decision.notes
 
 
-def test_a_due_release_takes_the_newest_staging_commit_whose_e2e_passed() -> None:
-    """Pending, failed and other apps' runs are skipped; the title carries the tracking key."""
+def test_the_newest_good_commit_past_a_red_head_is_promoted() -> None:
+    """A red head is left behind with its reason and the next good commit is promoted."""
     api = FakeGitHub(
-        responses(
-            runs={
-                NEW: [run_of(None), run_of("success", app="someone-else", run_id=2)],
-                MIDDLE: [run_of("success")],
-                OLD: [run_of("success")],
-            }
-        )
+        responses() | green(NEW) | runs(NEW, "e2e (staging)", run_of("failure")) | green(MIDDLE)
     )
 
     decision = decide(api)
 
     assert decision.outcome == "due"
     assert decision.sha == MIDDLE
-    assert decision.title == "STUP-960: Release 2026-12-09"
-    assert f"repos/{REPO}/commits/{OLD}/{CHECK_QUERY}" not in api.calls
+    assert [verdict.sha for verdict in decision.left_behind] == [NEW]
+    assert decision.left_behind[0].reasons == ("`e2e (staging)` is failure",)
+    assert "## Left behind (1)" in decision.notes
+    assert "- `ccccccc` STUP-3: Newest change (#13): `e2e (staging)` is failure." in decision.notes
+    assert not any(OLD in call for call in api.calls)
+
+
+def test_the_notes_list_the_included_pull_requests_and_tickets() -> None:
+    """Everything from the promoted commit down is included; newer commits are not."""
+    api = FakeGitHub(responses() | green(MIDDLE))
+
+    decision = decide(api)
+
+    assert "## Included pull requests (2)" in decision.notes
+    assert "- #12 STUP-2: Middle change" in decision.notes
+    assert "- #11 STUP-1: Oldest change" in decision.notes
+    assert "#13 STUP-3" not in decision.notes.split("## Left behind")[0]
+    assert "STUP-2, STUP-1" in decision.notes
+
+
+def test_nothing_happens_when_no_unreleased_commit_is_good() -> None:
+    """No good commit means no pull request, no matrix entry, and every commit's reasons."""
+    api = FakeGitHub(responses())
+
+    decision = decide(api)
+
+    assert decision.outcome == "no-green-commit"
+    assert decision.sha is None
+    assert planner.matrix([decision]) == []
+    assert [verdict.sha for verdict in decision.left_behind] == [NEW, MIDDLE, OLD]
+    assert "`all-checks-passed` is missing" in decision.left_behind[0].reasons
+
+
+def test_a_failed_staging_apply_leaves_the_commit_behind() -> None:
+    """Green checks are not enough when the staging workspace's apply failed on the commit."""
+    api = FakeGitHub(
+        responses()
+        | green(NEW)
+        | runs(
+            NEW,
+            f"webbpulse-terraform/{STAGING_WORKSPACE}",
+            run_of("failure", app="webbpulse-terraform"),
+        )
+        | green(MIDDLE)
+    )
+
+    decision = decide(api)
+
+    assert decision.sha == MIDDLE
+    assert decision.left_behind[0].reasons == (f"the `{STAGING_WORKSPACE}` apply is failure",)
+
+
+@pytest.mark.parametrize("state", ["action_required", None])
+def test_an_apply_held_or_still_running_is_not_good(state: str | None) -> None:
+    """An apply waiting for confirmation or still running does not vouch for the commit."""
+    api = FakeGitHub(
+        responses()
+        | green(NEW)
+        | runs(
+            NEW,
+            f"webbpulse-terraform/{STAGING_WORKSPACE}",
+            run_of(state, app="webbpulse-terraform"),
+        )
+    )
+
+    decision = decide(api)
+
+    assert decision.left_behind[0].sha == NEW
+    assert "apply is" in decision.left_behind[0].reasons[0]
+
+
+def test_a_commit_the_plane_has_not_reported_on_is_not_good() -> None:
+    """With no aggregate plane check the apply cannot be known, so the commit waits."""
+    api = FakeGitHub(
+        responses()
+        | runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "e2e (staging)", run_of("success"))
+    )
+
+    decision = decide(api)
+
+    assert "the plane has not reported on it yet" in decision.left_behind[0].reasons[0]
+
+
+def test_a_successful_apply_counts_and_a_missing_workspace_run_means_no_apply_was_needed() -> None:
+    """A workspace that applied cleanly, or did not run for the commit, does not block it."""
+    applied = runs(
+        NEW,
+        f"webbpulse-terraform/{STAGING_WORKSPACE}",
+        run_of(
+            "success", app="webbpulse-terraform", summary="Apply: 0 added, 1 changed, 0 destroyed."
+        ),
+    )
+    assert decide(FakeGitHub(responses() | green(NEW) | applied)).sha == NEW
+    assert decide(FakeGitHub(responses() | green(NEW))).sha == NEW
+
+
+def test_a_runs_from_another_app_do_not_count_for_the_apply() -> None:
+    """Only the plane's own check runs speak for the apply."""
+    api = FakeGitHub(
+        responses()
+        | runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "e2e (staging)", run_of("success"))
+        | runs(NEW, "webbpulse-terraform", run_of("success", app="impostor"))
+    )
+
+    assert decide(api).outcome == "no-green-commit"
+
+
+def test_a_product_with_no_staging_workspace_skips_the_apply_check() -> None:
+    """With no workspace configured, the two checks decide alone and the plane is not asked."""
+    api = FakeGitHub(
+        responses()
+        | runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "e2e (staging)", run_of("success"))
+    )
+
+    decision = decide(api, target(staging_workspace=None))
+
+    assert decision.sha == NEW
+    assert not any("webbpulse-terraform" in call for call in api.calls)
+
+
+def test_all_checks_passed_on_the_merged_pull_request_vouches_for_a_squash_commit() -> None:
+    """A squash commit has no CI run of its own, so its staging pull request's head counts."""
+    merged = {
+        f"repos/{REPO}/commits/{NEW}/pulls": [
+            {"base": {"ref": "staging"}, "merge_commit_sha": NEW, "head": {"sha": PR_HEAD}}
+        ]
+    }
+    base = (
+        responses()
+        | merged
+        | runs(NEW, "e2e (staging)", run_of("success"))
+        | runs(NEW, "webbpulse-terraform", run_of("success", app="webbpulse-terraform"))
+    )
+
+    passed = decide(FakeGitHub(base | runs(PR_HEAD, "all-checks-passed", run_of("success"))))
+    failed = decide(FakeGitHub(base | runs(PR_HEAD, "all-checks-passed", run_of("failure"))))
+
+    assert passed.sha == NEW
+    assert failed.left_behind[0].reasons == ("`all-checks-passed` is failure",)
 
 
 def test_the_newest_check_run_decides_not_any_green_one() -> None:
-    """A rerun that failed after a green run makes the commit not green."""
+    """A rerun that failed after an earlier success leaves the commit behind."""
     api = FakeGitHub(
-        responses(
-            runs={
-                NEW: [
-                    run_of("success", started="2026-12-09T10:00:00Z", run_id=1),
-                    run_of("failure", started="2026-12-09T11:00:00Z", run_id=2),
-                ],
-                MIDDLE: [run_of("success")],
-            }
+        responses()
+        | green(NEW)
+        | runs(
+            NEW,
+            "e2e (staging)",
+            run_of("success", started="2026-12-09T09:00:00Z", run_id=1),
+            run_of("failure", started="2026-12-09T11:00:00Z", run_id=2),
         )
+        | green(MIDDLE)
     )
 
     assert decide(api).sha == MIDDLE
 
 
-@pytest.mark.parametrize("ref", ["release/2026-12-08-aaaaaaa", "staging"])
-def test_a_repository_with_an_open_release_pull_request_is_skipped(ref: str) -> None:
-    """An open release/* or staging pull request into main means no second one."""
-    api = FakeGitHub(responses(pulls=[pull(41, ref)], runs={NEW: [run_of("success")]}))
+def test_an_open_release_already_at_the_chosen_commit_is_left_alone() -> None:
+    """Nothing changes when the open release pins the last known good commit."""
+    api = FakeGitHub(responses(pulls=[pull(7, "release/2026-12-08-ccccccc", NEW)]) | green(NEW))
 
     decision = decide(api)
 
     assert decision.outcome == "release-open"
-    assert "#41" in decision.detail
-    assert not any("check-runs" in call for call in api.calls)
+    assert planner.matrix([decision]) == []
 
 
-def test_a_release_branch_from_a_fork_does_not_count_as_open() -> None:
-    """Only a head branch in the repository itself is a release."""
-    api = FakeGitHub(
-        responses(
-            pulls=[pull(7, "release/x", repo="someone/Example"), pull(8, "feature/y")],
-            runs={NEW: [run_of("success")]},
-        )
-    )
-
-    assert decide(api).outcome == "due"
-
-
-def test_the_search_stops_at_the_first_commit_main_already_has() -> None:
-    """A green commit main already carries is never released, and is not even checked."""
-    api = FakeGitHub(
-        responses(
-            unreleased=[commit(NEW, 20)],
-            staging=[NEW, RELEASED],
-            runs={NEW: [run_of("failure")], RELEASED: [run_of("success")]},
-        )
-    )
-
-    decision = decide(api)
-
-    assert decision.outcome == "no-green-commit"
-    assert f"repos/{REPO}/commits/{RELEASED}/{CHECK_QUERY}" not in api.calls
-
-
-def test_an_incomplete_compare_keeps_searching_past_listed_commits() -> None:
-    """When main lacks more commits than compare listed, unlisted ones may still be released."""
-    api = FakeGitHub(
-        responses(
-            unreleased=[commit(OLD, 30)],
-            ahead=400,
-            staging=[NEW, OLD],
-            runs={NEW: [run_of("success")]},
-        )
-    )
+def test_an_open_release_of_an_older_commit_is_superseded() -> None:
+    """A newer good commit replaces an open release pinned to an older one."""
+    api = FakeGitHub(responses(pulls=[pull(7, "release/2026-12-08-aaaaaaa", OLD)]) | green(NEW))
 
     decision = decide(api)
 
     assert decision.outcome == "due"
-    assert decision.sha == NEW
+    assert decision.supersede is True
+    assert planner.matrix([decision])[0]["supersede"] is True
+
+
+def test_an_open_release_newer_than_the_last_good_commit_is_not_rolled_back() -> None:
+    """A release someone pinned to a newer commit is never replaced by an older one."""
+    api = FakeGitHub(responses(pulls=[pull(7, "release/2026-12-09-ccccccc", NEW)]) | green(MIDDLE))
+
+    assert decide(api).outcome == "release-open"
+
+
+def test_an_open_staging_pull_request_into_main_is_left_alone() -> None:
+    """A hand-opened staging to main pull request is a release in flight."""
+    api = FakeGitHub(responses(pulls=[pull(7, "staging")]) | green(NEW))
+
+    assert decide(api).outcome == "release-open"
+
+
+def test_a_release_branch_from_a_fork_does_not_count_as_open() -> None:
+    """Only release branches in the repository itself count."""
+    api = FakeGitHub(
+        responses(pulls=[pull(7, "release/x", OLD, repo="someone/Example")]) | green(NEW)
+    )
+
+    assert decide(api).supersede is False
+    assert decide(api).outcome == "due"
+
+
+def test_the_search_stops_at_the_first_commit_main_already_has() -> None:
+    """A staging commit main already has is never promoted."""
+    staging = [listed(NEW, "STUP-3: New (#13)"), listed(RELEASED, "STUP-0: Released (#9)")]
+    api = FakeGitHub(responses(unreleased=[DEFAULT_COMMITS[2]], staging=staging) | green(RELEASED))
+
+    decision = decide(api)
+
+    assert decision.outcome == "no-green-commit"
+    assert not any(RELEASED in call for call in api.calls)
+
+
+def test_an_incomplete_compare_keeps_searching_past_listed_commits() -> None:
+    """When compare lists fewer commits than ahead_by, older staging commits still count."""
+    staging = [*reversed(DEFAULT_COMMITS), listed(RELEASED, "STUP-0: Older (#9)")]
+    api = FakeGitHub(
+        responses(unreleased=DEFAULT_COMMITS, ahead=250, staging=staging) | green(RELEASED)
+    )
+
+    assert decide(api).sha == RELEASED
 
 
 def test_a_rate_limit_stops_every_later_query() -> None:
@@ -348,15 +645,18 @@ def test_a_rate_limit_stops_every_later_query() -> None:
 def test_an_error_in_one_repository_does_not_stop_the_others() -> None:
     """A failed request marks its repository and the plan moves on."""
     broken = planner.ApiError("GET x returned HTTP 500", status=500, rate_limited=False)
-    bodies = responses(REPO) | responses(OTHER, runs={NEW: [run_of("success")]})
+    bodies = responses(REPO) | responses(OTHER) | green(NEW, OTHER)
     api = FakeGitHub(bodies, {f"repos/{REPO}/compare/main...staging": broken})
 
     decisions = planner.plan(api, [target(REPO), target(OTHER, "CAR-1")], NOW, SETTINGS)
 
     assert [decision.outcome for decision in decisions] == ["error", "due"]
-    assert planner.matrix(decisions) == [
-        {"repository": OTHER, "sha": NEW, "title": "CAR-1: Release 2026-12-09"}
-    ]
+    entry = planner.matrix(decisions)[0]
+    assert (entry["repository"], entry["sha"], entry["title"]) == (
+        OTHER,
+        NEW,
+        "CAR-1: Release 2026-12-09",
+    )
 
 
 @pytest.mark.parametrize(
@@ -372,7 +672,7 @@ def test_an_error_in_one_repository_does_not_stop_the_others() -> None:
 def test_the_mode_is_a_dry_run_until_the_release_app_is_configured(
     event: str, dry_run: str, *, has_client_id: bool, expected: str
 ) -> None:
-    """A dispatch lists by default; a schedule opens only once the App's client id is set."""
+    """A dispatch lists by default; a schedule acts only once the App's client id is set."""
     assert planner.resolve_mode(event, dry_run, has_client_id=has_client_id) == expected
 
 
@@ -406,16 +706,29 @@ def write_config(tmp_path: Path, entries: list[object]) -> Path:
         ([target(repo="Example")], "owner/name"),
         ([target(), target()], "twice"),
         ([{"repository": REPO, "team": "STUP"}], "needs a team and a tracking_issue"),
+        ([target() | {"auto_merge": "yes"}], "auto_merge must be true or false"),
+        ([target(staging_workspace="bad name")], "must be a workspace name"),
     ],
 )
 def test_a_malformed_config_is_refused(tmp_path: Path, entries: list[object], message: str) -> None:
-    """Every entry needs owner/name and a tracking issue in its own team."""
+    """Every entry needs owner/name, a tracking issue in its team and well-formed options."""
     with pytest.raises(planner.ConfigError, match=message):
         planner.load_targets(write_config(tmp_path, entries))
 
 
-def test_the_shipped_config_covers_the_ten_products() -> None:
-    """Each product repository maps to a standing tracking issue in its own team."""
+def test_auto_merge_and_workspaces_are_optional_and_off_by_default(tmp_path: Path) -> None:
+    """An entry without the new fields is not merged and checks no plane workspace."""
+    entry = {"repository": REPO, "team": "STUP", "tracking_issue": "STUP-1"}
+
+    (loaded,) = planner.load_targets(write_config(tmp_path, [entry]))
+
+    assert loaded["auto_merge"] is False
+    assert loaded["staging_workspace"] is None
+    assert loaded["production_workspace"] is None
+
+
+def test_the_shipped_config_covers_the_ten_products_and_opts_in_only_portfolio() -> None:
+    """Each product has a tracking issue; only WebbPulse-Portfolio is merged automatically."""
     targets = planner.load_targets(TOOL / "repos.json")
     assert sorted(entry["repository"].split("/")[1] for entry in targets) == sorted(
         [
@@ -432,6 +745,9 @@ def test_the_shipped_config_covers_the_ten_products() -> None:
         ]
     )
     assert all(entry["repository"].startswith("WebbPulse/") for entry in targets)
+    assert [entry["repository"] for entry in targets if entry["auto_merge"]] == [
+        "WebbPulse/WebbPulse-Portfolio"
+    ]
 
 
 def test_repositories_are_selected_by_name_or_full_name() -> None:
@@ -446,18 +762,32 @@ def test_repositories_are_selected_by_name_or_full_name() -> None:
         planner.select_targets(targets, "Missing")
 
 
+def outputs(path: Path) -> dict[str, str]:
+    """Read a GITHUB_OUTPUT file.
+
+    Args:
+        path: The file.
+
+    Returns:
+        Each name mapped to its value.
+    """
+    return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines())
+
+
 def test_a_dry_run_writes_the_matrix_and_lists_what_would_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The run writes its mode and matrix and a summary naming each would-be pull request."""
+    """The run writes its mode and matrix and a summary naming each release and left-behind."""
     config = write_config(tmp_path, [target(REPO), target(OTHER, "CAR-1")])
     output = tmp_path / "output"
     summary = tmp_path / "summary"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     api = FakeGitHub(
-        responses(REPO, runs={NEW: [run_of("success")]})
-        | responses(OTHER, unreleased=[commit(NEW, 2)])
+        responses(REPO)
+        | runs(NEW, "e2e (staging)", run_of("failure"))
+        | green(MIDDLE)
+        | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
     )
 
     code = planner.run(
@@ -477,14 +807,19 @@ def test_a_dry_run_writes_the_matrix_and_lists_what_would_open(
     )
 
     assert code == 0
-    lines = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    lines = outputs(output)
     assert lines["mode"] == "dry-run"
-    assert json.loads(lines["matrix"]) == [
-        {"repository": REPO, "sha": NEW, "title": "STUP-960: Release 2026-12-09"}
-    ]
+    (entry,) = json.loads(lines["matrix"])
+    assert entry["repository"] == REPO
+    assert entry["sha"] == MIDDLE
+    assert entry["title"] == "STUP-960: Release 2026-12-09"
+    assert entry["supersede"] is False
+    assert "## Left behind (1)" in entry["notes"]
     text = summary.read_text(encoding="utf-8")
-    assert "Would open (dry run): `STUP-960: Release 2026-12-09` at `ccccccc`" in text
-    assert f"| {OTHER} | not-due |" in text
+    assert "Would open (dry run): `STUP-960: Release 2026-12-09` at `bbbbbbb`" in text
+    assert "Left behind: `ccccccc`" in text
+    assert f"| {OTHER} | no-green-commit |" in text
+    assert api.writes == []
 
 
 def test_a_failed_repository_fails_the_run_after_writing_the_plan(
@@ -502,16 +837,420 @@ def test_a_failed_repository_fails_the_run_after_writing_the_plan(
     assert "matrix=[]" in output.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("argv", [["--search-depth", "0"], ["--threshold-hours", "-1"]])
-def test_out_of_range_settings_are_refused(
-    argv: list[str], capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A bad depth or threshold fails before any API call."""
+def test_an_out_of_range_search_depth_is_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    """A bad depth fails before any API call."""
     api = FakeGitHub({})
 
-    assert planner.run(argv, api) == 1
+    assert planner.run(["--search-depth", "0"], api) == 1
     assert "::error::" in capsys.readouterr().out
     assert api.calls == []
+
+
+def test_prepare_lists_the_opted_in_repositories_without_calling_the_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The prepare stage resolves the mode and the merge matrix from the config alone."""
+    config = write_config(tmp_path, [target(REPO, auto_merge=True), target(OTHER, "CAR-1")])
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    api = FakeGitHub({})
+
+    code = planner.run(
+        ["--stage", "prepare", "--config", str(config), "--has-client-id", "true"], api
+    )
+
+    assert code == 0
+    lines = outputs(output)
+    assert lines["mode"] == "live"
+    assert json.loads(lines["merge-matrix"]) == [{"repository": REPO, "name": "Example"}]
+    assert api.calls == []
+
+
+def merge_bodies(
+    *,
+    state: str = "clean",
+    head_runs: dict[str, object] | None = None,
+    plan_summary: str | None = "Terraform plan: 1 to add, 2 to change, 0 to destroy.",
+    suites: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    """Build the API bodies the merger reads for one open release.
+
+    Args:
+        state: The pull request's mergeable_state.
+        head_runs: Check runs on the release head; default both checks and the plane green.
+        plan_summary: The production workspace plan summary; None for no workspace run.
+        suites: The rule suites on main; default one passing suite for the merge commit.
+
+    Returns:
+        Path mapped to body.
+    """
+    bodies: dict[str, object] = {
+        f"repos/{REPO}/pulls?state=open&base=main&per_page=100": [
+            pull(50, "release/2026-12-09-ccccccc", NEW),
+            pull(51, "staging", STAGING_HEAD),
+        ],
+        f"repos/{REPO}/pulls/50": {
+            "number": 50,
+            "mergeable_state": state,
+            "merged": False,
+            "head": {"sha": NEW, "ref": "release/2026-12-09-ccccccc"},
+        },
+        f"repos/{REPO}/branches/staging": {"commit": {"sha": STAGING_HEAD}},
+        f"repos/{REPO}/issues/50/comments?per_page=100": [],
+        f"repos/{REPO}/compare/main...{NEW}": {"commits": DEFAULT_COMMITS},
+        f"repos/{REPO}/compare/staging...{NEW}": {"status": "behind"},
+        RULE_SUITES: suites
+        if suites is not None
+        else [
+            {"id": 8, "after_sha": "3" * 40, "result": "pass"},
+            {"id": 9, "after_sha": MERGE_SHA, "result": "pass"},
+        ],
+    }
+    bodies |= head_runs if head_runs is not None else green(NEW)
+    if plan_summary is not None:
+        bodies |= runs(
+            NEW,
+            f"webbpulse-terraform/{PRODUCTION_WORKSPACE}",
+            run_of("success", app="webbpulse-terraform", summary=plan_summary),
+        )
+    return bodies
+
+
+def merge(
+    api: FakeGitHub,
+    mode: str = "live",
+    merger: FakeMerger | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> Any:  # noqa: ANN401
+    """Run the merger for the opted-in example repository.
+
+    Args:
+        api: The fake API.
+        mode: The run's mode.
+        merger: The fake merger; default one bound to api.
+        sleeper: The poll wait; default records nothing.
+
+    Returns:
+        The merge report.
+    """
+    return planner.merge_repository(
+        api,
+        target(auto_merge=True),
+        mode,
+        merger or FakeMerger(api),
+        sleeper or (lambda _seconds: None),
+    )
+
+
+def freezes(api: FakeGitHub) -> list[str]:
+    """List the release-freeze states posted, in order.
+
+    Args:
+        api: The fake API.
+
+    Returns:
+        Each state.
+    """
+    return [
+        str(body["state"])
+        for method, path, body in api.writes
+        if method == "POST"
+        and path == f"repos/{REPO}/statuses/{STAGING_HEAD}"
+        and body["context"] == "release-freeze"
+    ]
+
+
+def comments(api: FakeGitHub) -> list[tuple[str, str, str]]:
+    """List the comment writes.
+
+    Args:
+        api: The fake API.
+
+    Returns:
+        Each as (method, path, body).
+    """
+    return [
+        (method, path, str(body["body"])) for method, path, body in api.writes if "comments" in path
+    ]
+
+
+def test_a_release_whose_gates_all_pass_is_merged_and_verified() -> None:
+    """Live mode freezes staging, merges as a merge commit, verifies, and lifts the freeze."""
+    api = FakeGitHub(merge_bodies())
+    merger = FakeMerger(api)
+
+    report = merge(api, merger=merger)
+
+    assert report.outcome == "merged", report.detail
+    assert merger.merges == [(REPO, 50, NEW)]
+    assert freezes(api) == ["pending", "success"]
+    assert comments(api) == []
+    assert "Rule suite 9 passed with no bypass." in report.detail
+    assert all(gate.passed for gate in report.gates)
+
+
+def test_a_dry_run_judges_but_writes_nothing() -> None:
+    """A dry run reports it would merge, with no status, comment or merge."""
+    api = FakeGitHub(merge_bodies())
+    merger = FakeMerger(api)
+
+    report = merge(api, "dry-run", merger)
+
+    assert report.outcome == "would-merge"
+    assert merger.merges == []
+    assert api.writes == []
+
+
+def test_a_red_check_on_the_head_holds_the_release_with_a_comment() -> None:
+    """A failing e2e (staging) on the release head is named on the pull request."""
+    head = (
+        runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "e2e (staging)", run_of("failure"))
+        | runs(NEW, "webbpulse-terraform", run_of("success", app="webbpulse-terraform"))
+    )
+    api = FakeGitHub(merge_bodies(head_runs=head))
+    merger = FakeMerger(api)
+
+    report = merge(api, merger=merger)
+
+    assert report.outcome == "held"
+    assert merger.merges == []
+    (written,) = comments(api)
+    assert written[0] == "POST"
+    assert written[1] == f"repos/{REPO}/issues/50/comments"
+    assert "<!-- auto-release-gates -->" in written[2]
+    assert "| checks | FAIL | `e2e (staging)` is failure on the head. |" in written[2]
+    assert freezes(api) == ["pending", "success"]
+
+
+@pytest.mark.parametrize("state", ["blocked", "dirty", "unknown"])
+def test_a_merge_state_github_would_refuse_holds_the_release(state: str) -> None:
+    """A BLOCKED, conflicting or uncomputed merge state is never merged around."""
+    api = FakeGitHub(merge_bodies(state=state))
+
+    report = merge(api)
+
+    assert report.outcome == "held"
+    assert [gate.name for gate in report.gates if not gate.passed] == ["merge-state"]
+
+
+def test_an_earlier_gate_comment_is_edited_not_repeated() -> None:
+    """Each night updates the one marked comment instead of adding another."""
+    bodies = merge_bodies(state="blocked")
+    bodies[f"repos/{REPO}/issues/50/comments?per_page=100"] = [
+        {"id": 77, "body": "<!-- auto-release-gates -->\nold"}
+    ]
+    api = FakeGitHub(bodies)
+
+    merge(api)
+
+    assert [(method, path) for method, path, _ in comments(api)] == [
+        ("PATCH", f"repos/{REPO}/issues/comments/77")
+    ]
+
+
+def test_a_production_destroy_holds_the_release_without_the_label() -> None:
+    """A plan that destroys or replaces anything needs an allow-destroy pull request."""
+    api = FakeGitHub(
+        merge_bodies(plan_summary="Terraform plan: 1 to add, 0 to change, 1 to destroy.")
+        | {f"repos/{REPO}/issues/{number}/labels?per_page=100": [] for number in (11, 12, 13)}
+    )
+
+    report = merge(api)
+
+    assert report.outcome == "held"
+    (gate,) = [gate for gate in report.gates if not gate.passed]
+    assert gate.name == "production-plan"
+    assert "destroys or replaces 1" in gate.detail
+
+
+def test_an_allow_destroy_label_in_the_batch_lets_a_destroy_through() -> None:
+    """One labelled pull request in the release batch accepts the destroy."""
+    labels = {f"repos/{REPO}/issues/{number}/labels?per_page=100": [] for number in (11, 13)}
+    labels[f"repos/{REPO}/issues/12/labels?per_page=100"] = [{"name": "allow-destroy"}]
+    api = FakeGitHub(
+        merge_bodies(plan_summary="Terraform plan: 0 to add, 0 to change, 2 to destroy.") | labels
+    )
+
+    report = merge(api)
+
+    assert report.outcome == "merged", report.detail
+    assert "#12 carries `allow-destroy`" in report.gates[2].detail
+
+
+def test_a_missing_production_plan_check_holds_the_release() -> None:
+    """Without the PLAT-365 webbpulse-terraform check on the head the plan is unknown."""
+    head = runs(NEW, "all-checks-passed", run_of("success")) | runs(
+        NEW, "e2e (staging)", run_of("success")
+    )
+    api = FakeGitHub(merge_bodies(head_runs=head, plan_summary=None))
+
+    report = merge(api)
+
+    assert report.outcome == "held"
+    assert "PLAT-365" in report.gates[2].detail
+
+
+def test_a_release_that_did_not_plan_production_passes_the_plan_gate() -> None:
+    """An app-only release has no production plan; the aggregate check alone decides."""
+    api = FakeGitHub(merge_bodies(plan_summary=None))
+
+    assert merge(api).outcome == "merged"
+
+
+def test_an_unreadable_plan_summary_holds_the_release() -> None:
+    """A summary with no destroy count cannot prove the plan is safe."""
+    api = FakeGitHub(merge_bodies(plan_summary="No changes reported."))
+
+    assert merge(api).outcome == "held"
+
+
+def test_a_bypassed_rule_suite_fails_loudly_and_lifts_the_freeze() -> None:
+    """A merge that bypassed a ruleset raises, and the freeze still ends."""
+    api = FakeGitHub(merge_bodies(suites=[{"id": 9, "after_sha": MERGE_SHA, "result": "bypass"}]))
+
+    with pytest.raises(planner.ReleaseInvariantError, match="'bypass'"):
+        merge(api)
+    assert freezes(api) == ["pending", "success"]
+
+
+def test_the_rule_suite_is_polled_until_it_appears() -> None:
+    """GitHub records the suite late, so the merger waits for it."""
+    api = FakeGitHub(merge_bodies(suites=[]))
+    waits: list[float] = []
+
+    def sleeper(seconds: float) -> None:
+        """Record a wait and let the suite appear.
+
+        Args:
+            seconds: The wait.
+        """
+        waits.append(seconds)
+        api.bodies[RULE_SUITES] = [{"id": 9, "after_sha": MERGE_SHA, "result": "pass"}]
+
+    assert merge(api, sleeper=sleeper).outcome == "merged"
+    assert len(waits) == 1
+
+
+def test_a_rule_suite_that_never_appears_fails_loudly() -> None:
+    """With no suite, no bypass can be ruled out, so the run fails."""
+    api = FakeGitHub(merge_bodies(suites=[]))
+    waits: list[float] = []
+
+    with pytest.raises(planner.ReleaseInvariantError, match="No rule suite"):
+        merge(api, sleeper=waits.append)
+    assert len(waits) == planner.RULE_SUITE_ATTEMPTS - 1
+
+
+def test_a_merge_that_is_not_a_merge_commit_of_the_release_fails_loudly() -> None:
+    """A squash or rebase would put a commit on main that staging lacks."""
+    api = FakeGitHub(merge_bodies())
+
+    with pytest.raises(planner.ReleaseInvariantError, match="not a merge commit"):
+        merge(api, merger=FakeMerger(api, parents=[MAIN_BEFORE]))
+
+
+def test_a_released_commit_missing_from_staging_fails_loudly() -> None:
+    """If staging no longer carries the release, main has diverged from it."""
+    bodies = merge_bodies()
+    bodies[f"repos/{REPO}/compare/staging...{NEW}"] = {"status": "diverged"}
+
+    with pytest.raises(planner.ReleaseInvariantError, match="has diverged"):
+        merge(FakeGitHub(bodies))
+
+
+def test_no_open_release_branch_means_nothing_to_merge() -> None:
+    """A staging pull request into main is a person's, so only release/* is merged."""
+    api = FakeGitHub(
+        {f"repos/{REPO}/pulls?state=open&base=main&per_page=100": [pull(51, "staging")]}
+    )
+
+    report = merge(api)
+
+    assert report.outcome == "no-release"
+    assert api.writes == []
+
+
+def test_the_merge_stage_refuses_a_repository_not_opted_in(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only a repository whose config sets auto_merge can be merged."""
+    config = write_config(tmp_path, [target(REPO)])
+    api = FakeGitHub(merge_bodies())
+
+    code = planner.run(
+        ["--stage", "merge", "--config", str(config), "--repository", REPO, "--mode", "live"],
+        api,
+        merger=FakeMerger(api),
+    )
+
+    assert code == 1
+    assert "not one opted-in repository" in capsys.readouterr().out
+    assert api.calls == []
+
+
+def test_the_merge_stage_fails_the_job_on_a_broken_invariant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bypass reaches the job as a failure and its summary."""
+    config = write_config(tmp_path, [target(REPO, auto_merge=True)])
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    api = FakeGitHub(merge_bodies(suites=[{"id": 9, "after_sha": MERGE_SHA, "result": "bypass"}]))
+
+    code = planner.run(
+        ["--stage", "merge", "--config", str(config), "--repository", REPO, "--mode", "live"],
+        api,
+        merger=FakeMerger(api),
+        sleeper=lambda _seconds: None,
+    )
+
+    assert code == 1
+    assert "**error**" in summary.read_text(encoding="utf-8")
+
+
+def test_gh_merges_as_a_merge_commit_pinned_to_the_judged_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The merge is never a squash, never deletes the branch, and refuses a moved head."""
+    seen: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        """Record the command and succeed.
+
+        Args:
+            command: The command.
+            **_kwargs: Ignored.
+
+        Returns:
+            A successful process.
+        """
+        seen.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(planner.subprocess, "run", fake_run)
+
+    planner.GhMerger().merge(REPO, 50, NEW)
+
+    (command,) = seen
+    assert command[:4] == ["gh", "pr", "merge", "50"]
+    assert "--merge" in command
+    assert command[command.index("--match-head-commit") + 1] == NEW
+    assert "--squash" not in command
+    assert "--delete-branch" not in command
+    assert "--admin" not in command
+
+
+def test_a_failed_gh_merge_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A refused merge surfaces as an API error."""
+    monkeypatch.setattr(
+        planner.subprocess,
+        "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 1, "", "blocked"),
+    )
+
+    with pytest.raises(planner.ApiError, match="blocked"):
+        planner.GhMerger().merge(REPO, 50, NEW)
 
 
 def workflow() -> dict[Any, Any]:
@@ -525,35 +1264,59 @@ def workflow() -> dict[Any, Any]:
     return document
 
 
-def test_the_workflow_runs_daily_and_dispatches_as_a_dry_run_by_default() -> None:
-    """A schedule runs it once a day; a dispatch defaults to listing only."""
+def test_the_workflow_runs_nightly_pacific_and_dispatches_as_a_dry_run_by_default() -> None:
+    """A schedule runs it once in the Pacific small hours; a dispatch defaults to listing."""
     triggers = workflow()[True]
     assert len(triggers["schedule"]) == 1
     minute, hour, *rest = triggers["schedule"][0]["cron"].split()
     assert minute.isdigit()
-    assert hour.isdigit()
+    assert 8 <= int(hour) <= 12
     assert rest == ["*", "*", "*"]
     assert triggers["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
 
 
-def test_the_plan_job_only_reads_and_is_bounded() -> None:
-    """The planner reads with the default token, never cancels a run, and has a timeout."""
+def test_every_job_is_read_only_bounded_and_pinned() -> None:
+    """Jobs read with least privilege, have timeouts, and pin every action to a commit."""
     document = workflow()
     assert document["permissions"] == {"contents": "read"}
     assert document["concurrency"]["cancel-in-progress"] is False
-    job = document["jobs"]["plan"]
-    assert job["permissions"] == {"contents": "read"}
-    assert job["timeout-minutes"] <= 15
-    plan_step = next(step for step in job["steps"] if step.get("id") == "plan")
-    assert {"GH_TOKEN": "${{ github.token }}"}.items() <= plan_step["env"].items()
-    assert plan_step["env"]["HAS_CLIENT_ID"] == "${{ vars.RELEASE_APP_CLIENT_ID != '' }}"
-    for step in job["steps"]:
-        if "uses" in step:
-            assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
+    for name in ("prepare", "merge", "plan"):
+        job = document["jobs"][name]
+        assert job["permissions"] == {"contents": "read"}
+        assert job["timeout-minutes"] <= 15
+        for step in job["steps"]:
+            if "uses" in step:
+                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
+
+
+def test_the_order_is_merge_before_plan() -> None:
+    """Last night's release merges before tonight's is cut, even if the merge job fails."""
+    jobs = workflow()["jobs"]
+    assert jobs["merge"]["needs"] == "prepare"
+    assert jobs["plan"]["needs"] == ["prepare", "merge"]
+    assert "!cancelled()" in jobs["plan"]["if"]
+    assert jobs["release"]["needs"] == "plan"
+
+
+def test_the_merge_job_uses_the_release_app_only_in_live_mode() -> None:
+    """The App token is minted in the release Environment, scoped to one repository."""
+    job = workflow()["jobs"]["merge"]
+    assert job["environment"] == "${{ needs.prepare.outputs.mode == 'live' && 'release' || '' }}"
+    assert job["strategy"]["max-parallel"] == 1
+    assert job["strategy"]["fail-fast"] is False
+    token = next(step for step in job["steps"] if step.get("id") == "token")
+    assert token["if"] == "needs.prepare.outputs.mode == 'live'"
+    assert token["with"]["repositories"] == "${{ matrix.name }}"
+    assert token["with"]["permission-administration"] == "read"
+    assert token["with"]["permission-statuses"] == "write"
+    merge_step = job["steps"][-1]
+    fallback = {"GH_TOKEN": "${{ steps.token.outputs.token || github.token }}"}
+    assert fallback.items() <= merge_step["env"].items()
+    assert "--stage merge" in merge_step["run"]
 
 
 def test_live_releases_go_through_the_pinned_release_branch_flow() -> None:
-    """Each due repository is handed to release-branch.yml with its sha and title."""
+    """Each due repository is handed to release-branch.yml with its sha, title and notes."""
     job = workflow()["jobs"]["release"]
     assert "needs.plan.outputs.mode == 'live'" in job["if"]
     assert "!cancelled()" in job["if"]
@@ -562,6 +1325,8 @@ def test_live_releases_go_through_the_pinned_release_branch_flow() -> None:
         "repository": "${{ matrix.repository }}",
         "sha": "${{ matrix.sha }}",
         "title": "${{ matrix.title }}",
+        "supersede": "${{ matrix.supersede }}",
+        "notes": "${{ matrix.notes }}",
         "environment": "release",
     }
     assert job["secrets"] == "inherit"
@@ -575,7 +1340,8 @@ def test_live_releases_go_through_the_pinned_release_branch_flow() -> None:
 
 
 def test_the_readme_documents_the_workflow() -> None:
-    """The workflow README has a section for it, marked with the release that added it."""
+    """The workflow README has a section for it, marked with the releases that shaped it."""
     text = README.read_text(encoding="utf-8")
     assert "## `auto-release.yml`" in text
     assert "Since 3.73.0 (PLAT-378)" in text
+    assert "Since 3.79.0 (PLAT-505)" in text

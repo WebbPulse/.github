@@ -1,14 +1,14 @@
 {
   "repositories": [
-    {"repository": "WebbPulse/Standupless", "team": "STUP", "tracking_issue": "STUP-960"},
-    {"repository": "WebbPulse/CarModPicker", "team": "CAR", "tracking_issue": "CAR-102"},
-    {"repository": "WebbPulse/WebbPulse-Portfolio", "team": "PORT", "tracking_issue": "PORT-75"},
-    {"repository": "WebbPulse/WebbPulse-Site", "team": "WEB", "tracking_issue": "WEB-35"},
-    {"repository": "WebbPulse/WebbPulse-Terraform", "team": "TF", "tracking_issue": "TF-284"},
-    {"repository": "WebbPulse/Omnissiah", "team": "OMNI", "tracking_issue": "OMNI-265"},
-    {"repository": "WebbPulse/Flagvane", "team": "FLAG", "tracking_issue": "FLAG-44"},
-    {"repository": "WebbPulse/Watchlamp", "team": "UPTM", "tracking_issue": "UPTM-51"},
-    {"repository": "WebbPulse/Waxtrail", "team": "AUDIT", "tracking_issue": "AUDIT-37"},
-    {"repository": "WebbPulse/Spanwake", "team": "OBS", "tracking_issue": "OBS-61"}
+    {"repository": "WebbPulse/Standupless", "team": "STUP", "tracking_issue": "STUP-960", "auto_merge": false, "staging_workspace": "Standupless-staging", "production_workspace": "Standupless"},
+    {"repository": "WebbPulse/CarModPicker", "team": "CAR", "tracking_issue": "CAR-102", "auto_merge": false, "staging_workspace": "CarModPicker-staging", "production_workspace": "CarModPicker"},
+    {"repository": "WebbPulse/WebbPulse-Portfolio", "team": "PORT", "tracking_issue": "PORT-75", "auto_merge": true, "staging_workspace": "WebbPulse-Portfolio-staging", "production_workspace": "WebbPulse-Portfolio"},
+    {"repository": "WebbPulse/WebbPulse-Site", "team": "WEB", "tracking_issue": "WEB-35", "auto_merge": false, "staging_workspace": "WebbPulse-Site-staging", "production_workspace": "WebbPulse-Site"},
+    {"repository": "WebbPulse/WebbPulse-Terraform", "team": "TF", "tracking_issue": "TF-284", "auto_merge": false, "staging_workspace": "WebbPulse-Terraform-staging", "production_workspace": "WebbPulse-Terraform"},
+    {"repository": "WebbPulse/Omnissiah", "team": "OMNI", "tracking_issue": "OMNI-265", "auto_merge": false},
+    {"repository": "WebbPulse/Flagvane", "team": "FLAG", "tracking_issue": "FLAG-44", "auto_merge": false, "staging_workspace": "Flagvane-staging", "production_workspace": "Flagvane"},
+    {"repository": "WebbPulse/Watchlamp", "team": "UPTM", "tracking_issue": "UPTM-51", "auto_merge": false, "staging_workspace": "Watchlamp-staging", "production_workspace": "Watchlamp"},
+    {"repository": "WebbPulse/Waxtrail", "team": "AUDIT", "tracking_issue": "AUDIT-37", "auto_merge": false, "staging_workspace": "Waxtrail-staging", "production_workspace": "Waxtrail-production"},
+    {"repository": "WebbPulse/Spanwake", "team": "OBS", "tracking_issue": "OBS-61", "auto_merge": false, "staging_workspace": "Spanwake-staging", "production_workspace": "Spanwake"}
   ]
 }
