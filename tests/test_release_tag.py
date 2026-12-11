@@ -53,9 +53,15 @@ state["calls"].append({"key": key, "payload": payload})
 with open(os.environ["GH_STATE"], "w", encoding="utf-8") as handle:
     json.dump(state, handle)
 if key not in fixture:
-    sys.stderr.write("HTTP 404: " + key + "\\n")
+    sys.stdout.write(json.dumps({"message": "Not Found", "status": "404"}))
+    sys.stderr.write("gh: Not Found (HTTP 404)\\n")
     sys.exit(1)
-sys.stdout.write(json.dumps(fixture[key]))
+response = fixture[key]
+if isinstance(response, dict) and "__error__" in response:
+    sys.stdout.write(json.dumps(response["__error__"]))
+    sys.stderr.write("gh: request failed\\n")
+    sys.exit(1)
+sys.stdout.write(json.dumps(response))
 """
 
 
@@ -355,6 +361,20 @@ def test_a_lightweight_tag_at_the_commit_is_already_tagged(tmp_path: Path) -> No
 
     assert result.process.returncode == 0, result.log
     assert result.outputs["result"] == "already-tagged"
+
+
+def test_a_failed_tag_lookup_fails_rather_than_reading_as_a_tag(tmp_path: Path) -> None:
+    """A lookup error other than a 404 stops the run instead of naming a phantom tag."""
+    error = {"message": "Server Error", "status": "502"}
+    result = detect(
+        tmp_path,
+        {f"GET repos/{REPO}/git/ref/tags/v0.51.0": {"__error__": error}},
+        RELEASE_SUBJECT,
+    )
+
+    assert result.process.returncode != 0
+    assert "Could not read refs/tags/v0.51.0" in result.log
+    assert "already exists" not in result.log
 
 
 def test_a_tag_on_another_commit_fails(tmp_path: Path) -> None:
