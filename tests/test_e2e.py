@@ -490,6 +490,144 @@ def test_gate_checks_out_only_the_pushed_commits_workflows() -> None:
     assert env["WORKFLOWS_DIR"] == "${{ github.workspace }}/.e2e-gate/.github/workflows"
 
 
+def sha_guard_step() -> dict[str, object]:
+    """Return the step that checks a set sha input is on the dispatched branch.
+
+    Returns:
+        The step whose id is verify-sha.
+    """
+    return next(step for step in gate_steps() if step.get("id") == "verify-sha")
+
+
+def run_sha_guard(tmp_path: Path, fixture: dict[str, list[object]], **env: str) -> Gate:
+    """Run the sha guard step's script with a stubbed gh.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: API path prefixes mapped to the responses served in turn; the last repeats.
+        **env: Step environment variables to override.
+
+    Returns:
+        The finished guard.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    script_path = tools / "gh.py"
+    script_path.write_text(GH_STUB, encoding="utf-8")
+    wrapper = tools / "gh"
+    wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script_path}" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    for binary in ("jq", "bash"):
+        found = shutil.which(binary)
+        assert found, f"{binary} is required to run the guard"
+        (tools / binary).symlink_to(found)
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"calls": [], "served": {}}), encoding="utf-8")
+    declared = sha_guard_step()["env"]
+    assert isinstance(declared, dict)
+    environment = {
+        "PATH": str(tools),
+        "GH_TOKEN": "token",
+        "REPOSITORY": "WebbPulse/Example",
+        "INPUT_SHA": SHA,
+        "BRANCH": "staging",
+        "GH_FIXTURE": str(fixture_path),
+        "GH_STATE": str(state_path),
+        **env,
+    }
+    assert set(declared) <= set(environment)
+    script = sha_guard_step()["run"]
+    assert isinstance(script, str)
+    process = subprocess.run(  # noqa: S603
+        [str(tools / "bash"), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    return Gate(process=process, outputs={}, calls=list(state["calls"]))
+
+
+ON_STAGING = f"repos/WebbPulse/Example/compare/staging...{SHA}"
+
+
+def test_sha_guard_runs_first_and_only_for_a_set_sha() -> None:
+    """The guard precedes the checkout and the decide step, so nothing touches an unverified sha."""
+    steps = gate_steps()
+    assert steps[0].get("id") == "verify-sha"
+    assert steps[0]["if"] == "inputs.sha != ''"
+    ids = [step.get("id") for step in steps]
+    checkout = next(index for index, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert ids.index("verify-sha") < checkout < ids.index("decide")
+
+
+def test_sha_guard_interpolates_only_through_env() -> None:
+    """Every expression reaches the script as an environment variable, never inline in run."""
+    step = sha_guard_step()
+    script = step["run"]
+    assert isinstance(script, str)
+    assert "${{" not in script
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "INPUT_SHA": "${{ inputs.sha }}",
+        "BRANCH": "${{ github.event.workflow_run.head_branch || github.ref_name }}",
+    }
+
+
+def test_gate_token_stays_read_only_on_contents() -> None:
+    """The compare call needs only contents read, which the gate already holds and does not widen."""
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    gate = jobs["gate"]
+    assert isinstance(gate, dict)
+    assert gate["permissions"] == {"contents": "read", "actions": "read", "checks": "write"}
+
+
+@pytest.mark.parametrize("relation", ["identical", "behind"])
+def test_sha_guard_accepts_a_commit_on_the_branch(tmp_path: Path, relation: str) -> None:
+    """A sha the branch already carries passes after one compare against that branch."""
+    guard = run_sha_guard(tmp_path, {ON_STAGING: [{"status": relation}]})
+    assert guard.process.returncode == 0, guard.log
+    assert guard.calls == [ON_STAGING]
+
+
+@pytest.mark.parametrize("relation", ["ahead", "diverged"])
+def test_sha_guard_rejects_a_commit_off_the_branch(tmp_path: Path, relation: str) -> None:
+    """A sha from a fork or an unmerged branch fails the gate."""
+    guard = run_sha_guard(tmp_path, {ON_STAGING: [{"status": relation}]})
+    assert guard.process.returncode == 1
+    assert f"::error::{SHA} is not on staging (compare status '{relation}')" in guard.log
+
+
+def test_sha_guard_fails_when_the_compare_fails(tmp_path: Path) -> None:
+    """A sha GitHub cannot compare against the branch fails closed."""
+    guard = run_sha_guard(tmp_path, {})
+    assert guard.process.returncode != 0
+    assert guard.calls == [ON_STAGING]
+
+
+@pytest.mark.parametrize("sha", ["staging", "c" * 7, "C" * 40, "c" * 41, f"{'c' * 39}/", f"{'c' * 40}\n"])
+def test_sha_guard_rejects_anything_but_a_full_sha_before_calling_github(tmp_path: Path, sha: str) -> None:
+    """A branch name, short sha or path never reaches the compare URL."""
+    guard = run_sha_guard(tmp_path, {}, INPUT_SHA=sha)
+    assert guard.process.returncode == 1
+    assert "sha must be a full 40 character lowercase commit sha" in guard.log
+    assert guard.calls == []
+
+
+def test_sha_guard_compares_against_the_run_branch(tmp_path: Path) -> None:
+    """A production run checks the sha against main."""
+    on_main = f"repos/WebbPulse/Example/compare/main...{SHA}"
+    guard = run_sha_guard(tmp_path, {on_main: [{"status": "identical"}]}, BRANCH="main")
+    assert guard.process.returncode == 0, guard.log
+    assert guard.calls == [on_main]
+
+
 def test_gate_budget_fits_inside_its_timeout() -> None:
     """The longest push wait, start plus settle, stays inside the gate job's timeout."""
     env = decide_step()["env"]

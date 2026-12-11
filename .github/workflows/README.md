@@ -1623,7 +1623,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | Input | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `environment` | string | `""` | `staging` or `production`. Empty derives it from the deployed branch. |
-| `sha` | string | `""` | Commit the check run lands on. Empty lets the gate resolve it. |
+| `sha` | string | `""` | Commit the check run lands on. Empty lets the gate resolve it. When set, it must be a full 40 character lowercase sha already on the branch the run is for, or the gate fails before anything else runs. Since 3.81.0 (SEC-45). |
 | `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. On a `push` run, any of them having a run on the commit, or having push filters that match the pushed diff, makes the push run yield; with neither, the push run owns the suite and verifies what is already deployed. Empty disables the sibling wait. |
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
@@ -1756,6 +1756,14 @@ gh api repos/<owner>/<repo>/environments/staging/deployment-branch-policies -f n
 
 The first job decides whether this run owns the suite, which commit it verifies, and which
 environment it targets.
+
+Before anything else, a set `sha` input is checked. It must be a full 40 character lowercase
+commit sha, and the compare API between the branch the run is for and that sha must report
+`identical` or `behind`, so the sha is already on the branch. The branch is the triggering
+deploy's `head_branch` on a `workflow_run`, and `github.ref_name` otherwise. Any other answer
+fails the gate, so a dispatch cannot point the suite, which runs with the Environment's
+credentials and publishes `e2e (<environment>)`, at a commit from a fork or an unmerged branch.
+Since 3.81.0 (SEC-45).
 
 - On `workflow_dispatch`, when `deploy-workflows` is empty, or on any event that is neither
   `workflow_run` nor `push`, the run owns the suite. The commit is the `sha` input or

@@ -307,6 +307,33 @@ jobs:
       read-only: ${{ steps.decide.outputs.read-only }}
       failed: ${{ steps.decide.outputs.failed }}
     steps:
+      - name: Reject a sha that is not on the dispatched branch
+        id: verify-sha
+        if: inputs.sha != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_SHA: ${{ inputs.sha }}
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$INPUT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a full 40 character lowercase commit sha, got '${INPUT_SHA}'. A branch or short sha can move or be ambiguous."
+            exit 1
+          fi
+          if [ -z "$BRANCH" ]; then
+            echo "::error::No branch to verify ${INPUT_SHA} against."
+            exit 1
+          fi
+
+          RELATION=$(gh api "repos/${REPOSITORY}/compare/${BRANCH}...${INPUT_SHA}" | jq -r '.status')
+          if [ "$RELATION" != "behind" ] && [ "$RELATION" != "identical" ]; then
+            echo "::error::${INPUT_SHA} is not on ${BRANCH} (compare status '${RELATION}'). The suite only runs, with the Environment's credentials, on commits ${BRANCH} already carries."
+            exit 1
+          fi
+          echo "${INPUT_SHA} is on ${BRANCH}."
+
       - name: Check out the pushed commit's workflow definitions
         if: github.event_name == 'push' && inputs.deploy-workflows != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
