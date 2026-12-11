@@ -662,6 +662,50 @@ def test_playwright_job_pins_the_uv_python_ci_pins() -> None:
     assert uv_pin(playwright[0]) in pins
 
 
+UV_FLOOR = (0, 13)
+DEPENDENCY_PINS_ACTION = ROOT / "actions" / "dependency-pins" / "action.yml"
+
+
+def shared_uv_versions() -> dict[str, str]:
+    """Return the uv version every setup-uv step and uv-version default installs.
+
+    Returns:
+        A mapping from a location label to the uv version it pins.
+    """
+    versions: dict[str, str] = {}
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        workflow = parse(path.read_text(encoding="utf-8"))
+        jobs = workflow.get("jobs")
+        assert isinstance(jobs, dict)
+        for job_name, job in jobs.items():
+            assert isinstance(job, dict)
+            for index, step in enumerate(setup_uv_steps(job)):
+                _, version = uv_pin(step)
+                if version != "${{ inputs.uv-version }}":
+                    versions[f"{path.name}:{job_name}:{index}"] = version
+        triggers = workflow[True]
+        assert isinstance(triggers, dict)
+        workflow_call = triggers.get("workflow_call")
+        inputs = workflow_call.get("inputs") if isinstance(workflow_call, dict) else None
+        if isinstance(inputs, dict) and isinstance(inputs.get("uv-version"), dict):
+            versions[f"{path.name}:uv-version"] = str(inputs["uv-version"]["default"])
+    action = yaml.safe_load(DEPENDENCY_PINS_ACTION.read_text(encoding="utf-8"))
+    for index, step in enumerate(action["runs"]["steps"]):
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+            versions[f"dependency-pins:{index}"] = uv_pin(step)[1]
+    return versions
+
+
+def test_every_shared_uv_pin_is_one_version_at_the_floor() -> None:
+    """Every shared uv pin agrees and meets the 0.13 floor consumers may require."""
+    versions = shared_uv_versions()
+    assert "python-lambda-zip.yml:uv-version" in versions
+    assert any(label.startswith("dependency-pins:") for label in versions)
+    assert len(set(versions.values())) == 1, versions
+    major, minor, _ = next(iter(versions.values())).split(".")
+    assert (int(major), int(minor)) >= UV_FLOOR
+
+
 @pytest.mark.parametrize(
     ("values", "role", "owner"),
     [

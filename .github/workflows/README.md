@@ -28,7 +28,7 @@ carry a `concurrency` group so two runs never overlap on one target.
 
 ## `python-ci.yml`
 
-**uv only.** Every job installs with uv from a committed `uv.lock`, pinned to uv 0.12.10.
+**uv only.** Every job installs with uv from a committed `uv.lock`, pinned to uv 0.13.14 since 3.80.0 (PLAT-510).
 Lint, type check and security each run once. Pytest fans out into **one job per domain**
 plus a `shared` job carrying everything outside the domain directories, so wall clock time
 tracks the largest domain rather than the sum of every domain. A final `all-checks-passed`
@@ -1232,7 +1232,7 @@ checked out at `tooling-ref`, the commit the caller pinned, like every other too
 | `python-version` | string | `3.13` | Lambda runtime the zip targets. |
 | `python-platform` | string | `aarch64-manylinux_2_28` | uv target platform for wheels. |
 | `runner` | string | `ubuntu-24.04-arm` | Keep it on the target architecture, or the import check cannot load compiled wheels. |
-| `uv-version` | string | `0.12.10` | |
+| `uv-version` | string | `0.13.14` | |
 | `max-unzipped-mb` | number | `200` | Lambda's own hard limit is 250. |
 | `keep-aws-sdk` | string | `auto` | `auto` keeps boto3, botocore and s3transfer only when the project declares boto3 or botocore; `true` or `false` forces it. |
 | `upgrade-packages` | string | `""` | Packages, one per line, re-resolved to their newest version before export (`uv.lock` only). Pass `webbpulse` so the zip matches the image builds. |
@@ -2275,7 +2275,7 @@ the artifacts account. Both are idempotent: the version is looked up with
 skipped with a `::notice::` rather than failing, so re-running a released tag stays
 green.
 
-The Python workflow builds with `uv build` (uv pinned to 0.12.10), reads the name and
+The Python workflow builds with `uv build` (uv pinned to 0.13.14), reads the name and
 version off the wheel filename, and uploads with `uv publish`, pointed at the repository
 through `UV_PUBLISH_URL` and authenticated with `UV_PUBLISH_USERNAME=aws` plus a masked
 `UV_PUBLISH_PASSWORD` token. No pip, build or twine is installed. The npm workflow reads name and version
