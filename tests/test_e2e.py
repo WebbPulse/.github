@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shutil
@@ -834,3 +835,379 @@ def test_template_is_valid_for_the_reusable_workflow() -> None:
     assert isinstance(permissions, dict)
     assert permissions["checks"] == "write"
     assert permissions["actions"] == "read"
+
+
+DOCKER_STUB = """\
+import json
+import os
+import sys
+
+arguments = sys.argv[1:]
+with open(os.environ["DOCKER_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({"argv": arguments, "auth": os.environ.get("ZAP_AUTH_HEADER_VALUE")}) + "\\n")
+if arguments[0] == "pull":
+    sys.exit(0)
+work = next(value.split(":", 1)[0] for value in arguments if value.endswith(":/zap/wrk:rw"))
+report = arguments[arguments.index("-w") + 1]
+with open(os.path.join(work, report), "w", encoding="utf-8") as handle:
+    handle.write("PASS: 1, WARN-NEW: 2\\n")
+sys.exit(int(os.environ.get("ZAP_EXIT", "0")))
+"""
+
+AWS_STUB = """\
+import os
+import sys
+
+with open(os.environ["AWS_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(" ".join(sys.argv[1:]) + "\\n")
+with open(os.environ["SIGNING_KEY_PEM"], encoding="utf-8") as handle:
+    sys.stdout.write(handle.read())
+"""
+
+STAGING_URL = "https://staging.example.com"
+
+
+@dataclass
+class Scan:
+    """The finished ZAP baseline step and what it did.
+
+    Attributes:
+        process: The finished bash process.
+        docker: Each docker invocation's arguments and the gate cookie it saw.
+        aws: Each aws invocation's arguments.
+        summary: The step summary it wrote.
+        work: The directory mounted into the ZAP container.
+    """
+
+    process: subprocess.CompletedProcess[str]
+    docker: list[dict[str, object]]
+    aws: list[str]
+    summary: str
+    work: Path
+
+    @property
+    def scans(self) -> list[list[str]]:
+        """Return the arguments of each docker run.
+
+        Returns:
+            One argument list per scan, pulls excluded.
+        """
+        runs = [entry["argv"] for entry in self.docker if isinstance(entry["argv"], list) and entry["argv"][0] == "run"]
+        return [[str(value) for value in argv] for argv in runs]
+
+
+def zap_job() -> dict[str, object]:
+    """Return the ZAP baseline job.
+
+    Returns:
+        The zap-baseline job mapping.
+    """
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    job = jobs["zap-baseline"]
+    assert isinstance(job, dict)
+    return job
+
+
+def zap_step(name: str) -> dict[str, object]:
+    """Return one step of the ZAP baseline job by name.
+
+    Args:
+        name: The step's name.
+
+    Returns:
+        The step mapping.
+    """
+    steps = zap_job()["steps"]
+    assert isinstance(steps, list)
+    return next(step for step in steps if isinstance(step, dict) and step.get("name") == name)
+
+
+def declared_inputs() -> dict[str, dict[str, object]]:
+    """Return the reusable workflow's declared inputs.
+
+    Returns:
+        Input names mapped to their declarations.
+    """
+    triggers = load_workflow()[True]
+    assert isinstance(triggers, dict)
+    declared = triggers["workflow_call"]["inputs"]
+    assert isinstance(declared, dict)
+    return declared
+
+
+def signing_key(tmp_path: Path) -> tuple[Path, Path]:
+    """Generate an RSA key pair the way the gate's signing key is shaped.
+
+    Args:
+        tmp_path: Scratch directory for the PEM files.
+
+    Returns:
+        The private and public key paths.
+    """
+    openssl = shutil.which("openssl")
+    assert openssl is not None
+    private = tmp_path / "gate.pem"
+    public = tmp_path / "gate.pub"
+    subprocess.run([openssl, "genrsa", "-out", str(private), "2048"], check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [openssl, "rsa", "-in", str(private), "-pubout", "-out", str(public)],
+        check=True,
+        capture_output=True,
+    )
+    return private, public
+
+
+def run_scan(tmp_path: Path, *, zap_exit: int = 0, **env: str) -> Scan:
+    """Run the ZAP baseline step's script with docker and aws stubbed.
+
+    Args:
+        tmp_path: A scratch directory.
+        zap_exit: The exit code the stubbed zap-baseline.py returns.
+        **env: Step environment variables to override.
+
+    Returns:
+        The finished scan.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name, body in {"docker": DOCKER_STUB, "aws": AWS_STUB}.items():
+        script = tools / f"{name}.py"
+        script.write_text(body, encoding="utf-8")
+        wrapper = tools / name
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    for binary in ("bash", "cat", "chmod", "cp", "date", "grep", "mkdir", "mktemp", "openssl", "rm", "sed", "tr"):
+        found = shutil.which(binary)
+        assert found, f"{binary} is required to run the scan step"
+        (tools / binary).symlink_to(found)
+
+    private, _ = signing_key(tmp_path)
+    work = tmp_path / "zap-baseline"
+    summary = tmp_path / "summary"
+    summary.write_text("", encoding="utf-8")
+    docker_log = tmp_path / "docker.log"
+    docker_log.write_text("", encoding="utf-8")
+    aws_log = tmp_path / "aws.log"
+    aws_log.write_text("", encoding="utf-8")
+    caller = tmp_path / ".zap-caller"
+    caller.mkdir(exist_ok=True)
+
+    declared = zap_job()["env"]
+    assert isinstance(declared, dict)
+    image = declared_inputs()["zap-image"]["default"]
+    environment = {
+        "PATH": str(tools),
+        "ZAP_ENVIRONMENT": "staging",
+        "ZAP_TARGET_URLS": STAGING_URL,
+        "ZAP_RULES_FILE": "",
+        "ZAP_SPIDER_MINUTES": "1",
+        "ZAP_IMAGE_REF": str(image),
+        "GATE_SIGNING_KEY_SSM_PARAMETER": "",
+        "GATE_KEY_PAIR_ID": "",
+        "GATE_COOKIE_DOMAIN": "",
+        "GATE_SESSION_SECONDS": str(declared["GATE_SESSION_SECONDS"]),
+        "ROLE_TO_ASSUME": "",
+        "TARGET_SHA": SHA,
+        "ZAP_WORK_DIR": str(work),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "DOCKER_LOG": str(docker_log),
+        "AWS_LOG": str(aws_log),
+        "SIGNING_KEY_PEM": str(private),
+        "ZAP_EXIT": str(zap_exit),
+        **env,
+    }
+    assert set(declared) <= set(environment)
+    script = zap_step("Run the ZAP baseline scan")["run"]
+    assert isinstance(script, str)
+    process = subprocess.run(  # noqa: S603
+        [str(tools / "bash"), "-c", script],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    docker = [json.loads(line) for line in docker_log.read_text(encoding="utf-8").splitlines()]
+    aws = aws_log.read_text(encoding="utf-8").splitlines()
+    return Scan(process=process, docker=docker, aws=aws, summary=summary.read_text(encoding="utf-8"), work=work)
+
+
+def test_zap_baseline_is_opt_in_with_a_digest_pinned_image() -> None:
+    """A caller that passes nothing gets no scan, and the default image is pinned by digest."""
+    declared = declared_inputs()
+    assert declared["zap-baseline"]["type"] == "boolean"
+    assert declared["zap-baseline"]["default"] is False
+    for name in ("zap-target-urls", "zap-rules-file"):
+        assert declared[name]["default"] == ""
+    assert re.fullmatch(r"ghcr\.io/zaproxy/zaproxy:stable@sha256:[0-9a-f]{64}", str(declared["zap-image"]["default"]))
+
+
+def test_zap_job_runs_only_after_an_owned_staging_suite() -> None:
+    """The scan follows the suite, only on staging, only when asked, and only for the owning run."""
+    job = zap_job()
+    assert job["needs"] == ["gate", "e2e"]
+    condition = " ".join(str(job["if"]).split())
+    assert condition.startswith("!cancelled()")
+    for clause in (
+        "inputs.zap-baseline",
+        "needs.gate.outputs.run == 'true'",
+        "needs.gate.outputs.environment == 'staging'",
+        "needs.e2e.outputs.owned == 'true'",
+    ):
+        assert f"&& {clause}" in condition
+    assert "production" not in condition
+    outputs = suite_job()["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["owned"] == "${{ steps.deploy-recheck.outputs.yield != 'true' }}"
+
+
+def test_zap_job_is_least_privilege_and_never_gates_the_check() -> None:
+    """No issues or checks permission, a timeout, and nothing waits on its result."""
+    job = zap_job()
+    assert job["permissions"] == {"contents": "read", "id-token": "write"}
+    assert job["continue-on-error"] is True
+    assert isinstance(job["timeout-minutes"], int)
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    for name, other in jobs.items():
+        if name != "zap-baseline" and isinstance(other, dict):
+            needs = other.get("needs", [])
+            assert "zap-baseline" not in (needs if isinstance(needs, list) else [needs])
+
+
+def test_zap_reports_upload_with_short_retention() -> None:
+    """The HTML, JSON and Markdown reports upload as an artifact kept for a week."""
+    upload = zap_step("Upload the ZAP reports")
+    assert upload["if"] == "always()"
+    settings = upload["with"]
+    assert isinstance(settings, dict)
+    assert settings["retention-days"] == 7
+    for extension in ("html", "json", "md"):
+        assert f"report-*.{extension}" in str(settings["path"])
+
+
+def test_zap_scan_runs_the_passive_baseline_once_per_target(tmp_path: Path) -> None:
+    """Each target gets its own zap-baseline.py run that never fails on warnings."""
+    second = "https://api.staging.example.com"
+    scan = run_scan(tmp_path, ZAP_TARGET_URLS=f" {STAGING_URL} , {second} ")
+    assert scan.process.returncode == 0, scan.process.stderr
+    assert len(scan.scans) == 2
+    for index, (argv, target) in enumerate(zip(scan.scans, (STAGING_URL, second), strict=True), start=1):
+        script = argv.index("zap-baseline.py")
+        assert argv[script - 1] == declared_inputs()["zap-image"]["default"]
+        assert argv[argv.index("-t") + 1] == target
+        assert "-I" in argv
+        assert argv[argv.index("-J") + 1] == f"report-{index}.json"
+        assert not {"zap-full-scan.py", "zap-api-scan.py", "-a"} & set(argv)
+        assert "-c" not in argv
+        assert all(not value.startswith("ZAP_AUTH") for value in argv)
+    assert scan.aws == []
+    assert f"### {STAGING_URL}" in scan.summary
+    assert "WARN-NEW: 2" in scan.summary
+
+
+@pytest.mark.parametrize("code", [1, 2])
+def test_zap_findings_are_report_only(tmp_path: Path, code: int) -> None:
+    """A FAIL or WARN result still passes the step."""
+    scan = run_scan(tmp_path, zap_exit=code)
+    assert scan.process.returncode == 0, scan.process.stderr
+    assert "WARN-NEW: 2" in scan.summary
+
+
+def test_zap_scan_error_fails_the_step(tmp_path: Path) -> None:
+    """ZAP's own failure, exit code 3, is reported rather than read as a clean scan."""
+    scan = run_scan(tmp_path, zap_exit=3)
+    assert scan.process.returncode == 1
+    assert "could not complete the baseline" in scan.process.stdout
+    assert "could not complete this scan" in scan.summary
+
+
+@pytest.mark.parametrize("environment", ["production", "preview", ""])
+def test_zap_scan_refuses_anything_but_staging(tmp_path: Path, environment: str) -> None:
+    """Outside staging the step stops before pulling or running ZAP."""
+    scan = run_scan(tmp_path, ZAP_ENVIRONMENT=environment)
+    assert scan.process.returncode == 1
+    assert "staging only" in scan.process.stdout
+    assert scan.docker == []
+
+
+@pytest.mark.parametrize(
+    ("override", "message"),
+    [
+        ({"ZAP_TARGET_URLS": "http://staging.example.com"}, "must be https URLs"),
+        ({"ZAP_TARGET_URLS": " , "}, "No ZAP target resolved"),
+        ({"ZAP_IMAGE_REF": "ghcr.io/zaproxy/zaproxy:stable"}, "must pin a digest"),
+        ({"ZAP_SPIDER_MINUTES": "0"}, "positive whole number"),
+        ({"ZAP_RULES_FILE": "zap/missing.tsv"}, "does not exist"),
+    ],
+)
+def test_zap_scan_rejects_bad_configuration(tmp_path: Path, override: dict[str, str], message: str) -> None:
+    """Misconfiguration fails before ZAP runs, naming the problem."""
+    scan = run_scan(tmp_path, **override)
+    assert scan.process.returncode == 1
+    assert message in scan.process.stdout
+    assert scan.docker == []
+
+
+def test_zap_scan_applies_the_callers_rules_file(tmp_path: Path) -> None:
+    """The reviewed rules file is copied into the work directory and passed with -c."""
+    rules = tmp_path / ".zap-caller" / "zap"
+    rules.mkdir(parents=True)
+    (rules / "rules.tsv").write_text("10038\tIGNORE\t(Content Security Policy)\n", encoding="utf-8")
+    scan = run_scan(tmp_path, ZAP_RULES_FILE="zap/rules.tsv")
+    assert scan.process.returncode == 0, scan.process.stderr
+    argv = scan.scans[0]
+    assert argv[argv.index("-c") + 1] == "rules.tsv"
+    assert (scan.work / "rules.tsv").read_text(encoding="utf-8").startswith("10038\tIGNORE")
+
+
+def test_zap_scan_sends_a_signed_gate_session_to_the_staging_domain_only(tmp_path: Path) -> None:
+    """Behind the web gate ZAP carries freshly minted CloudFront cookies, scoped to the gate's domain."""
+    scan = run_scan(
+        tmp_path,
+        GATE_SIGNING_KEY_SSM_PARAMETER="/example/access-gate/signing-private-key",
+        GATE_KEY_PAIR_ID="KEXAMPLE",
+        GATE_COOKIE_DOMAIN="staging.example.com",
+    )
+    assert scan.process.returncode == 0, scan.process.stderr
+    assert scan.aws == [
+        "ssm get-parameter --name /example/access-gate/signing-private-key --with-decryption "
+        "--query Parameter.Value --output text"
+    ]
+    argv = scan.scans[0]
+    assert argv[argv.index("ZAP_AUTH_HEADER=Cookie") - 1] == "-e"
+    assert "ZAP_AUTH_HEADER_VALUE" in argv
+    assert "ZAP_AUTH_HEADER_SITE=staging.example.com" in argv
+    assert not any("CloudFront-" in value for value in argv)
+
+    header = scan.docker[-1]["auth"]
+    assert isinstance(header, str)
+    cookies = dict(part.split("=", 1) for part in header.split("; "))
+    assert cookies["CloudFront-Key-Pair-Id"] == "KEXAMPLE"
+    assert f"::add-mask::{cookies['CloudFront-Signature']}" in scan.process.stdout
+
+    def unsafe(value: str) -> bytes:
+        return base64.b64decode(value.replace("-", "+").replace("_", "=").replace("~", "/"))
+
+    policy = unsafe(cookies["CloudFront-Policy"])
+    match = re.fullmatch(
+        rb'\{"Statement":\[\{"Resource":"https://\*staging\.example\.com/\*",'
+        rb'"Condition":\{"DateLessThan":\{"AWS:EpochTime":(\d+)\}\}\}\]\}',
+        policy,
+    )
+    assert match is not None
+    public = tmp_path / "gate.pub"
+    (tmp_path / "policy").write_bytes(policy)
+    (tmp_path / "signature").write_bytes(unsafe(cookies["CloudFront-Signature"]))
+    openssl = shutil.which("openssl")
+    assert openssl is not None
+    verified = subprocess.run(  # noqa: S603
+        [openssl, "dgst", "-sha1", "-verify", str(public), "-signature", str(tmp_path / "signature"), str(tmp_path / "policy")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert verified.returncode == 0, verified.stdout + verified.stderr
+    assert (tmp_path / "gate.pem").read_text(encoding="utf-8") not in scan.process.stdout + scan.process.stderr
