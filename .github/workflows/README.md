@@ -3509,9 +3509,11 @@ The release approach is a moving major tag:
   `v3` stops moving. Callers migrate deliberately.
 
 Since 3.71.0 (PLAT-141) nobody pushes these tags by hand. Merging a pull request whose
-title ends in `, release X.Y.Z` runs `.github/workflows/release.yml`, which calls
+squash commit subject ends in `, release X.Y.Z` runs `.github/workflows/release.yml`, which calls
 [`release-tag.yml`](#release-tagyml) to create `vX.Y.Z` and move `v3` as the WebbPulse
-Release App, the only bypass actor on the `release-tags` ruleset.
+Release App, the only bypass actor on the `release-tags` ruleset. The workflow reads the
+squash commit, not the pull request: GitHub titles a one-commit squash with that commit's
+own subject, so the commit subject must carry the suffix as well as the pull request title.
 
 A caller that wants no moving target at all pins the SHA instead, with the tag in a
 comment, exactly as this repository pins third party actions:
