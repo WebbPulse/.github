@@ -1997,6 +1997,7 @@ an attack against the environment.
 | `zap-target-urls` | the web base URL | Comma separated https URLs, scanned one after another. |
 | `zap-rules-file` | empty | A reviewed rules file in the caller's repository, passed to `zap-baseline.py -c`. |
 | `zap-spider-minutes` | `1` | Spider budget per target. |
+| `zap-fail-on` | `off` | `off` keeps the scan report only. `high` gates `e2e (staging)` on new High risk alerts, below. Anything else fails the job. |
 | `zap-image` | `ghcr.io/zaproxy/zaproxy:stable@sha256:…` | The ZAP container, which must pin a digest. |
 
 **Staging only.** The job's condition requires the gate to have resolved `staging`, and the
@@ -2004,14 +2005,31 @@ scan step refuses any other environment again before it pulls the image, so no i
 variable can point it at production. It also runs only for the run that owned the suite,
 so a push run that yielded to a deploy-triggered run scans nothing.
 
-**Report only.** ZAP runs with `-I`, the step treats ZAP's FAIL and WARN exit codes as a
-finished scan, and the job is `continue-on-error`, so findings never fail the job or the
-workflow. Nothing waits on the job, and `e2e (staging)` is published by the suite job
+**Report only by default.** With `zap-fail-on: off`, ZAP runs with `-I`, the step treats
+ZAP's FAIL and WARN exit codes as a finished scan, and the job is `continue-on-error`, so
+findings never fail the job or the workflow. Nothing waits on the job, and `e2e (staging)` is published by the suite job
 before the scan starts, so the scan never changes the check. Only ZAP's own error, exit
 code 3, marks the job failed. The HTML, JSON and Markdown reports upload as
 `zap-baseline-staging`, kept seven days, and the Markdown report is in the job summary.
-The job opens no issues and holds no `issues` or `checks` permission: `contents: read` to
-check out the rules file and `id-token: write` for the web gate.
+The job opens no issues and holds no `issues` permission: `contents: read` to check out
+the rules file, `id-token: write` for the web gate, and `checks: write` to complete a held
+check.
+
+**Gating with `zap-fail-on: high`.** Since 3.87.0 (SEC-49). The suite job still publishes
+`e2e (staging)`, but when the suite passed it publishes it `in_progress`, titled as waiting
+for the ZAP baseline, and hands the check run id to the `zap baseline` job. After the
+scans, the job reads each JSON report and collects every alert with risk code 3 (High)
+whose rule id the rules file does not mark `IGNORE` or `WARN`. A `FAIL` line, a commented
+line or no rules file at all accepts nothing. Any such alert, a scan that did not finish,
+or a scan that wrote no JSON report fails the step, the job (no longer
+`continue-on-error`), and the check, which the job's last step completes with the verdict
+appended to the suite's summary. Medium and lower alerts never block. A failed suite is
+published as failed straight away and the ZAP job leaves it alone. A cancelled run can
+leave the check in progress, which blocks a release until the run is retried.
+
+Roll it out one product at a time: run with `off`, review the current alerts in the
+`zap-baseline-staging` artifact, commit a rules file that accepts the reviewed High
+findings with a reason, then set `zap-fail-on: high`.
 
 **The web gate.** Staging sits behind the CloudFront access gate, so an anonymous scan would
 only ever see the redirect to sign in. When `E2E_GATE_SIGNING_KEY_SSM_PARAMETER` resolves,
