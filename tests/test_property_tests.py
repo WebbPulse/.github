@@ -337,4 +337,6 @@ def test_typescript_property_job_runs_the_command_input() -> None:
         "npx vitest run --testNamePattern @property"
     )
     job = jobs_of("typescript-ci.yml")["property-tests"]
-    assert step(job, "Run the property tests")["run"] == "${{ inputs.property_tests_command }}"
+    run_step = step(job, "Run the property tests")
+    assert run_step["env"] == {"PROPERTY_TESTS_COMMAND": "${{ inputs.property_tests_command }}"}
+    assert run_step["run"] == 'eval "$PROPERTY_TESTS_COMMAND"'

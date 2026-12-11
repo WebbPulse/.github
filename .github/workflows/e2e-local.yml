@@ -464,7 +464,9 @@ jobs:
 
       - name: Install the e2e dependency group
         working-directory: ${{ inputs.working-directory }}
-        run: ${{ inputs.install-command }}
+        env:
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         working-directory: ${{ inputs.working-directory }}
@@ -525,7 +527,9 @@ jobs:
       - name: Create the DynamoDB Local tables
         if: inputs.table-bootstrap-command != ''
         working-directory: ${{ inputs.working-directory }}
-        run: ${{ inputs.table-bootstrap-command }}
+        env:
+          TABLE_BOOTSTRAP_COMMAND: ${{ inputs.table-bootstrap-command }}
+        run: eval "$TABLE_BOOTSTRAP_COMMAND"
 
       - name: Start the backend
         working-directory: ${{ inputs.working-directory }}
@@ -593,7 +597,9 @@ jobs:
 
       - name: Build the SPA
         working-directory: ${{ inputs.frontend-directory }}
-        run: ${{ inputs.frontend-build-command }}
+        env:
+          FRONTEND_BUILD_COMMAND: ${{ inputs.frontend-build-command }}
+        run: eval "$FRONTEND_BUILD_COMMAND"
 
       - name: Start the preview server
         working-directory: ${{ inputs.frontend-directory }}
@@ -656,11 +662,13 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         env:
           E2E_DIRECTORY: ${{ inputs.e2e-directory }}
+          PYTEST_ARGS: ${{ inputs.pytest-args }}
         run: |
           set -euo pipefail
+          eval "set -- $PYTEST_ARGS"
           python -m pytest "$E2E_DIRECTORY" \
             --junitxml=e2e-results.xml \
-            ${{ inputs.pytest-args }}
+            "$@"
 
       - name: Upload the browser artifacts
         if: always()

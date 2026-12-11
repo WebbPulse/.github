@@ -234,7 +234,9 @@ jobs:
 
       - name: Build
         if: steps.exists.outputs.exists != 'true' && inputs.build-command != ''
-        run: ${{ inputs.build-command }}
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: eval "$BUILD_COMMAND"
 
       - name: Publish to CodeArtifact
         id: publish
