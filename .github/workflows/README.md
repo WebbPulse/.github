@@ -254,7 +254,7 @@ re-locks or floats a package at run time.
 Node setup with the package manager cache, install, lint, format check, typecheck,
 unit tests, and build. An optional CodeArtifact npm login runs before the install.
 A second `playwright` job runs only when `run-playwright` is true, runs the same
-CodeArtifact npm login before its own install, and uploads the report as an artifact. A final `all-checks-passed` job gates both, and is the context
+CodeArtifact npm login before its own install, and uploads the report and test results as an artifact named per caller. A final `all-checks-passed` job gates both, and is the context
 a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merge-on-green).
 
 | Input | Type | Default | Notes |
@@ -278,6 +278,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
 | `playwright-uv-project` | string | `""` | Directory, from the repository root, of a Python project the end to end server runs from. When set, the `playwright` job installs the uv the shared Python CI pins (setup-uv at the same commit and version), runs `uv sync --locked` there before the browsers install, and leaves `uv` on `PATH` for the Playwright command or its `webServer`. Empty installs no Python. Since 3.72.0 (PLAT-464). |
 | `playwright-python-version` | string | `""` | Python version uv provisions for `playwright-uv-project`. Empty lets uv choose from the project's `.python-version` or `requires-python`. Since 3.72.0 (PLAT-464). |
+| `playwright-report-name` | string | `""` | Artifact name for the `playwright` job's upload of `playwright-report/` and `test-results/` (traces from `trace: 'retain-on-failure'`) under `working-directory`. Empty derives `playwright-report-<working-directory>`, with every run of characters outside letters, digits, `.`, `-` and `_` turned into one `-` (`frontend/dashboard` uploads `playwright-report-frontend-dashboard`), so two calls from different directories in one run never collide. Set it when one caller runs the job more than once from the same directory, as in a matrix. Since 3.88.0 (PLAT-407); before, every call uploaded `playwright-report/` alone as `playwright-report`. |
 | `build-env-json` | string | `{}` | JSON object of build variables, for example `VITE_` values. |
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |

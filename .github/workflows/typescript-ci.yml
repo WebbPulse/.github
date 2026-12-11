@@ -157,6 +157,17 @@ on:
         type: string
         required: false
         default: ""
+      playwright-report-name:
+        description: >-
+          Artifact name for the Playwright report and test-results. Empty, the default,
+          derives playwright-report-<working-directory> with every character outside
+          letters, digits, dot, dash and underscore turned into a dash, so two calls
+          with different working directories in one run upload distinct artifacts. Set
+          it when one caller runs the job more than once from the same directory, as in
+          a matrix.
+        type: string
+        required: false
+        default: ""
       runs-on:
         description: "Runner label. Defaults to ubuntu-24.04 because Playwright's install-deps cannot resolve its font packages on ubuntu-26.04."
         type: string
@@ -490,6 +501,21 @@ jobs:
       run:
         working-directory: ${{ inputs.working-directory }}
     steps:
+      - name: Name the Playwright report
+        id: report-name
+        working-directory: .
+        env:
+          REPORT_NAME: ${{ inputs.playwright-report-name }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          name="$REPORT_NAME"
+          if [ -z "$name" ]; then
+            suffix="$(printf '%s' "$WORKING_DIRECTORY" | sed -E 's#^(\./)+##; s#[^A-Za-z0-9._-]+#-#g; s#^[-.]+##; s#[-.]+$##')"
+            name="playwright-report${suffix:+-$suffix}"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -626,8 +652,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: playwright-report
-          path: ${{ inputs.working-directory }}/playwright-report/
+          name: ${{ steps.report-name.outputs.name }}
+          path: |
+            ${{ inputs.working-directory }}/playwright-report/
+            ${{ inputs.working-directory }}/test-results/
           retention-days: 7
           if-no-files-found: ignore
 
