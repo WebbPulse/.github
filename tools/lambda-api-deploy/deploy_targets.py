@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Plan which lambda-api deploy targets exist yet, verify their aliases after a deploy, and smoke them by invoke."""
 
 from __future__ import annotations

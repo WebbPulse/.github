@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build, check, size and seed the arm64 Lambda zip that python-lambda-zip.yml ships."""
 
 from __future__ import annotations
