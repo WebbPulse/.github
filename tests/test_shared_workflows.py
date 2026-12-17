@@ -1496,6 +1496,7 @@ def test_command_inputs_run_as_scripts_and_stop_at_the_first_failure(tmp_path: P
 TOOLING_UV_INSTALLS = [
     ("code-scanning.yml", "semgrep", "Install Semgrep from its lockfile"),
     ("ci.yml", "semgrep-gate", "Install Semgrep from its lockfile"),
+    ("ci.yml", "semgrep-org-rules", "Install Semgrep from its lockfile"),
     ("mutation.yml", "mutation", "Install mutmut from its lockfile"),
 ]
 UV_CONFIG_STUB = """#!/bin/bash
@@ -1655,7 +1656,14 @@ def test_semgrep_runs_every_rule_when_the_exclude_list_is_empty(tmp_path: Path) 
     arguments = semgrep_arguments(tmp_path, "")
     assert excluded_rules(arguments) == []
     assert "--exclude-rule" not in arguments
-    assert arguments.count("--config") == 2
+    assert arguments.count("--config") == 3
+
+
+def test_semgrep_always_runs_the_org_rules(tmp_path: Path) -> None:
+    """The estate's own rules from the tooling checkout run before the caller's configs."""
+    arguments = semgrep_arguments(tmp_path, "")
+    assert arguments[2:4] == ["--config", str(tmp_path / "semgrep-tools" / "rules")]
+    assert arguments[4:8] == ["--config", "p/ci", "--config", "p/terraform"]
 
 
 @pytest.mark.parametrize("path", [ROOT / "templates" / "dependabot.yml", ROOT / ".github" / "dependabot.yml"])
