@@ -1834,3 +1834,23 @@ def test_a_run_nothing_superseded_publishes_its_real_result(tmp_path: Path, job_
     assert isinstance(output, dict)
     assert output["title"] == f"e2e (staging): {conclusion} (full)"
     assert "Superseded" not in output["summary"]
+
+
+def test_browser_artifacts_upload_on_green_runs_the_suite_owned() -> None:
+    """Green runs publish browser artifacts, such as performance traces, unless the run yielded."""
+    jobs = load_workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    uploads = [
+        step
+        for job in jobs.values()
+        if isinstance(job, dict)
+        for step in job.get("steps", [])
+        if isinstance(step, dict) and step.get("name") == "Upload the browser artifacts"
+    ]
+    assert len(uploads) == 1
+    upload = uploads[0]
+    assert upload["if"] == "always() && steps.deploy-recheck.outputs.yield != 'true'"
+    with_block = upload["with"]
+    assert isinstance(with_block, dict)
+    assert with_block["if-no-files-found"] == "ignore"
+    assert with_block["retention-days"] == 7
