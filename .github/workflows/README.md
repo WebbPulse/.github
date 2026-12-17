@@ -1976,6 +1976,23 @@ deployed, and the release pull request from `staging` to `main` carries the same
 red staging run blocks promotion. The production run is a read-only smoke that reports only:
 it publishes `e2e (production)` after the fact and is never a required check.
 
+**A newer deploy supersedes the run.** Two merges a minute apart can deploy the newer commit
+while the older commit's suite is still running, and the older suite then fails against an
+environment that no longer holds its commit. Just before publishing, the suite job lists the
+runs of every `deploy-workflows` name on the run's branch created since the verified commit was
+committed. It compares the verified commit with each other commit those runs deploy, skipping
+runs that are still queued or concluded `skipped`. When the compare API reports one as
+`ahead`, a descendant on the branch, the environment has moved on: the check run is published
+as **neutral**, titled `superseded by <sha>`, whatever the suite's own result was, and the
+summary names the deploy and the suite's result. A superseded run therefore never reports a
+pass or a failure, the ZAP baseline is skipped, and the newer commit's own run publishes the
+real result. A deploy of an older commit, such as a re-run, never supersedes a newer one, so
+the branch head always gets a real result. A cancelled suite stays `cancelled`. An API error
+leaves a warning and keeps the suite's result. This replaces a per-environment
+`cancel-in-progress` group, which would cancel the older suite only once the newer commit's
+e2e run started, after its deploys finished, and would reintroduce the displacement the
+per-commit group avoids. Since 3.93.0 (PLAT-581).
+
 **Which check suite the check lands in.** The suite job publishes `e2e (<environment>)` through
 the Checks API with the job's `github.token`, and GitHub files that check run into the oldest
 GitHub Actions check suite already on the commit. A ruleset counts a required check only when
