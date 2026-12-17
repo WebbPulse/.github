@@ -3,7 +3,7 @@ description: >-
   Lints the repository's GitHub Actions workflows with actionlint, with shellcheck
   checking every `run:` script, then enforces the CI standard actionlint does not
   cover: every third party `uses:` in a workflow or composite action is pinned to a
-  full commit SHA, every workflow declares top-level `permissions`, and every job
+  full commit SHA, every `WebbPulse/.github` `uses:` is at `@v3`, every workflow declares top-level `permissions`, and every job
   that runs steps declares `timeout-minutes`. Run it from the repository root after
   a checkout.
 

@@ -1,10 +1,13 @@
 """Enforce the WebbPulse CI standard on workflow and composite action files.
 
-Two rules, on top of what actionlint already checks:
+Three rules, on top of what actionlint already checks:
 
 * Every `uses:` reference pins a full 40 character commit SHA, a `docker://` image
   pins a `sha256` digest, and only local `./` paths and repositories owned by a
   trusted owner may use a tag or branch.
+* Every `uses:` of a `WebbPulse/.github` action or reusable workflow calls it at
+  `@v3`, so a caller pinned to an old SHA or tag cannot silently miss the shared
+  checks added since.
 * Every workflow declares top-level `permissions` (or scopes every job itself, or
   is reusable only and so bounded by its caller), and every job that runs `steps:`
   declares `timeout-minutes`.
@@ -23,6 +26,7 @@ import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Final
 
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
@@ -32,6 +36,8 @@ IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 WORKFLOWS_DIRECTORY = PurePosixPath(".github/workflows")
 ACTION_FILE_NAMES = frozenset({"action.yml", "action.yaml"})
 YAML_SUFFIXES = frozenset({".yml", ".yaml"})
+SHARED_REPOSITORY: Final[str] = "webbpulse/.github"
+SHARED_REF: Final[str] = "v3"
 
 
 @dataclass(frozen=True)
@@ -124,6 +130,18 @@ def line_of(node: Node) -> int:
     return node.start_mark.line + 1
 
 
+def is_shared_repository(target: str) -> bool:
+    """Tell whether a `uses:` target lives in the shared `WebbPulse/.github` repository.
+
+    Args:
+        target: The part of a `uses:` value before the `@`.
+
+    Returns:
+        True when the target's owner and repository are `WebbPulse/.github`, in any case.
+    """
+    return "/".join(target.split("/", 2)[:2]).lower() == SHARED_REPOSITORY
+
+
 def pin_problem(reference: str, trusted_owners: frozenset[str]) -> str | None:
     """Decide whether a `uses:` reference is pinned well enough.
 
@@ -144,6 +162,11 @@ def pin_problem(reference: str, trusted_owners: frozenset[str]) -> str | None:
     target, separator, ref = reference.partition("@")
     if not separator or not ref:
         return f"`{reference}` has no ref; pin it to a full commit SHA"
+    if is_shared_repository(target) and ref != SHARED_REF:
+        return (
+            f"`{reference}` must call WebbPulse/.github at `@{SHARED_REF}`; "
+            "a SHA or other tag misses every shared check added since it was cut"
+        )
     owner = target.split("/", 1)[0].lower()
     if owner in trusted_owners:
         return None

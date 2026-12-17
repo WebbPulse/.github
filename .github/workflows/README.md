@@ -3395,6 +3395,10 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
      composite action step. Local `./` paths pass, a `docker://` image must be pinned by
      `@sha256:` digest, and repositories owned by a `trusted-owners` entry (`WebbPulse`
      by default) may use a tag such as `@v3`;
+   - a `uses:` of a `WebbPulse/.github` action or reusable workflow at any ref but `@v3`,
+     such as a commit SHA, an exact `v3.x.y` tag, an old major or a branch, so no caller
+     silently misses the shared checks added after its pin (PLAT-644). This applies
+     whatever `trusted-owners` is set to;
    - a workflow with no top-level `permissions`, unless every job declares its own, or
      `workflow_call` is its only trigger (a reusable workflow never gets more than its
      caller grants, and the caller is checked in its own repository);
@@ -4488,17 +4492,11 @@ Release App, the only bypass actor on the `release-tags` ruleset. The workflow r
 squash commit, and every WebbPulse repository squashes with the pull request title as the
 subject (PLAT-472), so the suffix belongs in the pull request title.
 
-A caller that wants no moving target at all pins the SHA instead, with the tag in a
-comment, exactly as this repository pins third party actions:
-
-```yaml
-uses: WebbPulse/.github/.github/workflows/python-ci.yml@<40 char sha> # v3.0.0
-```
-
-Both forms are fine. `v3` is the moving major for every workflow in this repository and
-for the composite actions, so `@v3` is what a caller pins. `v2` and `v1` are frozen and no
-longer move. Pin a SHA where a repository needs a change to this repository to be an
-explicit, reviewed event.
+`v3` is the moving major for every workflow in this repository and for the composite
+actions, so `@v3` is what a caller pins. `v2` and `v1` are frozen and no longer move.
+Since PLAT-644 a caller may not pin this repository to a SHA or any other tag:
+[`workflow-lint.yml`](#workflow-lintyml) fails on it, because a pinned caller silently
+misses every shared check added after its pin.
 
 ### Check tooling follows the pinned commit
 
@@ -4511,13 +4509,13 @@ runs the checker from that same SHA and a caller on `@v3` runs it from the commi
 points at. Before 3.56.0 the checkout defaulted to the moving `v3` tag, so a SHA-pinned
 caller silently picked up new rules the moment `v3` moved.
 
-Pin the workflow and leave `tooling-ref` out:
+Call the workflow at `@v3` and leave `tooling-ref` out:
 
 ```yaml
 jobs:
   standards:
     name: Standards
-    uses: WebbPulse/.github/.github/workflows/standards.yml@<40 char sha> # v3.56.0
+    uses: WebbPulse/.github/.github/workflows/standards.yml@v3
 ```
 
 `tooling-ref` remains as an override, for example to run a newer checker against an older
