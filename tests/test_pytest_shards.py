@@ -303,7 +303,7 @@ def test_test_jobs_take_their_matrix_from_discover() -> None:
 def test_default_discover_entries_match_the_tool() -> None:
     """Without pytest-shards, discover's jq builds the same entries the tool would."""
     script = next(step for step in workflow()["jobs"]["discover"]["steps"] if step.get("id") == "domains")["run"]
-    line = next(line for line in script.splitlines() if "domain-shards=" in line)
+    line = next(line for line in script.splitlines() if "domain-shards=" in line and "jq -c" in line)
     expression = line.split("jq -c '", 1)[1].split("'", 1)[0]
     result = subprocess.run(
         [str(shutil.which("jq")), "-c", expression],
@@ -313,8 +313,15 @@ def test_default_discover_entries_match_the_tool() -> None:
         check=True,
     )
     assert json.loads(result.stdout) == [*shards.entries_for("alpha", 1), *shards.entries_for("beta", 1)]
-    shared_line = next(line for line in script.splitlines() if "shared-shards=" in line)
-    assert json.loads(shared_line.split("shared-shards=", 1)[1].rstrip("'")) == shards.entries_for("shared", 1)
+    shared_lines = {
+        entry[0]["label"]: entry
+        for entry in (
+            json.loads(line.split("shared-shards=", 1)[1].rstrip("'"))
+            for line in script.splitlines()
+            if "shared-shards=" in line
+        )
+    }
+    assert shared_lines == {"shared": shards.entries_for("shared", 1), "all": shards.entries_for("all", 1)}
 
 
 def test_durations_job_does_not_gate_the_run() -> None:

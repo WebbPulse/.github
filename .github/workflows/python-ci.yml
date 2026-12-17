@@ -175,6 +175,17 @@ on:
         type: boolean
         required: false
         default: true
+      test-groups:
+        description: >-
+          How the pytest suite is split into jobs. `domains`, the default, runs one
+          `Tests (<domain>)` job per test domain plus `Tests (shared)`. `single` runs the
+          whole test root in one `Tests (all)` job, for a suite small enough that a job
+          per domain costs more in runner starts and installs than it saves. Domain
+          discovery and the entrypoints guard still run. `single` cannot be combined with
+          pytest-shards, domains-filter, affected-domains or run-shared false.
+        type: string
+        required: false
+        default: domains
       affected-domains:
         description: >-
           When true, the discover job works out the domains and the shared shard a change
@@ -252,8 +263,32 @@ jobs:
           REQUIRED_WHEN_CHANGED: ${{ inputs.required-when-changed }}
           AFFECTED_DOMAINS: ${{ inputs.affected-domains }}
           DOMAINS_FILTER: ${{ inputs.domains-filter }}
+          TEST_GROUPS: ${{ inputs.test-groups }}
+          PYTEST_SHARDS: ${{ inputs.pytest-shards }}
+          RUN_SHARED: ${{ inputs.run-shared }}
         run: |
           set -euo pipefail
+          case "$TEST_GROUPS" in
+            domains) ;;
+            single)
+              if [ -n "${PYTEST_SHARDS//[[:space:]]/}" ]; then
+                echo "::error::test-groups single runs the suite as one job, so it cannot be combined with pytest-shards."
+                exit 1
+              fi
+              if [ "$AFFECTED_DOMAINS" = "true" ] || [ -n "${DOMAINS_FILTER//[[:space:]]/}" ]; then
+                echo "::error::test-groups single runs the whole suite, so it cannot be combined with domains-filter or affected-domains."
+                exit 1
+              fi
+              if [ "$RUN_SHARED" != "true" ]; then
+                echo "::error::test-groups single runs the whole suite in the shared job, so run-shared false would run no tests."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::test-groups must be domains or single, not '$TEST_GROUPS'."
+              exit 1
+              ;;
+          esac
           if [ "$SUMMARY_JOB" != "true" ] && [ -n "${REQUIRED_WHEN_CHANGED//[[:space:]]/}" ]; then
             echo "::error::required-when-changed is enforced by this workflow's own all-checks-passed job, so it cannot be set with summary-job false. Move it to the caller's all-checks-passed job."
             exit 1
@@ -324,6 +359,7 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         env:
           DOMAINS_FILTER: ${{ inputs.affected-domains && steps.affected.outputs.domains || inputs.domains-filter }}
+          TEST_GROUPS: ${{ inputs.test-groups }}
         run: |
           set -euo pipefail
           DOMAINS=$(python3 - <<'PY'
@@ -405,6 +441,16 @@ jobs:
           print(json.dumps(domains))
           PY
           )
+          if [ "$TEST_GROUPS" = "single" ]; then
+            {
+              echo "domains=$DOMAINS"
+              echo "domain-shards=[]"
+              echo 'shared-shards=[{"domain":"all","shard":1,"shards":1,"label":"all","title":"all"}]'
+              echo "has-domains=false"
+            } >> "$GITHUB_OUTPUT"
+            echo "test-groups is single, so one job runs the whole suite. Domains: $DOMAINS"
+            exit 0
+          fi
           {
             echo "domains=$DOMAINS"
             echo "domain-shards=$(printf '%s' "$DOMAINS" | jq -c 'map({domain: ., shard: 1, shards: 1, label: ., title: .})')"
@@ -914,6 +960,7 @@ jobs:
 
       - name: Pytest for everything outside the domain directories
         env:
+          TEST_GROUPS: ${{ inputs.test-groups }}
           COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', matrix.label) || '' }}
           COV_BRANCH: ${{ inputs.coverage_min_branches != '' && '--cov-branch' || '' }}
           LABEL: ${{ matrix.label }}
@@ -926,6 +973,7 @@ jobs:
         run: |
           set -euo pipefail
           PATHS=$(python3 - <<'PY'
+          import os
           import pathlib
           import shlex
           import tomllib
@@ -940,7 +988,7 @@ jobs:
           test_root = table.get("test-root", "tests")
           domains_root = table.get("domains-root", f"{test_root}/domains")
           args = [test_root]
-          if pathlib.Path(domains_root).is_dir():
+          if os.environ.get("TEST_GROUPS") != "single" and pathlib.Path(domains_root).is_dir():
               args.append(f"--ignore={domains_root}")
           print(" ".join(shlex.quote(a) for a in args))
           PY

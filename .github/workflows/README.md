@@ -221,6 +221,29 @@ enforced by the inner job, so setting it with `summary-job: false` fails the run
 first step of `Discover domains`; enforce it in the caller's gate instead, which every
 product already does. [`typescript-ci.yml`](#typescript-ciyml) takes the same input.
 
+### One test job for a small suite
+
+Since 3.128.0 (PLAT-711), `test-groups: single` runs the whole suite in one job:
+
+```yaml
+    with:
+      test-groups: single
+```
+
+Each test job pays a runner start, a checkout, a uv install and the CodeArtifact login
+before its first test, so a suite that runs in a minute or two loses more to a job per
+domain than it gains from running them side by side. With `single`, `Discover domains`
+still walks the test tree and still enforces the `entrypoints` guard, then plans no domain
+jobs and one `Tests (all)` job that runs pytest over the whole `test-root`, domain
+directories included. Coverage, durations and the `all-checks-passed` gate read its
+`coverage-all` and `pytest-all` files the same way they read any shard's.
+
+`single` fails the run in the first step of `Discover domains` when combined with
+`pytest-shards`, `domains-filter`, `affected-domains` or `run-shared: false`, since each
+would split or narrow a run that is meant to be the whole suite in one job. The default,
+`domains`, keeps the matrix every caller already has. Job names change from
+`Tests (<domain>)` and `Tests (shared)` to `Tests (all)`; no ruleset requires them.
+
 ### Sharding a slow group
 
 A domain or the `shared` group whose job sets the PR's critical path can run as several jobs.
@@ -280,6 +303,7 @@ some groups still yields a complete file, since unrun groups keep their committe
 | `test-env-json` | string | `{}` | Env vars exported before pytest. Not for secrets: inputs appear in the log. |
 | `domains-filter` | string | `""` | JSON array intersected with the discovered domains. `[]` means no domain shards. Empty means no filtering. |
 | `run-shared` | boolean | `true` | False skips the `shared` shard. |
+| `test-groups` | string | `domains` | `domains` runs one `Tests (<domain>)` job per domain plus `Tests (shared)`. `single` runs the whole test root in one `Tests (all)` job. See [One test job for a small suite](#one-test-job-for-a-small-suite). Since 3.128.0 (PLAT-711). |
 | `affected-domains` | boolean | `false` | True has the `Discover domains` job run [`actions/affected-domains`](#actionsaffected-domains) itself and use its result as `domains-filter` and `run-shared`, so the caller needs no separate `affected` job. Leave `domains-filter` empty with it. See [Folding the affected job into discover](#folding-the-affected-job-into-discover). Since 3.127.0 (PLAT-709). |
 | `summary-job` | boolean | `true` | False skips this workflow's own `all-checks-passed` job. See [One summary job per caller](#one-summary-job-per-caller). Cannot be combined with `required-when-changed`. Since 3.127.0 (PLAT-709). |
 | `runs-on` | string | `ubuntu-latest` | Runner label. |
