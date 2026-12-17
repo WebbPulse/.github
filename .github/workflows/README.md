@@ -1640,6 +1640,31 @@ never deleted. Passes one and two ignore the input, so a build that does produce
 under an excluded glob still uploads it, and pass three never removes it once the build
 stops shipping it. Since 3.63.0 (PLAT-436).
 
+### Rebuilding when a build variable changes
+
+A frontend bakes `build-env-from-vars` values such as `API_BASE_URL` into its bundle, so
+a deploy workflow filtered to `frontend/**` keeps serving the old value after Platform
+changes the variable. `skip-unchanged: true` lets a caller drop that filter and run on
+every push to `staging` and `main`, on a `schedule`, or on a `workflow_dispatch` that
+Platform sends after it changes a variable, without rebuilding an unchanged frontend on
+each one.
+
+With it set, the role is assumed before the install, and a step after the checkout
+hashes the committed trees of `fingerprint-paths` (default `working-directory` plus
+`cache-dependency-path`), the resolved build environment, and `node-version`,
+`package-manager`, `install-command`, `build-command`, `build-output-directory` and
+`immutable-asset-globs`. It lists `<s3-prefix>/.spa-deploy/` in the bucket, which the
+deploy role's `s3:ListBucket` already covers. When the key `.spa-deploy/<sha256>` is
+there, the install, build, uploads and invalidation are skipped and the job is green;
+otherwise the deploy runs as before, and its last step writes that empty marker object.
+The prune pass deletes the previous marker, so the bucket holds one. A listing that
+fails warns and deploys; a fingerprint path missing from the commit fails the job.
+
+A change to the shared workflow itself does not change the fingerprint, so pass
+`skip-unchanged: ${{ github.event_name != 'workflow_dispatch' }}` to force a rebuild by
+hand. Values are hashed, never printed. Without `skip-unchanged` nothing changes. Since
+3.109.0 (PLAT-639).
+
 `/index.html` and `/` are always invalidated: `/` is what a visitor requests and
 `/index.html` is what the origin serves for it. Hashed assets never need invalidating,
 because a new build gives them new keys. `invalidation-paths` appends extra paths, and
@@ -1699,6 +1724,8 @@ and the role is assumed after the build, exactly as before.
 | `codeartifact-domain` | string | `""` | Non empty enables the npm login before the install. |
 | `codeartifact-repository` | string | `""` | Required with `codeartifact-domain`, validated at run time. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
+| `skip-unchanged` | boolean | `false` | Skip the build and upload when the bucket already holds this fingerprint. See [Rebuilding when a build variable changes](#rebuilding-when-a-build-variable-changes). Since 3.109.0. |
+| `fingerprint-paths` | string | `""` | Newline separated paths from the repository root the fingerprint covers. Empty covers `working-directory` and `cache-dependency-path`. Since 3.109.0. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
