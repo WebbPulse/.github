@@ -1113,6 +1113,36 @@ def test_image_deploy_resolves_a_configured_target(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("role", "needle"),
+    [
+        (
+            "unpublished",
+            "role-to-assume secret is unpublished on the production environment: "
+            "apply the workspace, then re-run Platform.",
+        ),
+        ("product-deploy", "is not an IAM role ARN"),
+        ("arn:aws:iam::1:role/deploy", "is not an IAM role ARN"),
+    ],
+)
+def test_image_deploy_fails_on_an_unpublished_or_malformed_role(
+    tmp_path: Path, role: str, needle: str
+) -> None:
+    """A placeholder or non ARN role fails naming the secret before any AWS call."""
+    result, output = run_image_deploy_targets(
+        tmp_path,
+        {
+            "ROLE_TO_ASSUME": role,
+            "FUNCTION_NAME": "api",
+            "IMAGE_URI": IMAGE,
+            "DEPLOY_ENVIRONMENT": "production",
+        },
+    )
+    assert result.returncode != 0
+    assert needle in result.stderr
+    assert output == ""
+
+
 TOOLING_WORKFLOWS = (
     "dependency-pins.yml",
     "lambda-api-deploy.yml",

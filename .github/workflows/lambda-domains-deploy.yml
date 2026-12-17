@@ -390,6 +390,21 @@ jobs:
             exit 1
           fi
 
+          if [ "$ENABLED" = "true" ]; then
+            if [ "$ROLE_TO_ASSUME" = "unpublished" ]; then
+              echo "::error::vars.${ROLE_ARN_VARIABLE} is unpublished on ${ENVIRONMENT}: apply the workspace, then re-run Platform."
+              exit 1
+            fi
+            if ! [[ "$ROLE_TO_ASSUME" =~ ^arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$ ]]; then
+              echo "::error::vars.${ROLE_ARN_VARIABLE} on ${ENVIRONMENT} is not an IAM role ARN (arn:aws:iam::<account>:role/<name>)."
+              exit 1
+            fi
+            if [ -n "$CODEARTIFACT_DOMAIN" ] && [ "$DOMAIN_OWNER" = "unpublished" ]; then
+              echo "::error::vars.${DOMAIN_OWNER_VARIABLE} is unpublished on ${ENVIRONMENT}: apply the workspace, then re-run Platform."
+              exit 1
+            fi
+          fi
+
           echo "Environment: ${ENVIRONMENT} (resource slug ${ENV_SLUG})"
           {
             echo "name=${ENVIRONMENT}"

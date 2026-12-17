@@ -261,8 +261,9 @@ def run_resolve(tmp_path: Path, **env: str) -> tuple[subprocess.CompletedProcess
         "IS_PRODUCTION": "false",
         "S3_BUCKET_INPUT": "",
         "DISTRIBUTION_INPUT": "",
-        "HAS_ROLE_SECRET": "false",
-        "HAS_DOMAIN_OWNER_SECRET": "false",
+        "ROLE_SECRET": "",
+        "DOMAIN_OWNER_SECRET": "",
+        "CODEARTIFACT_DOMAIN": "",
         "BUCKET_VARIABLE": "FRONTEND_S3_BUCKET",
         "DISTRIBUTION_VARIABLE": "CLOUDFRONT_DISTRIBUTION_ID",
         "ROLE_ARN_VARIABLE": "AWS_DEPLOY_ROLE_ARN",
@@ -297,6 +298,7 @@ def run_resolve(tmp_path: Path, **env: str) -> tuple[subprocess.CompletedProcess
     return process, outputs
 
 
+SECRET_ROLE = "arn:aws:iam::444444444444:role/legacy-deploy"
 STAGING_VARS = json.dumps(
     {
         "FRONTEND_S3_BUCKET": "site-staging",
@@ -325,8 +327,8 @@ def test_explicit_bucket_keeps_the_caller_target(tmp_path: Path) -> None:
         tmp_path,
         S3_BUCKET_INPUT="legacy-bucket",
         DISTRIBUTION_INPUT="",
-        HAS_ROLE_SECRET="true",
-        HAS_DOMAIN_OWNER_SECRET="true",
+        ROLE_SECRET=SECRET_ROLE,
+        DOMAIN_OWNER_SECRET="333333333333",
         VARS_JSON=STAGING_VARS,
     )
     assert process.returncode == 0, process.stdout + process.stderr
@@ -346,7 +348,7 @@ def test_custom_variable_names(tmp_path: Path) -> None:
             {
                 "SITE_S3_BUCKET": "site",
                 "SITE_CLOUDFRONT_DISTRIBUTION_ID": "E9",
-                "AWS_DEPLOY_ROLE_ARN": "arn:role",
+                "AWS_DEPLOY_ROLE_ARN": "arn:aws:iam::111111111111:role/deploy",
             }
         ),
     )
@@ -381,7 +383,7 @@ def test_legacy_build_env_json_passes_through(tmp_path: Path) -> None:
     """A caller's build-env-json alone reaches the build unchanged."""
     legacy = {"VITE_API_URL": "https://api.example.com", "VITE_FLAG": "1"}
     process, outputs = run_resolve(
-        tmp_path, S3_BUCKET_INPUT="bucket", HAS_ROLE_SECRET="true", BUILD_ENV_JSON=json.dumps(legacy)
+        tmp_path, S3_BUCKET_INPUT="bucket", ROLE_SECRET=SECRET_ROLE, BUILD_ENV_JSON=json.dumps(legacy)
     )
     assert process.returncode == 0, process.stdout + process.stderr
     assert json.loads(outputs["build-env-json"]) == legacy
@@ -442,6 +444,84 @@ def test_unconfigured_environment_skips_when_asked(tmp_path: Path) -> None:
     assert process.returncode == 0, process.stdout + process.stderr
     assert outputs["enabled"] == "false"
     assert "::warning::vars.FRONTEND_S3_BUCKET" in process.stdout
+
+
+@pytest.mark.parametrize(
+    ("overrides", "variable"),
+    [
+        ({"AWS_DEPLOY_ROLE_ARN": "unpublished"}, "vars.AWS_DEPLOY_ROLE_ARN"),
+        ({"FRONTEND_S3_BUCKET": "unpublished"}, "vars.FRONTEND_S3_BUCKET"),
+        ({"CLOUDFRONT_DISTRIBUTION_ID": "unpublished"}, "vars.CLOUDFRONT_DISTRIBUTION_ID"),
+    ],
+)
+def test_an_unpublished_variable_fails_naming_it(tmp_path: Path, overrides: dict[str, str], variable: str) -> None:
+    """A variable Platform still holds as "unpublished" fails the deploy and names the variable."""
+    variables = {**json.loads(STAGING_VARS), **overrides}
+    process, _ = run_resolve(tmp_path, VARS_JSON=json.dumps(variables))
+    assert process.returncode == 1
+    assert f"::error::{variable} is unpublished on staging: apply the workspace, then re-run Platform." in process.stdout
+
+
+@pytest.mark.parametrize(
+    ("overrides", "source"),
+    [
+        ({"S3_BUCKET_INPUT": "unpublished", "ROLE_SECRET": SECRET_ROLE}, "s3-bucket"),
+        ({"S3_BUCKET_INPUT": "site", "DISTRIBUTION_INPUT": "unpublished", "ROLE_SECRET": SECRET_ROLE}, "cloudfront-distribution-id"),
+        ({"S3_BUCKET_INPUT": "site", "ROLE_SECRET": "unpublished"}, "the role-to-assume secret"),
+    ],
+)
+def test_an_unpublished_caller_value_fails_naming_its_input(tmp_path: Path, overrides: dict[str, str], source: str) -> None:
+    """A caller that forwards an unpublished variable through an input or secret gets that input named."""
+    process, _ = run_resolve(tmp_path, VARS_JSON=STAGING_VARS, **overrides)
+    assert process.returncode == 1
+    assert f"::error::{source} is unpublished on staging" in process.stdout
+
+
+def test_an_unpublished_domain_owner_fails_only_when_codeartifact_is_used(tmp_path: Path) -> None:
+    """The domain owner is checked only when codeartifact-domain makes the deploy read it."""
+    variables = json.dumps({**json.loads(STAGING_VARS), "CODEARTIFACT_DOMAIN_OWNER": "unpublished"})
+    unused, _ = run_resolve(tmp_path, VARS_JSON=variables)
+    assert unused.returncode == 0, unused.stdout + unused.stderr
+    used, _ = run_resolve(tmp_path, VARS_JSON=variables, CODEARTIFACT_DOMAIN="webbpulse")
+    assert used.returncode == 1
+    assert "vars.CODEARTIFACT_DOMAIN_OWNER is unpublished on staging" in used.stdout
+
+
+@pytest.mark.parametrize("role", ["deploy", "arn:aws:iam::1:role/deploy", "arn:aws:s3:::bucket"])
+def test_a_role_that_is_not_an_arn_fails(tmp_path: Path, role: str) -> None:
+    """A role value that is not an IAM role ARN fails before configure-aws-credentials sees it."""
+    variables = json.dumps({**json.loads(STAGING_VARS), "AWS_DEPLOY_ROLE_ARN": role})
+    process, _ = run_resolve(tmp_path, VARS_JSON=variables)
+    assert process.returncode == 1
+    assert "vars.AWS_DEPLOY_ROLE_ARN on staging is not an IAM role ARN" in process.stdout
+
+
+@pytest.mark.parametrize(
+    "role", ["arn:aws:iam::111111111111:role/deploy", "arn:aws-us-gov:iam::111111111111:role/path/to/deploy-role+x=y,z.@w"]
+)
+def test_a_role_arn_passes(tmp_path: Path, role: str) -> None:
+    """Commercial and partitioned role ARNs, with a path and every allowed character, pass."""
+    variables = json.dumps({**json.loads(STAGING_VARS), "AWS_DEPLOY_ROLE_ARN": role})
+    process, outputs = run_resolve(tmp_path, VARS_JSON=variables)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert outputs["role-arn"] == role
+
+
+def test_unpublished_values_are_ignored_when_the_staging_gate_is_off(tmp_path: Path) -> None:
+    """A staging environment that is not deployed is never checked for unpublished values."""
+    variables = json.dumps({"FRONTEND_S3_BUCKET": "unpublished", "AWS_DEPLOY_ROLE_ARN": "unpublished"})
+    process, outputs = run_resolve(tmp_path, STAGING_ENABLED_VARIABLE="STAGING_DEPLOY_ENABLED", VARS_JSON=variables)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert outputs["enabled"] == "false"
+
+
+def test_unpublished_values_skip_when_asked(tmp_path: Path) -> None:
+    """skip-unconfigured turns an unpublished value into a warning and a skipped deploy."""
+    variables = json.dumps({**json.loads(STAGING_VARS), "AWS_DEPLOY_ROLE_ARN": "unpublished"})
+    process, outputs = run_resolve(tmp_path, VARS_JSON=variables, SKIP_UNCONFIGURED="true")
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert outputs["enabled"] == "false"
+    assert "::warning::vars.AWS_DEPLOY_ROLE_ARN is unpublished on staging" in process.stdout
 
 
 def named_step(name: str) -> dict[str, object]:

@@ -189,6 +189,7 @@ jobs:
           TARGETS_VARIABLE: ${{ inputs.deploy-targets-variable }}
           TARGETS_FROM_VARIABLE: ${{ inputs.deploy-targets-variable != '' && vars[inputs.deploy-targets-variable] || '' }}
           SMOKE_URL_INPUT: ${{ inputs.smoke-url }}
+          SMOKE_URL_VARIABLE: ${{ inputs.smoke-url-variable }}
           SMOKE_URL_FROM_VARIABLE: ${{ inputs.smoke-url-variable != '' && vars[inputs.smoke-url-variable] || '' }}
           SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
           SMOKE_INVOKE_PATH: ${{ inputs.smoke-invoke-path }}
@@ -204,6 +205,15 @@ jobs:
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
           mkdir -p "$STATE_DIR"
+          PLACEHOLDER=unpublished
+          ROLE_ARN_PATTERN='^arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$'
+
+          require_published() {
+            if [ "$2" = "$PLACEHOLDER" ]; then
+              echo "::error::$1 is unpublished on ${ENVIRONMENT}: apply the workspace, then re-run Platform."
+              exit 1
+            fi
+          }
 
           if [ -z "$KEY" ]; then
             echo "skipped=true" >> "$GITHUB_OUTPUT"
@@ -216,7 +226,19 @@ jobs:
             exit 0
           fi
           DEPLOY_TARGETS="${TARGETS_INPUT:-$TARGETS_FROM_VARIABLE}"
+          TARGETS_SOURCE="vars.${TARGETS_VARIABLE}"
+          [ -z "$TARGETS_INPUT" ] || TARGETS_SOURCE="deploy-targets"
           SMOKE_URL="${SMOKE_URL_INPUT:-$SMOKE_URL_FROM_VARIABLE}"
+          SMOKE_URL_SOURCE="vars.${SMOKE_URL_VARIABLE}"
+          [ -z "$SMOKE_URL_INPUT" ] || SMOKE_URL_SOURCE="smoke-url"
+          if [ "$DEPLOY_TARGETS" = "$PLACEHOLDER" ] && [ -n "$BUCKET" ] && [ "$ALLOW_UNPROVISIONED" = "true" ]; then
+            echo "::notice::${TARGETS_SOURCE} is unpublished on ${ENVIRONMENT}, so the deploy is skipped as not provisioned yet: apply the workspace, then re-run Platform."
+            {
+              echo "skipped=true"
+              echo "skip-reason=deploy-targets"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ -z "$DEPLOY_TARGETS" ] && [ -n "$BUCKET" ] && [ "$ALLOW_UNPROVISIONED" = "true" ]; then
             echo "::notice::deploy-targets is empty and vars.${TARGETS_VARIABLE} is not set on the ${ENVIRONMENT} environment, so the deploy is skipped as not provisioned yet. Set the variable from the lambda-api module's deploy_targets output after the Terraform apply."
             {
@@ -230,6 +252,8 @@ jobs:
             echo "::error::s3-key is set, but s3-bucket is empty."
             exit 1
           fi
+          require_published s3-bucket "$BUCKET"
+          require_published "$TARGETS_SOURCE" "$DEPLOY_TARGETS"
 
           if [ -z "$DEPLOY_TARGETS" ]; then
             echo "::error::deploy-targets is empty and vars.${TARGETS_VARIABLE} is not set on the ${ENVIRONMENT} environment."
@@ -255,9 +279,12 @@ jobs:
           fi
 
           CANARY="$CANARY_INPUT"
+          CANARY_SOURCE="canary"
           if [ -z "$CANARY" ] || [ "$CANARY" = "null" ]; then
             CANARY="$CANARY_FROM_VARIABLE"
+            CANARY_SOURCE="vars.${CANARY_VARIABLE}"
           fi
+          require_published "$CANARY_SOURCE" "$CANARY"
           rm -f "$STATE_DIR/canary.json"
           if [ -n "$CANARY" ] && [ "$CANARY" != "null" ]; then
             if ! printf '%s' "$CANARY" | jq -e '
@@ -293,14 +320,22 @@ jobs:
             exit 1
           fi
 
+          require_published "$SMOKE_URL_SOURCE" "$SMOKE_URL"
           if [ -n "$SMOKE_URL" ] && ! [[ "$SMOKE_URL" =~ ^https?:// ]]; then
             echo "::error::smoke-url must start with http:// or https://."
             exit 1
           fi
 
           ROLE="${ROLE_INPUT:-$ROLE_FROM_VARIABLE}"
+          ROLE_SOURCE="vars.${ROLE_VARIABLE}"
+          [ -z "$ROLE_INPUT" ] || ROLE_SOURCE="role-to-assume"
           if [ -z "$ROLE" ]; then
             echo "::error::role-to-assume is empty and vars.${ROLE_VARIABLE} is not set on the ${ENVIRONMENT} environment."
+            exit 1
+          fi
+          require_published "$ROLE_SOURCE" "$ROLE"
+          if ! [[ "$ROLE" =~ $ROLE_ARN_PATTERN ]]; then
+            echo "::error::${ROLE_SOURCE} on ${ENVIRONMENT} is not an IAM role ARN (arn:aws:iam::<account>:role/<name>)."
             exit 1
           fi
           {
