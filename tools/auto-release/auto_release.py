@@ -31,6 +31,13 @@ the pull request, which stays open. Its own freeze lifts when the stage ends.
 
 `--stage prepare` resolves the mode and lists the opted-in repositories for the merge
 matrix without calling the API.
+
+A dry run makes only GitHub read calls and needs no AWS profile: the plane's applies are
+read from its GitHub check runs, and nothing is frozen, commented or merged. The planner
+never writes in either mode, since release-branch.yml opens the release pull requests.
+Every call is made as whoever owns the token in `GH_TOKEN`. auto-release.yml passes the
+workflow's read-only `GITHUB_TOKEN` to the planner and to a dry-run merger, and mints the
+release App token only for a live merger.
 """
 
 from __future__ import annotations
@@ -2019,7 +2026,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     Returns:
         The parsed arguments.
     """
-    parser = argparse.ArgumentParser(description="Plan and merge automatic releases.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Plan and merge automatic releases. A dry run makes only GitHub read calls and"
+            " needs no AWS profile. Every call is made as the owner of the token in GH_TOKEN."
+        )
+    )
     parser.add_argument("--stage", choices=["prepare", "plan", "merge"], default="plan")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("repos.json"))
     parser.add_argument("--only", default="", help="Comma separated repositories; empty is all.")
