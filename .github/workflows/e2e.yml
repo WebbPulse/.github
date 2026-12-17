@@ -154,6 +154,22 @@ on:
         type: string
         required: false
         default: ""
+      page-budget-config:
+        description: >-
+          Page-load budget file, relative to working-directory: {"pages": {"<page>":
+          {"max_requests": <int>, "max_depth": <int>}}}. When it exists, the suite's per-page
+          measurements, appended as JSON lines to PERF_RESULTS_PATH, are checked against it.
+          No file, the default for every repository today, skips the check.
+        type: string
+        required: false
+        default: "page-budget.json"
+      enforce-page-budget:
+        description: >-
+          Fail on a page over its request or depth ceiling, or a budgeted page the suite did
+          not measure. False, the default, reports them as warnings only.
+        type: boolean
+        required: false
+        default: false
       headless:
         description: "Run the browser headless."
         type: boolean
@@ -1053,6 +1069,22 @@ jobs:
             python -m playwright install --with-deps "$channel"
           fi
 
+      - name: Resolve the page-load budget
+        id: page-budget-setup
+        if: steps.deploy-recheck.outputs.yield != 'true'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PAGE_BUDGET_CONFIG: ${{ inputs.page-budget-config }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PAGE_BUDGET_CONFIG" ] || [ ! -f "$PAGE_BUDGET_CONFIG" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "No page budget file at '$PAGE_BUDGET_CONFIG', so the page-load budget is skipped."
+            exit 0
+          fi
+          echo "PERF_RESULTS_PATH=${PERF_RESULTS_PATH:-$RUNNER_TEMP/page-budget-results.jsonl}" >> "$GITHUB_ENV"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+
       - name: Run the suite
         id: suite
         if: steps.deploy-recheck.outputs.yield != 'true'
@@ -1067,6 +1099,137 @@ jobs:
             -rs \
             --junitxml=e2e-results.xml \
             "$@"
+
+      - name: Check the page-load budget
+        id: page-budget
+        if: always() && steps.deploy-recheck.outputs.yield != 'true' && steps.page-budget-setup.outputs.enabled == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PAGE_BUDGET_CONFIG: ${{ inputs.page-budget-config }}
+          ENFORCE: ${{ inputs.enforce-page-budget }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+          from typing import NoReturn
+
+          CEILINGS = ("max_requests", "max_depth")
+          MEASURES = {"max_requests": "request_count", "max_depth": "waterfall_depth"}
+
+
+          def fail_config(message: str) -> NoReturn:
+              """Report a broken budget or results file and exit 2.
+
+              Args:
+                  message: What is wrong.
+              """
+              print(f"::error::Page-load budget: {message}")
+              sys.exit(2)
+
+
+          def load_budgets(path: Path) -> dict[str, dict[str, int]]:
+              """Read and validate the per-page ceilings.
+
+              Args:
+                  path: The page budget file.
+
+              Returns:
+                  Each page's ceilings by name.
+              """
+              try:
+                  document = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError) as error:
+                  fail_config(f"{path} is not valid JSON: {error}")
+              if not isinstance(document, dict) or set(document) != {"pages"}:
+                  fail_config(f'{path} must be an object with one key, "pages".')
+              pages = document["pages"]
+              if not isinstance(pages, dict) or not pages:
+                  fail_config(f'{path} "pages" must be a non-empty object of page names.')
+              for page, ceilings in pages.items():
+                  if not isinstance(ceilings, dict) or set(ceilings) != set(CEILINGS):
+                      fail_config(f'{path} page "{page}" must set exactly max_requests and max_depth.')
+                  for key in CEILINGS:
+                      value = ceilings[key]
+                      if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                          fail_config(f'{path} page "{page}" {key} must be a positive integer.')
+              return pages
+
+
+          def load_results(path: Path) -> dict[str, dict[str, int]]:
+              """Read the suite's measurements, keeping the worst reading of each page.
+
+              Args:
+                  path: The JSON lines file the suite appended one report per navigation to.
+
+              Returns:
+                  Each measured page's request count and waterfall depth by name.
+              """
+              worst: dict[str, dict[str, int]] = {}
+              if not path.is_file():
+                  return worst
+              for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                  if not line.strip():
+                      continue
+                  try:
+                      report = json.loads(line)
+                  except ValueError as error:
+                      fail_config(f"{path} line {number} is not JSON: {error}")
+                  page = report.get("page") if isinstance(report, dict) else None
+                  if not isinstance(page, str):
+                      fail_config(f"{path} line {number} has no page name.")
+                  current = worst.setdefault(page, {"request_count": 0, "waterfall_depth": 0})
+                  for field in ("request_count", "waterfall_depth"):
+                      value = report.get(field)
+                      if isinstance(value, bool) or not isinstance(value, int):
+                          fail_config(f"{path} line {number} {field} must be an integer.")
+                      current[field] = max(current[field], value)
+              return worst
+
+
+          def main() -> None:
+              """Compare the suite's measurements with the budget and exit 0, 1 or 2."""
+              enforce = os.environ["ENFORCE"] == "true"
+              budgets = load_budgets(Path(os.environ["PAGE_BUDGET_CONFIG"]))
+              results = load_results(Path(os.environ["PERF_RESULTS_PATH"]))
+              problems: list[str] = []
+              rows = ["| Page | Requests | Ceiling | Depth | Ceiling | Result |", "|---|---|---|---|---|---|"]
+              for page, ceilings in budgets.items():
+                  measured = results.get(page)
+                  if measured is None:
+                      problems.append(f"{page} was not measured")
+                      rows.append(f"| {page} | - | {ceilings['max_requests']} | - | {ceilings['max_depth']} | not measured |")
+                      continue
+                  over = [
+                      f"{page} {MEASURES[key].replace('_', ' ')} {measured[MEASURES[key]]} is over its ceiling of {ceilings[key]}"
+                      for key in CEILINGS
+                      if measured[MEASURES[key]] > ceilings[key]
+                  ]
+                  problems.extend(over)
+                  rows.append(
+                      f"| {page} | {measured['request_count']} | {ceilings['max_requests']} "
+                      f"| {measured['waterfall_depth']} | {ceilings['max_depth']} | {'over' if over else 'within'} |"
+                  )
+              for page in sorted(set(results) - set(budgets)):
+                  rows.append(f"| {page} | {results[page]['request_count']} | - | {results[page]['waterfall_depth']} | - | no budget |")
+              mode = "enforced" if enforce else "warn-only"
+              summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+              if summary:
+                  with Path(summary).open("a", encoding="utf-8") as handle:
+                      handle.write(f"\n### Page-load budget ({mode})\n\n" + "\n".join(rows) + "\n")
+              print("\n".join(rows))
+              level = "error" if enforce else "warning"
+              for problem in problems:
+                  print(f"::{level}::Page-load budget: {problem}.")
+              if problems and enforce:
+                  sys.exit(1)
+              if problems:
+                  print("::notice::The page-load budget is warn-only. Set enforce-page-budget: true to fail on a breach.")
+
+
+          main()
+          PY
 
       - name: Upload the browser artifacts
         if: failure()
