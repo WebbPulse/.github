@@ -1056,5 +1056,52 @@ class ImporttimeTests(unittest.TestCase):
             )
             self.assertNotEqual(subject.importtime(args), 0)
 
+SHA_A = "0123456789abcdef0123456789abcdef01234567"
+SHA_B = "fedcba9876543210fedcba9876543210fedcba98"
+
+
+class CommitStampTests(unittest.TestCase):
+    """--commit-sha writes DEPLOY_COMMIT_SHA at the package root, where /health reads the deployed commit."""
+
+    def build(self, base: Path, commit_sha: str | None) -> "subject.BuildResult":
+        """Build the CarModPicker-shaped project, stamped with a commit when one is given.
+
+        Args:
+            base: A directory the project and output are created under.
+            commit_sha: The value passed as --commit-sha, or None to leave the argument out.
+
+        Returns:
+            The build result.
+        """
+        extra = [] if commit_sha is None else ["--commit-sha", commit_sha]
+        return ZipExecutableTests().build_project(base, {}, extra)
+
+    def test_the_commit_lands_at_the_zip_root(self):
+        """The zip holds DEPLOY_COMMIT_SHA at its root containing exactly the full sha."""
+        with tempfile.TemporaryDirectory() as scratch:
+            result = self.build(Path(scratch), SHA_A)
+            with zipfile.ZipFile(result.zip_path) as archive:
+                self.assertEqual(archive.read("DEPLOY_COMMIT_SHA"), SHA_A.encode())
+
+    def test_no_commit_leaves_the_file_out(self):
+        """An empty --commit-sha, and no argument at all, build a zip without the file."""
+        for commit_sha in ("", None):
+            with tempfile.TemporaryDirectory() as scratch:
+                result = self.build(Path(scratch), commit_sha)
+                with zipfile.ZipFile(result.zip_path) as archive:
+                    self.assertNotIn("DEPLOY_COMMIT_SHA", archive.namelist())
+
+    def test_the_commit_is_part_of_the_content_hash(self):
+        """Two commits of the same sources get different content hashes, so neither reuses the other's zip."""
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            self.assertNotEqual(self.build(Path(first), SHA_A).content_hash, self.build(Path(second), SHA_B).content_hash)
+
+    def test_rejects_anything_but_a_full_lowercase_sha(self):
+        """A short, uppercase or non-hex value fails the build instead of shipping a sha /health cannot report."""
+        for bad in (SHA_A[:7], SHA_A.upper(), "g" * 40, SHA_A + "\n"):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as scratch, self.assertRaisesRegex(subject.BuildError, r"^--commit-sha must be"):
+                self.build(Path(scratch), bad)
+
+
 if __name__ == "__main__":
     unittest.main()

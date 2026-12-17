@@ -27,7 +27,7 @@ on:
         required: false
         default: "linux/arm64"
       build-args:
-        description: "Newline separated build arguments passed to docker build."
+        description: "Newline separated build arguments passed to docker build. DEPLOY_COMMIT_SHA, the commit being built, is always passed first, so a value set here wins."
         type: string
         required: false
         default: ""
@@ -314,7 +314,9 @@ jobs:
           push: true
           provenance: false
           sbom: false
-          build-args: ${{ inputs.build-args }}
+          build-args: |
+            DEPLOY_COMMIT_SHA=${{ github.sha }}
+            ${{ inputs.build-args }}
           secret-envs: ${{ inputs.codeartifact-domain != '' && format('{0}=CODEARTIFACT_AUTH_TOKEN', inputs.codeartifact-secret-id) || '' }}
           tags: ${{ steps.registry.outputs.registry }}/${{ inputs.ecr-repository }}:${{ steps.tag.outputs.image-tag }}
           cache-from: type=gha

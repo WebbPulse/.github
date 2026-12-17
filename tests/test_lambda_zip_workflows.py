@@ -124,3 +124,39 @@ def test_the_zip_outputs_feed_the_deploy_inputs() -> None:
     for name in ("s3-bucket", "s3-key", "s3-object-version", "source-code-hash"):
         assert name in outputs
         assert name in deploy
+
+
+def test_the_zip_stamps_the_commit_by_default() -> None:
+    """The build step passes github.sha as --commit-sha unless stamp-commit is turned off."""
+    assert inputs_of("python-lambda-zip.yml")["stamp-commit"]["default"] is True
+    steps = [step for job in workflow("python-lambda-zip.yml")["jobs"].values() for step in job["steps"]]
+    build = next(step for step in steps if step.get("id") == "build")
+    assert build["env"]["COMMIT_SHA"] == "${{ inputs.stamp-commit && github.sha || '' }}"
+    assert '"--commit-sha=${COMMIT_SHA}"' in build["run"]
+
+
+def test_every_image_build_gets_the_commit_as_a_build_arg() -> None:
+    """Every docker build in the shared workflows passes DEPLOY_COMMIT_SHA, before the caller's own build-args."""
+    builds: list[tuple[str, str]] = []
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for job in (workflow(path.name).get("jobs") or {}).values():
+            for step in job.get("steps", []):
+                if str(step.get("uses", "")).startswith("docker/build-push-action@"):
+                    builds.append((path.name, step["with"]["build-args"]))
+            assert "docker build" not in "\n".join(str(step.get("run", "")) for step in job.get("steps", []))
+    assert [name for name, _ in builds] == ["container-image.yml"]
+    for _, value in builds:
+        assert value.splitlines()[:2] == ["DEPLOY_COMMIT_SHA=${{ github.sha }}", "${{ inputs.build-args }}"]
+
+
+def test_lambda_domains_builds_its_images_through_container_image() -> None:
+    """lambda-domains-deploy builds through container-image.yml, so its images carry the stamp too."""
+    jobs = workflow("lambda-domains-deploy.yml")["jobs"]
+    assert any(str(job.get("uses", "")).startswith("WebbPulse/.github/.github/workflows/container-image.yml@") for job in jobs.values())
+
+
+def test_lambda_image_deploy_builds_no_image() -> None:
+    """lambda-image-deploy only points functions at images built elsewhere, so it needs no build arg of its own."""
+    text = (WORKFLOWS / "lambda-image-deploy.yml").read_text(encoding="utf-8")
+    assert "build-push-action" not in text
+    assert "docker build" not in text
