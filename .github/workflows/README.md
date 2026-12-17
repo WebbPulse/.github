@@ -2493,7 +2493,8 @@ verifies:
   backend had nothing newer to ship.
 - **Pending deploys.** Any listed `deploy-workflows` run on the verified commit that has not
   completed is a finding.
-- A body with no `commit` field, or a `/health` that does not answer, passes with a notice. The
+- A `commit` that is missing, null, or anything but a 40 character lowercase hex sha means
+  unknown, and passes with a notice, as does a `/health` that does not answer. The
   suite's reachability tests judge an unreachable backend.
 
 The check lands report-only, per PLAT-726: findings are warnings, go to the job summary, and
