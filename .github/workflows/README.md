@@ -1817,6 +1817,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `working-directory` | string | `.` | Python project root with `pyproject.toml` and `uv.lock`. |
 | `e2e-directory` | string | `e2e` | Directory pytest collects, relative to `working-directory`. |
 | `install-command` | string | `uv sync --locked --only-group e2e` | |
+| `pre-suite-command` | string | `""` | Run in `working-directory` inside the suite job, after the role is assumed, the e2e group is installed and the browser is ready, and just before pytest. See [Preparing credentials before the suite](#preparing-credentials-before-the-suite). Empty skips it. Since 3.108.0 (PLAT-627). |
 | `python-version` | string | `3.13` | |
 | `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
 | `browser` | string | `chromium` | Playwright browser the suite drives. |
@@ -1842,12 +1843,37 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | Secret | Required | Notes |
 | --- | --- | --- |
 | `role-to-assume` | no | Reads the gateway, the access log group and the gate parameter. Empty reads `vars.AWS_DEPLOY_ROLE_ARN`. |
-| `E2E_USER_PASSWORD` | staging only | Durable e2e user's password. Define it as an Environment secret on staging: the job runs under the target environment, so that value is the one read, and the repository-level value may stay unset. Production is read only, so the secret is unset there and the caller's mapping simply resolves empty. `e2e-user-password` is the deprecated name. |
+| `E2E_USER_PASSWORD` | staging only | Durable e2e user's password. Define it as an Environment secret on staging: the job runs under the target environment, so that value is the one read, and the repository-level value may stay unset. Production is read only, so the secret is unset there and the caller's mapping simply resolves empty. Not needed when `pre-suite-command` exports it at run time. `e2e-user-password` is the deprecated name. |
 | `codeartifact-domain-owner` | no | Required when `codeartifact-domain` is set. Empty reads `vars.CODEARTIFACT_DOMAIN_OWNER`. |
 
 Outputs: none. The result is the check run and the job conclusion.
 
 The caller must grant `actions: read` so the gate can poll sibling deploy runs.
+
+### Preparing credentials before the suite
+
+`pre-suite-command` is the hook for a credential that must not be stored, such as a staging
+e2e user password rotated on every run (SEC-56). A masked value cannot cross jobs as an
+output, so the command runs in the suite job itself, with the role already assumed and the
+project environment on `PATH`. It masks the value and exports it through `GITHUB_ENV`, and
+every later step, pytest included, reads it:
+
+```yaml
+    with:
+      pre-suite-command: >-
+        password=$(python -m e2e.rotate_password) &&
+        echo "::add-mask::$password" &&
+        echo "E2E_USER_PASSWORD=$password" >> "$GITHUB_ENV"
+```
+
+With the hook set, an empty `E2E_USER_PASSWORD` no longer fails the required-values check,
+so the caller drops the `E2E_USER_PASSWORD` secret mapping and any placeholder. A step after
+the command checks it instead, and fails before pytest starts when a full run still has no
+password. Read-only runs skip that check. The command arrives through the step's `env` and
+runs with `eval`, the same way `install-command` does, so it is never interpolated into the
+script. It gets no token and no permission the job did not already hold. When it fails, the
+suite does not run and the check run says the pre-suite command failed. Since 3.108.0
+(PLAT-627).
 
 ### The caller
 

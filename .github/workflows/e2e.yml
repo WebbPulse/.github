@@ -129,6 +129,17 @@ on:
         type: string
         required: false
         default: "uv sync --locked --only-group e2e"
+      pre-suite-command:
+        description: >-
+          Command run in working-directory inside the suite job, after the role is assumed,
+          the e2e group is installed and the browser is ready, and just before pytest. Use it
+          to prepare a short-lived credential, such as a per-run e2e user password: mask it
+          with ::add-mask:: and export it through GITHUB_ENV, and the suite reads it. When set,
+          E2E_USER_PASSWORD may be empty on entry, and is checked once the command has run.
+          Empty skips the step.
+        type: string
+        required: false
+        default: ""
       python-version:
         description: "Python version uv provisions for the project environment."
         type: string
@@ -331,7 +342,7 @@ on:
           parameter. Empty reads the environment variable AWS_DEPLOY_ROLE_ARN.
         required: false
       E2E_USER_PASSWORD:
-        description: "Password of the durable e2e user. Define it as an Environment secret; the job runs under the target environment, so that value is the one read. Masked by GitHub and never echoed."
+        description: "Password of the durable e2e user. Define it as an Environment secret; the job runs under the target environment, so that value is the one read. Masked by GitHub and never echoed. Not needed when pre-suite-command exports it at run time."
         required: false
       e2e-user-password:
         description: "Deprecated name for E2E_USER_PASSWORD, read only when the new name is empty."
@@ -1010,11 +1021,18 @@ jobs:
 
       - name: Check every required value resolved
         if: steps.deploy-recheck.outputs.yield != 'true'
+        env:
+          PRE_SUITE_COMMAND: ${{ inputs.pre-suite-command }}
         run: |
           set -euo pipefail
           REQUIRED="E2E_API_BASE_URL E2E_WEB_BASE_URL ROLE_TO_ASSUME"
           if [ "$E2E_READ_ONLY" != "true" ]; then
-            REQUIRED="${REQUIRED} E2E_USER_EMAIL E2E_USER_PASSWORD"
+            REQUIRED="${REQUIRED} E2E_USER_EMAIL"
+            if [ -z "$PRE_SUITE_COMMAND" ]; then
+              REQUIRED="${REQUIRED} E2E_USER_PASSWORD"
+            else
+              echo "pre-suite-command is set, so E2E_USER_PASSWORD is checked after it runs."
+            fi
           fi
           MISSING=""
           for NAME in $REQUIRED; do
@@ -1150,6 +1168,28 @@ jobs:
           runs=$(jq -r 'if (.runs | type) == "number" then .runs else 5 end' "$PAGE_BUDGET_CONFIG" 2>/dev/null || echo 5)
           echo "PERF_RUNS=$runs" >> "$GITHUB_ENV"
           echo "enabled=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run the pre-suite command
+        id: pre-suite
+        if: steps.deploy-recheck.outputs.yield != 'true' && inputs.pre-suite-command != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          PRE_SUITE_COMMAND: ${{ inputs.pre-suite-command }}
+        run: eval "$PRE_SUITE_COMMAND"
+
+      - name: Check the pre-suite command resolved the e2e user
+        if: steps.deploy-recheck.outputs.yield != 'true' && inputs.pre-suite-command != ''
+        run: |
+          set -euo pipefail
+          if [ "$E2E_READ_ONLY" = "true" ]; then
+            echo "${E2E_ENVIRONMENT} runs read-only, so no e2e user password is required."
+            exit 0
+          fi
+          if [ -z "${E2E_USER_PASSWORD:-}" ]; then
+            echo "::error::E2E_USER_PASSWORD is still empty after pre-suite-command for the ${E2E_ENVIRONMENT} environment. Export it from the command with: echo \"E2E_USER_PASSWORD=<value>\" >> \"\$GITHUB_ENV\", masked first with ::add-mask::, or pass the E2E_USER_PASSWORD secret."
+            exit 1
+          fi
+          echo "E2E_USER_PASSWORD resolved for ${E2E_ENVIRONMENT}."
 
       - name: Run the suite
         id: suite
@@ -1603,6 +1643,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           SUITE_OUTCOME: ${{ steps.suite.outcome }}
+          PRE_SUITE_OUTCOME: ${{ steps.pre-suite.outcome }}
           TERRAFORM_OUTCOME: ${{ steps.terraform.outcome }}
           JOB_STATUS: ${{ job.status }}
           SUPERSEDED_BY: ${{ steps.supersede.outputs.by }}
@@ -1692,6 +1733,11 @@ jobs:
 
             if (process.env.TERRAFORM_OUTCOME === "failure") {
               lines.push("The Terraform wait failed: a workspace run on this commit did not succeed, or the wait timed out. The suite never started. The job log names the workspace run.");
+              lines.push("");
+            }
+
+            if (process.env.PRE_SUITE_OUTCOME === "failure") {
+              lines.push("The pre-suite command failed, so the suite never started. The job log shows its output.");
               lines.push("");
             }
 
