@@ -295,6 +295,7 @@ def responses(
     ahead: int | None = None,
     pulls: list[dict[str, object]] | None = None,
     staging: list[dict[str, object]] | None = None,
+    closed: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build the compare, pull and commit listing bodies for one repository.
 
@@ -304,6 +305,7 @@ def responses(
         ahead: The compare ahead_by; default the number of unreleased commits.
         pulls: The open pull requests into main.
         staging: The staging commits newest first; default the unreleased ones newest first.
+        closed: The recently closed pull requests into main.
 
     Returns:
         Path mapped to body.
@@ -318,6 +320,9 @@ def responses(
             "commits": unreleased,
         },
         f"repos/{repo}/pulls?state=open&base=main&per_page=100": pulls or [],
+        f"repos/{repo}/pulls?state=closed&base=main&sort=updated&direction=desc&per_page=30": (
+            closed or []
+        ),
         f"repos/{repo}/commits?sha=staging&per_page=30": staging,
     }
 
@@ -634,6 +639,38 @@ def test_an_incomplete_compare_keeps_searching_past_listed_commits() -> None:
     )
 
     assert decide(api).sha == RELEASED
+
+
+def test_a_release_opened_today_is_not_superseded_by_a_second_run() -> None:
+    """The second nightly run leaves today's open release alone even if it pins an older commit."""
+    today = pull(60, "release/2026-12-09-aaaaaaa", OLD)
+    api = FakeGitHub(responses(pulls=[today]) | green(NEW))
+
+    decision = decide(api)
+
+    assert decision.outcome == "release-open"
+    assert "#60 was already cut today" in decision.detail
+    assert decision.supersede is False
+
+
+def test_a_release_merged_today_is_not_cut_again() -> None:
+    """Once today's release merged, newer good commits wait for tomorrow's run."""
+    merged = pull(61, "release/2026-12-09-bbbbbbb", MIDDLE) | {"merged_at": "2026-12-09T11:00:00Z"}
+    api = FakeGitHub(responses(closed=[merged]) | green(NEW))
+
+    decision = decide(api)
+
+    assert decision.outcome == "release-open"
+    assert "#61 was already cut today" in decision.detail
+
+
+def test_an_older_or_unmerged_release_does_not_block_today() -> None:
+    """A release from yesterday, or one closed unmerged today, leaves today's run free."""
+    yesterday = pull(58, "release/2026-12-08-aaaaaaa", OLD) | {"merged_at": "2026-12-08T11:00:00Z"}
+    abandoned = pull(59, "release/2026-12-09-aaaaaaa", OLD) | {"merged_at": None}
+    api = FakeGitHub(responses(closed=[yesterday, abandoned]) | green(NEW))
+
+    assert decide(api).outcome == "due"
 
 
 def test_a_frozen_repository_is_skipped_without_a_query() -> None:
@@ -1655,13 +1692,14 @@ def workflow() -> dict[Any, Any]:
 
 
 def test_the_workflow_runs_nightly_pacific_and_dispatches_as_a_dry_run_by_default() -> None:
-    """A schedule runs it once in the Pacific small hours; a dispatch defaults to listing."""
+    """A schedule runs in the Pacific small hours and again six hours later; a dispatch lists."""
     triggers = workflow()[True]
-    assert len(triggers["schedule"]) == 1
-    minute, hour, *rest = triggers["schedule"][0]["cron"].split()
-    assert minute.isdigit()
-    assert 8 <= int(hour) <= 12
-    assert rest == ["*", "*", "*"]
+    first, second = (entry["cron"].split() for entry in triggers["schedule"])
+    assert first[0].isdigit()
+    assert 8 <= int(first[1]) <= 12
+    assert second[0] == first[0]
+    assert int(second[1]) == int(first[1]) + 6
+    assert first[2:] == second[2:] == ["*", "*", "*"]
     assert triggers["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
 
 
