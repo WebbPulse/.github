@@ -117,7 +117,10 @@ def run_setup(
     workdir.mkdir()
     if budget is not None:
         (workdir / "page-budget.json").write_text(json.dumps(budget), encoding="utf-8")
-    files = {key: tmp_path / f"{key.lower()}.txt" for key in ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")}
+    files = {
+        key: tmp_path / f"{key.lower()}.txt"
+        for key in ("GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY")
+    }
     for path in files.values():
         path.write_text("", encoding="utf-8")
     runner_temp = tmp_path / "runner-temp"
@@ -136,7 +139,7 @@ def run_setup(
     assert set(declared) == set(environment)
     bash = shutil.which("bash")
     assert bash
-    result = subprocess.run(  # noqa: S603
+    result = subprocess.run(
         [bash, "-e", "-c", script],
         cwd=workdir,
         capture_output=True,
@@ -170,24 +173,33 @@ def test_the_opt_out_and_require_inputs_are_declared(name: str) -> None:
     assert declared["require-page-budget"]["default"] is False
     env = setup_step(name)["env"]
     assert isinstance(env, dict)
-    assert env["PAGE_BUDGET_OPT_OUT_REASON"] == "${{ inputs.page-budget-opt-out-reason }}"
+    assert (
+        env["PAGE_BUDGET_OPT_OUT_REASON"] == "${{ inputs.page-budget-opt-out-reason }}"
+    )
     assert env["REQUIRE_PAGE_BUDGET"] == "${{ inputs.require-page-budget }}"
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
-def test_a_missing_file_fails_when_the_budget_is_required(tmp_path: Path, name: str) -> None:
+def test_a_missing_file_fails_when_the_budget_is_required(
+    tmp_path: Path, name: str
+) -> None:
     """No file and no opt-out fails the job, naming the absolute path it looked for."""
     outcome = run_setup(name, tmp_path, require=True)
     assert outcome.returncode == 1, outcome.output
     expected = tmp_path / "backend" / "page-budget.json"
-    assert f"::error::Page-load budget: no readable budget file at '{expected}'" in outcome.output
+    assert (
+        f"::error::Page-load budget: no readable budget file at '{expected}'"
+        in outcome.output
+    )
     assert "page-budget-opt-out-reason" in outcome.output
     assert "did not run" in outcome.summary
     assert outcome.github_env == ""
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
-def test_a_missing_file_is_an_error_annotation_before_the_flip(tmp_path: Path, name: str) -> None:
+def test_a_missing_file_is_an_error_annotation_before_the_flip(
+    tmp_path: Path, name: str
+) -> None:
     """Until require-page-budget defaults on, a missing file is loud but does not fail the job."""
     outcome = run_setup(name, tmp_path)
     assert outcome.returncode == 0, outcome.output
@@ -203,16 +215,25 @@ def test_an_unreadable_file_counts_as_missing(tmp_path: Path, name: str) -> None
     (tmp_path / "backend" / "page-budget.json").mkdir(parents=True)
     scratch = tmp_path / "fixture"
     scratch.mkdir()
-    outcome = run_setup(name, scratch, config=str(tmp_path / "backend" / "page-budget.json"), require=True)
+    outcome = run_setup(
+        name,
+        scratch,
+        config=str(tmp_path / "backend" / "page-budget.json"),
+        require=True,
+    )
     assert outcome.returncode == 1, outcome.output
     assert "no readable budget file" in outcome.output
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
 @pytest.mark.parametrize("config", ["page-budget.json", ""])
-def test_an_opt_out_with_a_reason_passes_with_a_notice(tmp_path: Path, name: str, config: str) -> None:
+def test_an_opt_out_with_a_reason_passes_with_a_notice(
+    tmp_path: Path, name: str, config: str
+) -> None:
     """A caller with no budget and a stated reason skips the gate, quoting the reason."""
-    outcome = run_setup(name, tmp_path, config=config, reason=f"  {REASON}\n", require=True)
+    outcome = run_setup(
+        name, tmp_path, config=config, reason=f"  {REASON}\n", require=True
+    )
     assert outcome.returncode == 0, outcome.output
     assert outcome.github_output == "enabled=false\n"
     assert f"::notice::Page-load budget opted out: {REASON}" in outcome.output
@@ -223,11 +244,16 @@ def test_an_opt_out_with_a_reason_passes_with_a_notice(tmp_path: Path, name: str
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
 @pytest.mark.parametrize("reason", ["", "   \n\t"])
-def test_an_opt_out_with_no_reason_fails(tmp_path: Path, name: str, reason: str) -> None:
+def test_an_opt_out_with_no_reason_fails(
+    tmp_path: Path, name: str, reason: str
+) -> None:
     """An empty page-budget-config is an opt-out, and without a reason it fails."""
     outcome = run_setup(name, tmp_path, config="", reason=reason, require=True)
     assert outcome.returncode == 1, outcome.output
-    assert "::error::Page-load budget: page-budget-config is empty and page-budget-opt-out-reason gives no reason" in outcome.output
+    assert (
+        "::error::Page-load budget: page-budget-config is empty and page-budget-opt-out-reason gives no reason"
+        in outcome.output
+    )
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
@@ -235,12 +261,16 @@ def test_an_opt_out_beside_a_budget_file_fails(tmp_path: Path, name: str) -> Non
     """A reason and a file contradict each other, so the caller must drop one."""
     outcome = run_setup(name, tmp_path, budget=BUDGET, reason=REASON)
     assert outcome.returncode == 1, outcome.output
-    assert "page-budget-opt-out-reason is set, but a budget file exists" in outcome.output
+    assert (
+        "page-budget-opt-out-reason is set, but a budget file exists" in outcome.output
+    )
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
 @pytest.mark.parametrize("require", [True, False])
-def test_an_existing_file_behaves_as_before(tmp_path: Path, name: str, require: bool) -> None:
+def test_an_existing_file_behaves_as_before(
+    tmp_path: Path, name: str, require: bool
+) -> None:
     """With a budget file the gate is enabled and the suite is told where to append and how many runs."""
     outcome = run_setup(name, tmp_path, budget=BUDGET, require=require)
     assert outcome.returncode == 0, outcome.output
@@ -248,7 +278,10 @@ def test_an_existing_file_behaves_as_before(tmp_path: Path, name: str, require: 
     assert outcome.github_env == (
         f"PERF_RESULTS_PATH={tmp_path / 'runner-temp' / 'page-budget-results.jsonl'}\nPERF_RUNS=3\n"
     )
-    assert f"Page-load budget file: '{tmp_path / 'backend' / 'page-budget.json'}'" in outcome.output
+    assert (
+        f"Page-load budget file: '{tmp_path / 'backend' / 'page-budget.json'}'"
+        in outcome.output
+    )
     assert "::error::" not in outcome.output
     assert "::warning::" not in outcome.output
 
