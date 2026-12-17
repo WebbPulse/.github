@@ -613,3 +613,74 @@ def test_prune_passes_each_glob_as_an_exclude(tmp_path: Path) -> None:
         "--exclude",
         "runtime data/*.json",
     ]
+
+
+MANIFEST_STEP = "Drop the bundle-budget manifest from the build output"
+
+
+def run_manifest_drop(tmp_path: Path, output_dir: str) -> subprocess.CompletedProcess[str]:
+    """Run the manifest drop step's script in a working directory.
+
+    Args:
+        tmp_path: The working directory the step runs in.
+        output_dir: The build output directory, relative to tmp_path.
+
+    Returns:
+        The finished process.
+    """
+    declared = named_step(MANIFEST_STEP)["env"]
+    assert isinstance(declared, dict)
+    assert set(declared) == {"OUTPUT_DIR"}
+    script = named_step(MANIFEST_STEP)["run"]
+    assert isinstance(script, str)
+    bash = shutil.which("bash")
+    assert bash is not None
+    return subprocess.run(
+        [bash, "-c", script],
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin", "OUTPUT_DIR": output_dir},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_manifest_drop_runs_after_the_build_and_before_every_upload() -> None:
+    """The manifest is removed once the build wrote it and before any pass reads the output."""
+    names = [step.get("name") for step in deploy_steps()]
+    drop = names.index(MANIFEST_STEP)
+    assert names.index("Build") < drop
+    uploads = [index for index, step in enumerate(deploy_steps()) if "aws s3 " in str(step.get("run", ""))]
+    assert uploads
+    assert drop < min(uploads)
+    step = named_step(MANIFEST_STEP)
+    assert step["working-directory"] == "${{ inputs.working-directory }}"
+    env = step["env"]
+    assert isinstance(env, dict)
+    assert env["OUTPUT_DIR"] == "${{ inputs.build-output-directory }}"
+
+
+@pytest.mark.parametrize("output_dir", ["dist", "dist/"])
+def test_a_built_manifest_is_not_deployed(tmp_path: Path, output_dir: str) -> None:
+    """The .bundle-budget directory is deleted and the site files are left in place."""
+    dist = tmp_path / "dist"
+    (dist / ".bundle-budget").mkdir(parents=True)
+    (dist / ".bundle-budget" / "manifest.json").write_text("{}", encoding="utf-8")
+    (dist / "assets").mkdir()
+    (dist / "assets" / "index-abc123.js").write_text("", encoding="utf-8")
+    (dist / "index.html").write_text("", encoding="utf-8")
+    process = run_manifest_drop(tmp_path, output_dir)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert not (dist / ".bundle-budget").exists()
+    remaining = sorted(path.relative_to(dist).as_posix() for path in dist.rglob("*"))
+    assert remaining == ["assets", "assets/index-abc123.js", "index.html"]
+
+
+def test_a_build_without_a_manifest_is_untouched(tmp_path: Path) -> None:
+    """A build output with no .bundle-budget directory passes through unchanged."""
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("", encoding="utf-8")
+    process = run_manifest_drop(tmp_path, "dist")
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert [path.name for path in dist.iterdir()] == ["index.html"]

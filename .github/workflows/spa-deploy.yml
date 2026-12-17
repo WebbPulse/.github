@@ -481,6 +481,19 @@ jobs:
           BUILD_COMMAND: ${{ inputs.build-command }}
         run: eval "$BUILD_COMMAND"
 
+      - name: Drop the bundle-budget manifest from the build output
+        if: steps.resolve.outputs.enabled == 'true'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          OUTPUT_DIR: ${{ inputs.build-output-directory }}
+        run: |
+          set -euo pipefail
+          MANIFEST_DIR="${OUTPUT_DIR%/}/.bundle-budget"
+          if [ -e "$MANIFEST_DIR" ]; then
+            rm -rf -- "$MANIFEST_DIR"
+            echo "Removed ${MANIFEST_DIR} so it is not deployed."
+          fi
+
       - name: Configure AWS credentials via OIDC
         if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain == ''
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
