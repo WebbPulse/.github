@@ -249,6 +249,16 @@ on:
         type: string
         required: false
         default: "{}"
+      summary-job:
+        description: >-
+          Whether this workflow runs its own all-checks-passed job. True, the default,
+          keeps the v3 behaviour. Set it false when the caller's own all-checks-passed
+          job needs this workflow's call job, as every product's does: the call job
+          already fails when any job here fails or is cancelled, so the inner summary
+          only adds a runner start to the critical path.
+        type: boolean
+        required: false
+        default: true
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose actions/typescript-ci-setup installs the project in
@@ -1057,7 +1067,7 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
     needs: [typescript-ci, vitest-shards, vitest-report, playwright, playwright-report, property-tests]
-    if: always()
+    if: always() && inputs.summary-job
     steps:
       - name: Resolve the tooling ref
         id: tooling-ref

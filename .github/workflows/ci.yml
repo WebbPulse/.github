@@ -55,6 +55,7 @@ jobs:
       build-command: ""
       run-playwright: true
       playwright-shards: 3
+      summary-job: false
 
   terraform-lint-clean:
     name: Terraform lint on a clean fixture
