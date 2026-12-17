@@ -1947,6 +1947,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `working-directory` | string | `.` | Python project root with `pyproject.toml` and `uv.lock`. |
 | `e2e-directory` | string | `e2e` | Directory pytest collects, relative to `working-directory`. |
 | `install-command` | string | `uv sync --locked --only-group e2e` | |
+| `seed-profile` | string | `""` | Staging seed profile as `module:object`, run with `python -m webbpulse.seed` before the suite. Staging only. See [Seeding staging before the suite](#seeding-staging-before-the-suite). Empty skips it. Since 3.118.0 (PLAT-714). |
 | `pre-suite-command` | string | `""` | Run in `working-directory` inside the suite job, after the role is assumed, the e2e group is installed and the browser is ready, and just before pytest. See [Preparing credentials before the suite](#preparing-credentials-before-the-suite). Empty skips it. Since 3.108.0 (PLAT-627). |
 | `python-version` | string | `3.13` | |
 | `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
@@ -2006,6 +2007,30 @@ runs with `eval`, the same way `install-command` does, so it is never interpolat
 script. It gets no token and no permission the job did not already hold. When it fails, the
 suite does not run and the check run says the pre-suite command failed. Since 3.108.0
 (PLAT-627).
+
+### Seeding staging before the suite
+
+`seed-profile` takes a `module:object` reference, such as `e2e.seed:PROFILE`, to a
+`webbpulse.seed` profile in the caller's repository. When it is set and the gate resolved
+`staging`, the suite job runs `python -m webbpulse.seed --profile <ref> --report <file>` in
+`working-directory`, under the staging Environment's OIDC role and with `ENVIRONMENT=staging`.
+The step comes after the Terraform wait, the AWS credentials, the live alias check and the e2e
+group install, and before the browser install and the suite, so every suite and page-load run
+measures the same organisation. The CLI's Markdown report (reads, writes, skipped, elapsed) is
+appended to the job summary.
+
+The seed reuses the environment `install-command` built and installs nothing of its own, so a
+seed whose manifest already matches finishes in seconds. That environment needs
+`webbpulse[dynamodb]` 0.189.0 or later, and the profile's module must import from it: with the
+template's `uv sync --locked --group e2e` the project itself is installed, while
+`--only-group e2e` imports the profile from `working-directory` with only the e2e group's
+dependencies. A missing `webbpulse.seed` fails the step before anything is written.
+
+Production never seeds. The step's condition requires the gate's environment to be `staging`,
+so a production run skips it even when the caller passes the same `seed-profile`; the
+script refuses any other environment again, and the library's own guard refuses anything but
+`local`, `test` or `staging`. A guard refusal (exit 2) or any other failure fails the job before
+the suite starts. Since 3.118.0 (PLAT-714).
 
 ### The caller
 

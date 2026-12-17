@@ -129,6 +129,17 @@ on:
         type: string
         required: false
         default: "uv sync --locked --only-group e2e"
+      seed-profile:
+        description: >-
+          Staging seed profile, a module:object reference such as e2e.seed:PROFILE. When set,
+          the suite job runs python -m webbpulse.seed --profile <ref> in working-directory
+          under the staging role, after the e2e group is installed and before the suite, and
+          appends the seed report to the job summary. The CLI needs webbpulse 0.189.0 or
+          later with the dynamodb extra in that environment, and the profile's module must
+          import there. It never runs for any environment other than staging. Empty skips it.
+        type: string
+        required: false
+        default: ""
       pre-suite-command:
         description: >-
           Command run in working-directory inside the suite job, after the role is assumed,
@@ -1189,6 +1200,50 @@ jobs:
           set -euo pipefail
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+
+      - name: Seed the staging profile
+        id: seed
+        if: steps.deploy-recheck.outputs.yield != 'true' && inputs.seed-profile != '' && needs.gate.outputs.environment == 'staging'
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          SEED_PROFILE: ${{ inputs.seed-profile }}
+          SEED_MIN_WEBBPULSE: "0.189.0"
+        run: |
+          set -euo pipefail
+          if [ "${E2E_ENVIRONMENT:-}" != "staging" ]; then
+            echo "::error::seed-profile only runs against staging, and this job targets '${E2E_ENVIRONMENT:-unknown}'. Nothing was seeded."
+            exit 1
+          fi
+          if ! printf '%s' "$SEED_PROFILE" | grep -Eq '^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_.]*$'; then
+            echo "::error::seed-profile must be a module:object reference such as e2e.seed:PROFILE, got '${SEED_PROFILE}'."
+            exit 1
+          fi
+          if ! python -c "import webbpulse.seed" 2>/dev/null; then
+            echo "::error::webbpulse.seed is not importable in the e2e environment. Add webbpulse[dynamodb]>=${SEED_MIN_WEBBPULSE} to the group install-command installs."
+            exit 1
+          fi
+          report="${RUNNER_TEMP}/seed-report.md"
+          rm -f "$report"
+          status=0
+          ENVIRONMENT=staging python -m webbpulse.seed --profile "$SEED_PROFILE" --report "$report" || status=$?
+          if [ -s "$report" ]; then
+            {
+              printf '\n### Seed profile %s\n\n' "$SEED_PROFILE"
+              cat "$report"
+              printf '\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          case "$status" in
+            0) echo "Seeded ${SEED_PROFILE} on staging." ;;
+            2)
+              echo "::error::webbpulse.seed refused to run: its production guard did not accept ENVIRONMENT=staging. The suite did not start."
+              exit 2
+              ;;
+            *)
+              echo "::error::webbpulse.seed failed with exit status ${status} seeding ${SEED_PROFILE}. The suite did not start."
+              exit "$status"
+              ;;
+          esac
 
       - name: Read the installed playwright version
         id: playwright-version
