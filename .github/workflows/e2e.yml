@@ -325,6 +325,28 @@ on:
         type: string
         required: false
         default: "staging"
+      live-alias-targets:
+        description: >-
+          JSON object mapping Lambda function names to the aliases that serve them, the
+          lambda-api module's deploy_targets output, for example {"app-staging-worker":
+          ["live"]}. Before the suite, every alias named here, in the environment variable
+          LAMBDA_DEPLOY_TARGETS, or in an alias-qualified Lambda integration of the HTTP API
+          (E2E_API_ID) is compared with $LATEST. An alias whose version differs from $LATEST
+          fails the check, so a Terraform change to a CI-managed function that never reached
+          live cannot pass. Empty checks the variable and the API's integrations only.
+        type: string
+        required: false
+        default: ""
+      live-alias-reconcile:
+        description: >-
+          true, the default, closes configuration-only lag before the check: when an alias's
+          version has the same code as $LATEST and no canary is shifting it, $LATEST is
+          published, pinned to the code and revision that were read, and the alias is moved,
+          pinned to its revision, so a concurrent deploy makes it fail rather than race. Code
+          lag is never promoted. false only reports lag.
+        type: boolean
+        required: false
+        default: true
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/hotfix-e2e the hotfix job checks out and runs.
@@ -1073,6 +1095,49 @@ jobs:
           role-to-assume: ${{ env.ROLE_TO_ASSUME }}
           aws-region: ${{ inputs.aws-region }}
 
+      - name: Resolve the live alias tooling ref
+        id: tooling-ref
+        if: steps.deploy-recheck.outputs.yield != 'true'
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the live alias tool
+        if: steps.deploy-recheck.outputs.yield != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .live-alias-tooling
+          sparse-checkout: tools/lambda-api-deploy
+          persist-credentials: false
+
+      - name: Check the live aliases serve the applied configuration
+        id: live-alias
+        if: steps.deploy-recheck.outputs.yield != 'true'
+        env:
+          LIVE_ALIAS_TARGETS: ${{ inputs.live-alias-targets }}
+          VARIABLE_TARGETS: ${{ vars.LAMBDA_DEPLOY_TARGETS }}
+          RECONCILE: ${{ inputs.live-alias-reconcile }}
+        run: |
+          set -euo pipefail
+          RECONCILE_FLAG=()
+          if [ "$RECONCILE" = "true" ]; then
+            RECONCILE_FLAG=(--reconcile)
+          fi
+          python3 .live-alias-tooling/tools/lambda-api-deploy/live_alias.py \
+            --region "$AWS_REGION" \
+            --targets "$LIVE_ALIAS_TARGETS" \
+            --variable-targets "$VARIABLE_TARGETS" \
+            --api-id "$E2E_API_ID" \
+            "${RECONCILE_FLAG[@]}"
+
       - name: Authenticate the CodeArtifact index for uv
         if: steps.deploy-recheck.outputs.yield != 'true' && inputs.codeartifact-domain != ''
         env:
@@ -1645,6 +1710,7 @@ jobs:
           SUITE_OUTCOME: ${{ steps.suite.outcome }}
           PRE_SUITE_OUTCOME: ${{ steps.pre-suite.outcome }}
           TERRAFORM_OUTCOME: ${{ steps.terraform.outcome }}
+          LIVE_ALIAS_OUTCOME: ${{ steps.live-alias.outcome }}
           JOB_STATUS: ${{ job.status }}
           SUPERSEDED_BY: ${{ steps.supersede.outputs.by }}
           SUPERSEDING_DEPLOY: ${{ steps.supersede.outputs.deploy }}
@@ -1733,6 +1799,11 @@ jobs:
 
             if (process.env.TERRAFORM_OUTCOME === "failure") {
               lines.push("The Terraform wait failed: a workspace run on this commit did not succeed, or the wait timed out. The suite never started. The job log names the workspace run.");
+              lines.push("");
+            }
+
+            if (process.env.LIVE_ALIAS_OUTCOME === "failure") {
+              lines.push("The live alias check failed: a Lambda alias serves a version whose configuration or code differs from $LATEST, so traffic does not run what Terraform applied. The suite never started. The job summary names each alias and the fields that differ.");
               lines.push("");
             }
 
