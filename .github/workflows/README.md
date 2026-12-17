@@ -3400,7 +3400,7 @@ exceptions file.
 
 ### State secrets
 
-Since 3.98.0 (SEC-56), a `state-secrets` gate runs after the policy gate on every call,
+Since 3.99.0 (SEC-56), a `state-secrets` gate runs after the policy gate on every call,
 whatever `policy-checks` says. Terraform writes every argument and computed attribute to
 state in plain text, and `sensitive = true` only hides a value from CLI output, so anything
 that can read a workspace's state can read the secret. The rule in
@@ -3457,7 +3457,7 @@ policy_exceptions:
 | `org-policies` | `true` | With `policy-checks`, evaluate the org starter set in `policies/terraform`. |
 | `policy-directory` | `""` | With `policy-checks`, a directory of the caller's own Rego policies, evaluated alongside the starter set. |
 | `policy-exceptions` | `.github/terraform-policy-exceptions.yaml` | With `policy-checks` or `state-secrets`, the YAML file of per-resource exceptions. A missing file means none. |
-| `state-secrets` | `warn` | `warn`, `enforce` or `off` for the `state-secrets` gate. See [State secrets](#state-secrets). Since 3.98.0. |
+| `state-secrets` | `warn` | `warn`, `enforce` or `off` for the `state-secrets` gate. See [State secrets](#state-secrets). Since 3.99.0. |
 | `conftest-version` | `0.71.1` | conftest release to install. Change `conftest-checksums` with it. |
 | `conftest-checksums` | the 0.71.1 Linux x86_64 and arm64 archive SHA-256s | Newline separated checksums the conftest archive must match. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
