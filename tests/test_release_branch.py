@@ -25,6 +25,8 @@ STAGING_COMPARE = "GET repos/WebbPulse/Example/compare/staging...{sha}"
 MAIN_COMPARE = "GET repos/WebbPulse/Example/compare/main...{sha}"
 COMMITS = "GET repos/WebbPulse/Example/commits?sha=staging"
 PULLS = "GET repos/WebbPulse/Example/pulls?state=open&base=main"
+MATCHING_REFS = "GET repos/WebbPulse/Example/git/matching-refs/heads/"
+BRANCH_REF = "refs/heads/release/2026-12-09-ccccccc"
 
 GH_STUB = """\
 import json
@@ -50,9 +52,15 @@ with open(os.environ["GH_STATE"], "w", encoding="utf-8") as handle:
     json.dump(state, handle)
 matches = [prefix for prefix in fixture if key.startswith(prefix)]
 if not matches:
-    sys.stderr.write("HTTP 404: " + url + "\\n")
+    sys.stdout.write(json.dumps({"message": "Not Found", "status": "404"}))
+    sys.stderr.write("gh: Not Found (HTTP 404)\\n")
     sys.exit(1)
-sys.stdout.write(json.dumps(fixture[max(matches, key=len)]))
+body = fixture[max(matches, key=len)]
+if isinstance(body, dict) and "http_error" in body:
+    sys.stdout.write(json.dumps({"message": body["http_error"]}))
+    sys.stderr.write("gh: " + body["http_error"] + "\\n")
+    sys.exit(1)
+sys.stdout.write(json.dumps(body))
 """
 
 
@@ -439,6 +447,7 @@ def open_fixture(**extra: object) -> dict[str, object]:
         The fixture.
     """
     return {
+        MATCHING_REFS: [],
         "POST repos/WebbPulse/Example/git/refs": {
             "ref": "refs/heads/release/2026-12-09-ccccccc"
         },
@@ -568,7 +577,7 @@ def test_open_without_notes_adds_nothing(tmp_path: Path) -> None:
 def test_open_reuses_a_branch_already_at_the_sha(tmp_path: Path) -> None:
     """A rerun reuses a branch that already points at the sha."""
     fixture = open_fixture(
-        **{"GET repos/WebbPulse/Example/git/ref/heads/": {"object": {"sha": SHA}}}
+        **{MATCHING_REFS: [{"ref": BRANCH_REF, "object": {"sha": SHA}}]}
     )
 
     result = open_release(tmp_path, fixture)
@@ -581,13 +590,50 @@ def test_open_reuses_a_branch_already_at_the_sha(tmp_path: Path) -> None:
 def test_open_refuses_to_move_a_release_branch(tmp_path: Path) -> None:
     """A release branch at another commit is never moved or reused."""
     fixture = open_fixture(
-        **{"GET repos/WebbPulse/Example/git/ref/heads/": {"object": {"sha": OLDER}}}
+        **{MATCHING_REFS: [{"ref": BRANCH_REF, "object": {"sha": OLDER}}]}
     )
 
     result = open_release(tmp_path, fixture)
 
     assert result.process.returncode == 1
     assert "A release branch never moves" in result.log
+    assert not any(key.startswith("POST") for key in result.requested())
+
+
+def test_open_creates_a_branch_the_lookup_reports_missing(tmp_path: Path) -> None:
+    """A missing branch is created, never read as one that already exists at `null`.
+
+    gh writes a 404's JSON body to stdout, so parsing a failed single-ref lookup used to
+    yield the string `null` and fail every nightly release (PLAT-504).
+    """
+    result = open_release(tmp_path, open_fixture())
+
+    assert result.process.returncode == 0, result.log
+    assert "already exists at null" not in result.log
+    assert "POST repos/WebbPulse/Example/git/refs" in result.requested()
+
+
+def test_open_ignores_a_branch_that_only_shares_the_prefix(tmp_path: Path) -> None:
+    """A longer branch name the prefix lookup also returns is not the release branch."""
+    fixture = open_fixture(
+        **{MATCHING_REFS: [{"ref": BRANCH_REF + "-old", "object": {"sha": OLDER}}]}
+    )
+
+    result = open_release(tmp_path, fixture)
+
+    assert result.process.returncode == 0, result.log
+    assert "POST repos/WebbPulse/Example/git/refs" in result.requested()
+
+
+def test_open_fails_when_the_branch_lookup_fails(tmp_path: Path) -> None:
+    """A refused lookup stops the step instead of being taken for a missing branch."""
+    fixture = open_fixture(
+        **{MATCHING_REFS: {"http_error": "Resource not accessible by integration (HTTP 403)"}}
+    )
+
+    result = open_release(tmp_path, fixture)
+
+    assert result.process.returncode != 0
     assert not any(key.startswith("POST") for key in result.requested())
 
 

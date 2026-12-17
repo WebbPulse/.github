@@ -295,7 +295,8 @@ jobs:
 
           WORK=$(mktemp -d)
 
-          EXISTING=$(gh api "repos/${REPOSITORY}/git/ref/heads/${BRANCH}" 2>/dev/null | jq -r '.object.sha' || true)
+          EXISTING=$(gh api "repos/${REPOSITORY}/git/matching-refs/heads/${BRANCH}" \
+            | jq -r --arg ref "refs/heads/${BRANCH}" 'map(select(.ref == $ref)) | first | .object.sha // empty')
           if [ -z "$EXISTING" ]; then
             jq -n --arg ref "refs/heads/${BRANCH}" --arg sha "$SHA" '{ref: $ref, sha: $sha}' > "${WORK}/ref.json"
             gh api "repos/${REPOSITORY}/git/refs" --method POST --input "${WORK}/ref.json" >/dev/null

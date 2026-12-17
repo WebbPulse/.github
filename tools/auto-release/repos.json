@@ -2,7 +2,7 @@
   "repositories": [
     {"repository": "WebbPulse/Standupless", "team": "STUP", "tracking_issue": "STUP-960", "auto_merge": false, "staging_workspace": "Standupless-staging", "production_workspace": "Standupless"},
     {"repository": "WebbPulse/CarModPicker", "team": "CAR", "tracking_issue": "CAR-102", "auto_merge": false, "staging_workspace": "CarModPicker-staging", "production_workspace": "CarModPicker"},
-    {"repository": "WebbPulse/WebbPulse-Portfolio", "team": "PORT", "tracking_issue": "PORT-75", "auto_merge": true, "staging_workspace": "WebbPulse-Portfolio-staging", "production_workspace": "WebbPulse-Portfolio"},
+    {"repository": "WebbPulse/WebbPulse-Portfolio", "team": "PORT", "tracking_issue": "PORT-75", "auto_merge": false, "staging_workspace": "WebbPulse-Portfolio-staging", "production_workspace": "WebbPulse-Portfolio"},
     {"repository": "WebbPulse/WebbPulse-Site", "team": "WEB", "tracking_issue": "WEB-35", "auto_merge": false, "staging_workspace": "WebbPulse-Site-staging", "production_workspace": "WebbPulse-Site"},
     {"repository": "WebbPulse/WebbPulse-Terraform", "team": "TF", "tracking_issue": "TF-284", "auto_merge": false, "staging_workspace": "WebbPulse-Terraform-staging", "production_workspace": "WebbPulse-Terraform"},
     {"repository": "WebbPulse/Omnissiah", "team": "OMNI", "tracking_issue": "OMNI-265", "auto_merge": false},
