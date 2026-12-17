@@ -14,6 +14,7 @@ TOOLS = {
     "python-lambda-zip.yml": ("tools/python-lambda-zip", ".lambda-zip-tooling"),
     "lambda-api-deploy.yml": ("tools/lambda-api-deploy", ".lambda-api-deploy-tooling"),
 }
+TOOLING_JOBS = {"python-lambda-zip.yml": "build", "lambda-api-deploy.yml": "deploy"}
 
 
 def workflow(name: str) -> dict[object, object]:
@@ -48,7 +49,7 @@ def inputs_of(name: str) -> dict[str, dict[str, object]]:
 
 
 def only_job(name: str) -> dict[str, object]:
-    """Return the single job of a shared workflow.
+    """Return the job of a shared workflow that runs its tooling.
 
     Args:
         name: The workflow file name.
@@ -58,8 +59,7 @@ def only_job(name: str) -> dict[str, object]:
     """
     jobs = workflow(name)["jobs"]
     assert isinstance(jobs, dict)
-    assert len(jobs) == 1
-    job = next(iter(jobs.values()))
+    job = jobs[TOOLING_JOBS[name]]
     assert isinstance(job, dict)
     return job
 
@@ -102,7 +102,10 @@ def test_the_job_is_bounded_least_privilege_and_serialised(name: str) -> None:
     assert isinstance(concurrency, dict)
     assert "inputs.environment" in str(concurrency["group"])
     assert concurrency["cancel-in-progress"] is False
-    assert workflow(name)["permissions"] == {"contents": "read"}
+    if name == "lambda-api-deploy.yml":
+        assert "permissions" not in workflow(name)
+    else:
+        assert workflow(name)["permissions"] == {"contents": "read"}
 
 
 def test_the_zip_defaults_to_arm64_with_precompiled_bytecode() -> None:

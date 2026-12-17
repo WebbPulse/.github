@@ -1471,6 +1471,56 @@ Moved here from WebbPulse-Artifacts unchanged in behaviour. The planner and chec
 in [`tools/lambda-api-deploy`](../../tools/lambda-api-deploy/deploy_targets.py),
 checked out at `tooling-ref`.
 
+### Waiting for the Terraform apply
+
+Since 3.113.0 (PLAT-526). A merge that changes only a function's Terraform configuration
+(memory, environment, layers) applies it to `$LATEST`, but `live` only moves when a deploy
+publishes a version. Two things close that gap: the caller adds its Terraform paths to the
+deploy workflow's `paths:`, so a Terraform-only merge starts a deploy at all, and it sets
+`plane-check-name` and `plane-workspace`, so that deploy publishes after the apply rather
+than racing it and republishing the old configuration:
+
+```yaml
+  deploy:
+    needs: zip
+    permissions:
+      contents: read
+      checks: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/lambda-api-deploy.yml@v3
+    with:
+      environment: staging
+      plane-check-name: webbpulse-terraform
+      plane-workspace: Example-staging
+```
+
+The `plane-apply` job then runs before `deploy`. It reads the newest `<plane-check-name>`
+check run on `GITHUB_SHA`, published by the GitHub App whose slug is also
+`<plane-check-name>`, and then the newest `<plane-check-name>/<workspace>` one:
+
+- No aggregate check run yet means the plane has not reported, so it keeps waiting.
+- An aggregate but no workspace check run means the workspace did not run on this commit,
+  so the deploy starts at once.
+- An unfinished run, including an auto-apply run shown as "Planned, auto-applying", is
+  waited for.
+- `action_required` means the run is held for confirmation. Every workspace auto-applies,
+  so this fails the run with an error saying the workspace should be set to auto-apply,
+  and nothing deploys.
+- `success` or `neutral` (a discarded run) starts the deploy, which reads the applied
+  configuration and, through the PLAT-276 drift check, publishes it to the aliases.
+- Any other conclusion, an errored or cancelled apply, starts the deploy with a warning
+  that the functions may not carry this commit's configuration. The code still ships.
+
+A wait that outlasts `plane-wait-minutes` fails the run and nothing deploys; re-run it once
+the plane run finishes. An empty `s3-key` skips the wait along with the deploy.
+
+**`checks: read` is only needed when the wait is on.** `plane-apply` declares no
+`permissions:` and inherits the caller's grant, and the workflow has no workflow level
+permissions block for that reason, as in `lambda-domains-deploy.yml`. Declaring
+`checks: read` on the job would fail every caller that does not grant it, because GitHub
+validates a nested job's permissions even when the job is skipped. `deploy` declares its
+own `contents: read` and `id-token: write`.
+
 ### Inputs
 
 | Input | Type | Default | Notes |
@@ -1499,6 +1549,10 @@ checked out at `tooling-ref`.
 | `timeout-minutes` | number | `20` | The job's timeout. Raise it with `canary-wait-minutes` for longer canary steps. |
 | `runner` | string | `ubuntu-24.04` | |
 | `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/lambda-api-deploy` runs. Empty uses `job.workflow_sha`. |
+| `plane-check-name` | string | `""` | The plane's check run name, `webbpulse-terraform`. With `plane-workspace`, the deploy waits for that workspace's apply on this commit. Needs `checks: read`. |
+| `plane-workspace` | string | `""` | The workspace that applies this environment's functions. Empty skips the wait. |
+| `plane-wait-minutes` | number | `30` | How long the wait may take before the run fails without deploying. |
+| `plane-poll-seconds` | number | `20` | Seconds between check run reads. |
 
 ### Outputs
 
@@ -1513,7 +1567,8 @@ checked out at `tooling-ref`.
 ### IAM the role needs
 
 The `lambda-api` module's `deploy_policy_json` output is exactly this policy; attach it
-to the deploy role. The caller grants `contents: read` and `id-token: write`.
+to the deploy role. The caller grants `contents: read` and `id-token: write`, plus
+`checks: read` when `plane-check-name` is set.
 
 - `lambda:UpdateFunctionCode`, `lambda:PublishVersion`, `lambda:GetFunction` and
   `lambda:GetFunctionConfiguration` on every target function and its versions, on ARNs
