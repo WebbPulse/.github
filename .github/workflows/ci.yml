@@ -269,6 +269,8 @@ jobs:
           cache-dependency-glob: tools/semgrep/requirements.txt
 
       - name: Install Semgrep from its lockfile
+        env:
+          UV_NO_CONFIG: "1"
         run: |
           set -euo pipefail
           uv venv "$RUNNER_TEMP/semgrep-venv"
