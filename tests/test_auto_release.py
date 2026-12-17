@@ -752,6 +752,7 @@ def test_the_shipped_config_covers_the_ten_products_and_merges_none() -> None:
     assert sorted(entry["repository"] for entry in targets if entry["frozen"]) == [
         "WebbPulse/CarModPicker",
         "WebbPulse/Standupless",
+        "WebbPulse/Watchlamp",
         "WebbPulse/WebbPulse-Site",
         "WebbPulse/WebbPulse-Terraform",
     ]
