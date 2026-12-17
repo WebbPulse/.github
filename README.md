@@ -32,7 +32,10 @@ names live here. Every one of those values arrives from the calling repository a
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every
   repository's required `all-checks-passed` gate job;
   [`actions/verify-tag-on-main`](actions/verify-tag-on-main/action.yml), which fails a
-  library publish unless the tagged commit is already on `main`; and
+  library publish unless the tagged commit is already on `main`;
+  [`actions/require-deploy-values`](actions/require-deploy-values/action.yml), which fails
+  a deploy job that assumes its own AWS role when a deploy value is unpublished or
+  malformed; and
   [`actions/standards`](actions/standards/action.yml), the code standards checker behind
   `standards.yml`. Run it over a local checkout with
   `python -I path/to/.github/actions/standards/run_local.py . --pin <ref>`; see

@@ -43,6 +43,10 @@ unconfigured target (`skip-unconfigured` on `spa-deploy.yml`, `allow-unprovision
 on `lambda-api-deploy.yml`) skips with a warning instead of failing. A secret that
 holds the placeholder is masked in the log, so its message reads `***` for the word.
 
+A deploy job that calls configure-aws-credentials itself, rather than through one of
+these workflows, gets the same check from
+[`actions/require-deploy-values`](#actionsrequire-deploy-values).
+
 ---
 
 ## `python-ci.yml`
@@ -3115,6 +3119,54 @@ and fail with an error annotation titled `Not on <base>` that names the sha and 
 status. A failed API call, such as a 404 for an unknown sha, fails with the same title
 rather than passing. A tag-triggered publish passes no inputs; pass `sha` only when the
 job publishes a commit other than the one the workflow runs on. Since 3.107.0 (PLAT-637).
+
+---
+
+## `actions/require-deploy-values`
+
+A composite action that runs the [unpublished deploy value](#unpublished-deploy-values)
+check for deploy jobs that do not use the reusable deploy workflows: jobs that call
+`aws-actions/configure-aws-credentials` themselves with `vars.AWS_DEPLOY_ROLE_ARN`, as
+Watchlamp's `publish-zip` job did when its first production release failed with
+configure-aws-credentials' "Source Account ID is needed" error (PLAT-602). Put it
+directly before the credentials step, passing the same expressions:
+
+```yaml
+    environment: ${{ needs.gate.outputs.environment }}
+    steps:
+      - name: Fail on unpublished deploy values
+        uses: WebbPulse/.github/actions/require-deploy-values@v3
+        with:
+          environment: ${{ needs.gate.outputs.environment }}
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          values: |
+            vars.LAMBDA_ARTIFACT_BUCKET=${{ vars.LAMBDA_ARTIFACT_BUCKET }}
+            vars.API_BASE_URL=${{ vars.API_BASE_URL }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@<sha> # <version>
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-west-2
+```
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `environment` | required | The Environment the job deploys to, named in every error. |
+| `role-to-assume` | required | The role ARN the job assumes. |
+| `role-to-assume-name` | `vars.AWS_DEPLOY_ROLE_ARN` | Where the role came from, named in its error. |
+| `values` | `""` | Other values the job uses, one `name=value` per line. Blank lines are ignored. |
+
+The role must be set, must not be `unpublished`, and must match
+`arn:<partition>:iam::<12 digit account>:role/<name>`, the pattern the reusable workflows
+use. Each line of `values` must be set and must not be `unpublished`; surrounding
+whitespace is ignored. List only values the job actually uses, because an empty value
+fails here, where the reusable workflows leave empty-value behaviour to each input. A
+placeholder fails with `<name> is unpublished on <environment>: apply the workspace, then
+re-run Platform.`, an empty value with `<name> is not set on <environment>: set it on the
+Environment, then re-run.`, and a line without `=` or without a name also fails. Every
+problem gets its own error annotation before the step fails, so one run lists them all.
+The action makes no AWS or API call and needs no permissions. Since 3.112.0 (PLAT-602).
 
 ---
 

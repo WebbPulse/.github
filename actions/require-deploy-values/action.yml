@@ -1,0 +1,39 @@
+name: Require deploy values
+description: >-
+  Fails a deploy job before its first AWS call when a deploy value is still Platform's
+  `unpublished` placeholder, is empty, or, for the role, is not an IAM role ARN. It is
+  the guard the org reusable deploy workflows run (PLAT-586), packaged for deploy jobs
+  that call configure-aws-credentials themselves. Every problem is reported as its own
+  error annotation naming the variable it came from, then the step fails.
+
+inputs:
+  environment:
+    description: "The GitHub Environment the job deploys to, named in each error."
+    required: true
+  role-to-assume:
+    description: "The role ARN the job passes to configure-aws-credentials."
+    required: true
+  role-to-assume-name:
+    description: "Where role-to-assume came from, named in its error."
+    required: false
+    default: "vars.AWS_DEPLOY_ROLE_ARN"
+  values:
+    description: >-
+      Further values the job uses, one `name=value` per line, where name is the variable,
+      input or secret the value came from and value is the expression that reads it. Each
+      must be set and published. Blank lines are ignored.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Fail on unpublished or malformed deploy values
+      shell: bash
+      env:
+        DEPLOY_ENVIRONMENT: ${{ inputs.environment }}
+        DEPLOY_ROLE: ${{ inputs.role-to-assume }}
+        DEPLOY_ROLE_NAME: ${{ inputs.role-to-assume-name }}
+        DEPLOY_VALUES: ${{ inputs.values }}
+        REQUIRE_SCRIPT: ${{ github.action_path }}/require_deploy_values.sh
+      run: bash "$REQUIRE_SCRIPT"
