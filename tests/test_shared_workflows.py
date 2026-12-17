@@ -18,8 +18,38 @@ FLOCI_DIGEST = "sha256:e97cd0c1dc2aa14e7697fb5ef5018404c4d6345169dbd276315f0bed2
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "pnpm-caller"
 
 
+SETUP_ACTIONS = ("python-ci-setup", "typescript-ci-setup")
+
+
+def local_composite_steps(uses: object) -> list[dict[str, object]] | None:
+    """Return the steps of a shared CI setup action a workflow checks out and runs.
+
+    python-ci.yml and typescript-ci.yml check WebbPulse/.github out under a dot
+    directory and run ``./.<dir>/actions/<name>``; that action is ``actions/<name>``
+    of this tree. Only the setup actions in SETUP_ACTIONS are expanded.
+
+    Args:
+        uses: A step's ``uses`` value.
+
+    Returns:
+        The composite's step mappings in order, or None when ``uses`` is not one.
+    """
+    if not isinstance(uses, str) or not uses.startswith("./."):
+        return None
+    parts = uses.split("/")
+    if len(parts) != 4 or parts[2] != "actions" or parts[3] not in SETUP_ACTIONS:
+        return None
+    path = ROOT / "actions" / parts[3] / "action.yml"
+    runs = yaml.safe_load(path.read_text(encoding="utf-8"))["runs"]
+    return [step for step in runs["steps"] if isinstance(step, dict)]
+
+
 def load_steps(job: dict[str, object]) -> list[dict[str, object]]:
     """Return a job's steps, or an empty list for a reusable-workflow call.
+
+    A step that runs one of the shared CI setup actions from a tooling checkout is
+    replaced by the composite's own steps, so an invariant about a step
+    still holds when the step moved into a shared setup action.
 
     Args:
         job: One job mapping from a parsed workflow.
@@ -30,7 +60,13 @@ def load_steps(job: dict[str, object]) -> list[dict[str, object]]:
     steps = job.get("steps")
     if not isinstance(steps, list):
         return []
-    return [step for step in steps if isinstance(step, dict)]
+    found: list[dict[str, object]] = []
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        inner = local_composite_steps(step.get("uses"))
+        found.extend([step] if inner is None else inner)
+    return found
 
 
 def may_cache_pnpm(step: dict[str, object]) -> bool:

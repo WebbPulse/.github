@@ -399,8 +399,8 @@ def test_playwright_job_runs_the_plain_command_without_shards() -> None:
         "${{ inputs.playwright-shards == 1 && steps.report-name.outputs.name || "
         "format('{0}-shard-{1}', steps.report-name.outputs.name, matrix.shard) }}"
     )
-    for tooling in ("Resolve the tooling ref", "Check out the shard tooling", "Move the shard tooling out of the workspace"):
-        assert step("playwright", tooling)["if"] == "inputs.playwright-shards != 1"
+    for tooling in ("Resolve the tooling ref", "Check out the CI tooling", "Move the shard tooling out of the workspace"):
+        assert "if" not in step("playwright", tooling)
 
 
 def test_playwright_shards_upload_their_blobs() -> None:
@@ -435,9 +435,10 @@ def test_all_checks_passed_waits_for_every_shard_job() -> None:
 @pytest.mark.parametrize("job", ["vitest-shards", "vitest-report", "playwright-report"])
 def test_new_jobs_set_up_like_the_main_job(job: str) -> None:
     """The shard and report jobs install the project exactly as the main job does."""
-    setup = steps("typescript-ci")[: names("typescript-ci").index("Install dependencies") + 1]
-    start = names(job).index("Check out the repository")
-    assert steps(job)[start : start + len(setup)] == setup
+    shared = ["Check out the repository", "Resolve the tooling ref", "Check out the CI tooling", "Set up Node.js and install dependencies"]
+    for name in shared:
+        assert step(job, name) == step("typescript-ci", name) or name == "Check out the CI tooling"
+    assert [name for name in names(job) if name in shared] == shared
 
 
 def test_repo_ci_runs_the_sharded_fixture() -> None:
