@@ -30,7 +30,9 @@ names live here. Every one of those values arrives from the calling repository a
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
   unhashed lockfiles, floating installs, undigested images and unlocked Terraform;
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every
-  repository's required `all-checks-passed` gate job; and
+  repository's required `all-checks-passed` gate job;
+  [`actions/verify-tag-on-main`](actions/verify-tag-on-main/action.yml), which fails a
+  library publish unless the tagged commit is already on `main`; and
   [`actions/standards`](actions/standards/action.yml), the code standards checker behind
   `standards.yml`. Run it over a local checkout with
   `python -I path/to/.github/actions/standards/run_local.py . --pin <ref>`; see
