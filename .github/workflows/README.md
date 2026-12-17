@@ -906,12 +906,34 @@ jobs:
 ## `lambda-domains-deploy.yml`
 
 The whole backend deploy for a repository whose backend ships as **one image per domain
-onto one Lambda function per domain**. It is the eight job pipeline three products were
-each carrying a private copy of, hoisted verbatim: resolve the environment, work out the
-affected domains, warm the base image cache, build the images, assemble the function image
-map, drop the functions that do not exist yet, point each function at its new image, and
-smoke test each one. Two opt in jobs then deploy the functions the plane apply on the same
-commit created; see [Functions the plane apply creates](#functions-the-plane-apply-creates).
+onto one Lambda function per domain**. It runs the pipeline three products were each
+carrying a private copy of: resolve the environment and the affected domains, warm the base
+image cache, build the images, assemble the function image map and drop the functions that
+do not exist yet, point each function at its new image, and smoke test each one. Two opt in
+jobs then deploy the functions the plane apply on the same commit created; see
+[Functions the plane apply creates](#functions-the-plane-apply-creates).
+
+### The serial chain
+
+Each job boundary costs a runner pickup, which measured 5 to 120 seconds per hop on the
+Standupless deploys while most jobs ran for under 30 seconds. The pipeline was eight serial
+jobs and, since 3.120.0 (PLAT-536), is five for a single domain change and six for more than
+one domain:
+
+| Before | After |
+| --- | --- |
+| `resolve-env`, `affected` | `resolve-env`: binds the environment, reads its variables, stamps the dependency layer and works out the affected domains |
+| `warm-base-image` | `warm-base-image`, only when more than one domain builds |
+| `build-images` | `build-images` |
+| `image-map`, `existing-functions` | `image-map`: collects the manifests, then probes which functions exist |
+| `deploy-images` | `deploy-images` |
+| `smoke-domains` | `smoke-domains` |
+
+The warm up exists so the matrix legs restore the base image instead of each pulling it.
+A single leg warms the same cache itself in `container-image.yml`, so a separate job in
+front of it only adds a hop. `smoke-domains` stays its own job because `deploy-images` is a
+call to `lambda-image-deploy.yml`, which a job cannot add steps to. The workflow outputs, the
+inputs and the permissions a caller grants are unchanged.
 
 **AWS calls retry adaptively.** The workflow sets `AWS_RETRY_MODE=adaptive` and `AWS_MAX_ATTEMPTS=10`, so Lambda control plane throttling (`TooManyRequestsException`) backs off client side instead of failing the job after the CLI default of 2 retries.
 
@@ -982,9 +1004,9 @@ function-name-template: myproduct-terraform-{env-slug}-{domain}
 env-slug-map-json: '{"production": "prod"}'
 ```
 
-Substitution happens in Python, in the `affected` and `image-map` jobs, because GitHub
+Substitution happens in Python, in the `resolve-env` and `image-map` jobs, because GitHub
 expressions have **no string replace function**; a `{domain}` template cannot be expanded
-in a `with:` block. The `affected` job therefore emits a matrix of `{domain, repository}`
+in a `with:` block. The `resolve-env` job therefore emits a matrix of `{domain, repository}`
 objects and each build leg reads `matrix.leg.repository`.
 
 ### Stream consumers
@@ -1053,7 +1075,7 @@ unresolvable base both yield every domain.
 
 ### Functions the plane apply creates
 
-A function that does not exist yet is dropped from the deploy by `existing-functions` and
+A function that does not exist yet is dropped from the deploy by the existence filter in `image-map` and
 reported in the `missing-function-image-map` output. On its own that is the whole story,
 which suits a product that only ever creates functions ahead of the code.
 
@@ -1137,7 +1159,7 @@ environment both skip the wait, so a caller that sets neither behaves as before.
 | `codeartifact-repository` | string | `""` | Required with `codeartifact-domain`. |
 | `codeartifact-domain-owner-variable` | string | `CODEARTIFACT_DOMAIN_OWNER` | Environment variable holding the owning account id. |
 | `additional-ecr-registries` | string | `""` | Further registry account ids, for a cross account base image. |
-| `warm-base-image` | boolean | `true` | Run the warm up once before the matrix fans out. |
+| `warm-base-image` | boolean | `true` | Run the warm up once before the matrix fans out. A single leg warms its own cache, so since 3.120.0 (PLAT-536) the job is skipped then. |
 | `skip-if-tag-exists` | boolean | `true` | Skip a build whose immutable tag already resolves. |
 | `publish-version` | boolean | `true` | Publish a Lambda version after each update. |
 | `run-smoke` | boolean | `true` | Invoke each deployed function with a synthetic `GET /health`. |
