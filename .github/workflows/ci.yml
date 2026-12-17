@@ -101,6 +101,7 @@ jobs:
       policy-checks: true
       policy-directory: tests/fixtures/terraform-policy/policies
       policy-exceptions: tests/fixtures/terraform-policy/exceptions.yaml
+      state-secrets: enforce
 
   terraform-policy-rules:
     name: The starter policies fail each rule and honour exceptions
@@ -132,6 +133,7 @@ jobs:
           set -euo pipefail
           conftest verify --no-color --policy policies/terraform
           conftest verify --no-color --policy policies/terraform-exceptions
+          conftest verify --no-color --policy policies/terraform-state-secrets --policy policies/terraform
 
       - name: Require a named failure for every starter rule
         run: |
@@ -157,6 +159,31 @@ jobs:
             --namespace terraform.policy_exceptions tests/fixtures/terraform-policy/exceptions.yaml
           conftest test --no-color --parser hcl2 --all-namespaces --policy policies/terraform \
             --data tests/fixtures/terraform-policy/exceptions.yaml tests/fixtures/terraform-policy/violations/main.tf
+
+      - name: Require state-secrets to fail every plain secret and pass every write-only form
+        env:
+          FIXTURES: tests/fixtures/terraform-state-secrets
+        run: |
+          set -euo pipefail
+          flags=(--no-color --parser hcl2 --namespace terraform.state_secrets
+            --policy policies/terraform-state-secrets --policy policies/terraform)
+          status=0
+          output="$(conftest test "${flags[@]}" "$FIXTURES/violations/main.tf")" || status=$?
+          echo "$output"
+          if [ "$status" -eq 0 ]; then
+            echo "::error::The state-secrets violations fixture passed."
+            exit 1
+          fi
+          while IFS= read -r resource; do
+            if ! grep -qF -- "- state-secrets: ${resource} " <<< "$output"; then
+              echo "::error::state-secrets did not report $resource on the violations fixture."
+              exit 1
+            fi
+          done < <(sed -n 's/^ *resource: //p' "$FIXTURES/exceptions.yaml")
+          conftest test "${flags[@]}" "$FIXTURES/passes/main.tf"
+          conftest test --no-color --parser yaml --policy policies/terraform-exceptions \
+            --namespace terraform.policy_exceptions "$FIXTURES/exceptions.yaml"
+          conftest test "${flags[@]}" --data "$FIXTURES/exceptions.yaml" "$FIXTURES/violations/main.tf"
 
   terraform-lint-rules:
     name: The tflint preset enforces ${{ matrix.rule }}

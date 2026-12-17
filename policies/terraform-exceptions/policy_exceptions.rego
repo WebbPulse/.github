@@ -2,7 +2,8 @@
 # description: >-
 #   Checks the caller's exceptions file itself: it holds a policy_exceptions
 #   list, and every entry names a rule, a resource address and the ticket that
-#   reviewed it. The workflow runs this package over that file alone.
+#   reviewed it. A state-secrets entry also gives the reason the secret may sit
+#   in state. The workflow runs this package over that file alone.
 package terraform.policy_exceptions
 
 import rego.v1
@@ -26,6 +27,15 @@ deny contains msg if {
 	some field in fields
 	not filled(entry, field)
 	msg := sprintf("policy_exceptions: entry %d needs a non-empty %s.", [index + 1, field])
+}
+
+# METADATA
+# description: A state-secrets entry without the reason its secret may sit in state.
+deny contains msg if {
+	some index, entry in input.policy_exceptions
+	entry.rule == "state-secrets"
+	not filled(entry, "reason")
+	msg := sprintf("policy_exceptions: entry %d is a state-secrets exception and needs a non-empty reason.", [index + 1])
 }
 
 # METADATA
