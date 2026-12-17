@@ -1564,6 +1564,98 @@ jobs:
 
 ---
 
+## `plane-apply-wait.yml`
+
+Since 3.113.0 (PLAT-526). Waits for one WebbPulse Terraform workspace's run on the
+commit to finish its apply, so the jobs that need it start after the apply rather than
+racing it.
+
+A merge that changes only a Lambda's Terraform configuration (memory, environment,
+layers) applies it to `$LATEST`, but `live` moves only when a deploy publishes a version.
+A product closes that gap in two steps. First, it adds its Terraform paths to the backend
+deploy workflow's `paths:`, so a Terraform-only merge starts a deploy at all. Second, it
+makes the deploy job need this wait, so `lambda-api-deploy.yml` publishes after the apply
+and its PLAT-276 drift check carries the new configuration to the aliases in the same run.
+Without the wait, the deploy can read `$LATEST` before the apply and republish the old
+configuration.
+
+The `wait` job reads the newest `<plane-check-name>` check run on `GITHUB_SHA`, published
+by the GitHub App whose slug is also `<plane-check-name>`, and then the newest
+`<plane-check-name>/<workspace>` one. The rules match the wait in
+`lambda-domains-deploy.yml`:
+
+- No aggregate check run yet means the plane has not reported, so it keeps waiting.
+- An aggregate but no workspace check run means the workspace did not run on this commit,
+  for example a code-only merge, so the wait succeeds at once.
+- An unfinished run, including an auto-apply run shown as "Planned, auto-applying", is
+  waited for.
+- `action_required` means the run is held for confirmation. Every workspace auto-applies,
+  so this fails with an error saying the workspace should be set to auto-apply, and the
+  jobs that need the wait do not start.
+- `success` or `neutral` (a discarded run) ends the wait.
+- Any other conclusion, an errored or cancelled apply, ends the wait with a warning that
+  the functions may not carry this commit's configuration, so the code still ships.
+- Past `wait-minutes` the wait fails and the jobs that need it do not start; re-run it
+  once the plane run finishes.
+
+It is a workflow of its own, not inputs on `lambda-api-deploy.yml`, so that every job keeps
+least privilege. The `wait` job declares `contents: read` and `checks: read`. GitHub
+validates a nested job's permissions against the caller's grant even when the job is
+skipped, so putting `checks: read` inside `lambda-api-deploy.yml` would fail every
+caller that does not grant it. Only callers that call this workflow grant `checks: read`.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `plane-check-name` | string | required | The plane's check run name and App slug, `webbpulse-terraform`. |
+| `workspace` | string | required | The workspace that applies the environment deployed next. |
+| `wait-minutes` | number | `30` | How long the wait may take before it fails. |
+| `poll-seconds` | number | `20` | Seconds between check run reads. |
+| `runner` | string | `ubuntu-24.04` | |
+
+### The caller
+
+Call it without an `if:`, and list it in the deploy job's `needs:`. The deploy then
+starts only once the wait succeeded, which it does at once on a commit the workspace did
+not run on, and never after a failed or cancelled wait. A caller that adds an `if:` to the
+wait must give the deploy
+`if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.plane-apply.result) }}`,
+or a skipped wait skips the deploy too.
+
+```yaml
+on:
+  push:
+    branches: [staging]
+    paths:
+      - backend/**
+      - terraform/**
+
+jobs:
+  plane-apply:
+    permissions:
+      contents: read
+      checks: read
+    uses: WebbPulse/.github/.github/workflows/plane-apply-wait.yml@v3
+    with:
+      plane-check-name: webbpulse-terraform
+      workspace: Example-staging
+
+  deploy:
+    needs: [zip, plane-apply]
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/lambda-api-deploy.yml@v3
+    with:
+      environment: staging
+      s3-bucket: ${{ needs.zip.outputs.s3-bucket }}
+      s3-key: ${{ needs.zip.outputs.s3-key }}
+      source-code-hash: ${{ needs.zip.outputs.source-code-hash }}
+```
+
+---
+
 ## `spa-deploy.yml`
 
 Builds the frontend, syncs to S3 in three passes, and invalidates CloudFront. An
