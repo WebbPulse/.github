@@ -4004,7 +4004,7 @@ jobs:
 ## `release-tag.yml`
 
 Cuts a library's `vX.Y.Z` tag and GitHub release as the **WebbPulse Release** GitHub App.
-Since 3.71.0 (PLAT-141); prerelease tags such as `v1.2.0-rc.1` since 3.106.0 (PLAT-519). A
+Since 3.71.0 (PLAT-141); prerelease tags such as `v1.2.0-rc.1` since 3.104.0 (PLAT-519). A
 library calls it on every push to `main`; it does nothing unless the pushed commit is a
 release commit.
 
