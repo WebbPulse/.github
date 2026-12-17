@@ -26,6 +26,7 @@ on:
         description: >-
           Also move the `vMAJOR` tag, such as `v3`, to the release commit as a new annotated
           tag. It only ever moves forward: a `vMAJOR` already at a newer commit is left alone.
+          A prerelease, such as `v1.2.0-rc.1`, never moves it.
         type: boolean
         required: false
         default: false
@@ -46,8 +47,15 @@ on:
         description: "One of `tagged`, `already-tagged`, `not-a-release`."
         value: ${{ jobs.tag.outputs.result || jobs.detect.outputs.result }}
       tag:
-        description: "The `vX.Y.Z` tag of the release commit, empty when it is not a release."
+        description: >-
+          The `vX.Y.Z` or `vX.Y.Z-PRERELEASE` tag of the release commit, empty when it is not a
+          release.
         value: ${{ jobs.detect.outputs.tag }}
+      prerelease:
+        description: >-
+          `true` when the tag carries a semver prerelease part, such as `v1.2.0-rc.1`, `false`
+          for a plain `vX.Y.Z`, empty when the commit is not a release.
+        value: ${{ jobs.detect.outputs.prerelease }}
 
 permissions:
   contents: read
@@ -66,6 +74,7 @@ jobs:
     outputs:
       result: ${{ steps.detect.outputs.result }}
       tag: ${{ steps.detect.outputs.tag }}
+      prerelease: ${{ steps.detect.outputs.prerelease }}
       repository-name: ${{ steps.detect.outputs.repository-name }}
     steps:
       - name: Check the run is on the default branch
@@ -105,15 +114,21 @@ jobs:
           SUBJECT=${MESSAGE%%$'\n'*}
           SUBJECT=${SUBJECT%$'\r'}
 
-          PATTERN=', release ([0-9]+\.[0-9]+\.[0-9]+)( \(#[0-9]+\))?$'
+          PATTERN=', release ([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)( \(#[0-9]+\))?$'
           if ! [[ "$SUBJECT" =~ $PATTERN ]]; then
-            echo "'${SUBJECT}' does not end in ', release X.Y.Z', so ${SHA} is not a release."
+            echo "'${SUBJECT}' does not end in ', release X.Y.Z' or ', release X.Y.Z-PRERELEASE', so ${SHA} is not a release."
             echo "${SHA} is not a release commit; nothing was tagged." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
             echo "result=not-a-release" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           TAG="v${BASH_REMATCH[1]}"
+          if [ -n "${BASH_REMATCH[2]}" ]; then
+            PRERELEASE=true
+          else
+            PRERELEASE=false
+          fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
 
           peel() {
             local type=$1 target=$2 depth=0
@@ -228,9 +243,15 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           SHA: ${{ github.sha }}
           TAG: ${{ needs.detect.outputs.tag }}
+          PRERELEASE: ${{ needs.detect.outputs.prerelease }}
         run: |
           set -euo pipefail
 
+          if [ "$PRERELEASE" = "true" ]; then
+            echo "${TAG} is a prerelease, so the major tag is left where it is."
+            echo "moved=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           MAJOR="${TAG%%.*}"
           peel() {
             local type=$1 target=$2 depth=0
@@ -290,6 +311,7 @@ jobs:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           REPOSITORY: ${{ github.repository }}
           TAG: ${{ needs.detect.outputs.tag }}
+          PRERELEASE: ${{ needs.detect.outputs.prerelease }}
         run: |
           set -euo pipefail
 
@@ -298,7 +320,11 @@ jobs:
             echo "created=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          gh release create "$TAG" --repo "$REPOSITORY" --verify-tag --title "$TAG" --generate-notes
+          FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease --latest=false)
+          fi
+          gh release create "$TAG" --repo "$REPOSITORY" --verify-tag --title "$TAG" --generate-notes "${FLAGS[@]}"
           echo "created=true" >> "$GITHUB_OUTPUT"
 
       - name: Summarise the release

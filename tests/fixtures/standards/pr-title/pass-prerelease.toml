@@ -1,0 +1,5 @@
+description = "A KEY-N title may end in a semver prerelease release suffix."
+expect = []
+
+[event]
+title = "TF-300: Publish the provider prerelease, release 0.2.0-rc.8"
