@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -168,11 +168,13 @@ class Gate:
         process: The finished bash process.
         outputs: The step outputs it wrote.
         calls: The API paths it requested, in order.
+        sleeps: The seconds of every sleep it took, in order.
     """
 
     process: subprocess.CompletedProcess[str]
     outputs: dict[str, str]
     calls: list[str]
+    sleeps: list[int] = field(default_factory=list)
 
     @property
     def log(self) -> str:
@@ -213,8 +215,10 @@ def run_gate(
         wrapper = tools / name
         wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
         wrapper.chmod(0o755)
+    sleep_log = tmp_path / "sleeps"
+    sleep_log.write_text("", encoding="utf-8")
     sleeper = tools / "sleep"
-    sleeper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    sleeper.write_text(f'#!/bin/sh\necho "$1" >> "{sleep_log}"\nexit 0\n', encoding="utf-8")
     sleeper.chmod(0o755)
     for binary in ("jq", "bash", "cat", "grep", "sed", "seq", "tr"):
         found = shutil.which(binary)
@@ -251,6 +255,7 @@ def run_gate(
         "THIS_RUN_ID": "",
         "THIS_RUN_ATTEMPT": "",
         "DEPLOY_WORKFLOWS": NAMES,
+        "NEWEST_COMMIT_ONLY": "false",
         "PRODUCTION_BRANCH": "main",
         "INPUT_ENVIRONMENT": "",
         "INPUT_SHA": "",
@@ -275,7 +280,8 @@ def run_gate(
     )
     outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
     state = json.loads(state_path.read_text(encoding="utf-8"))
-    return Gate(process=process, outputs=outputs, calls=list(state["calls"]))
+    sleeps = [int(line) for line in sleep_log.read_text(encoding="utf-8").split()]
+    return Gate(process=process, outputs=outputs, calls=list(state["calls"]), sleeps=sleeps)
 
 
 ON_COMMIT = f"repos/WebbPulse/Example/actions/runs?head_sha={SHA}"
@@ -789,6 +795,248 @@ def test_gate_publishes_the_failed_deploy_on_the_deployed_commit() -> None:
     script = step["with"]["script"]
     assert 'conclusion: "failure"' in script
     assert "head_sha: process.env.TARGET_SHA" in script
+
+
+HEAD_OF_STAGING = "e" * 40
+BRANCH_HEAD = "repos/WebbPulse/Example/branches/staging"
+TO_NEWER = f"repos/WebbPulse/Example/compare/{SHA}...{HEAD_OF_STAGING}"
+
+
+def on_branch(  # noqa: PLR0913
+    name: str,
+    conclusion: str | None,
+    *,
+    run_id: int,
+    sha: str = SHA,
+    created: str = "2026-12-09T10:00:00Z",
+    finished: str = "2026-12-09T10:10:00Z",
+    attempt: int = 1,
+) -> dict[str, object]:
+    """Build a deploy run as the branch's runs listing returns it.
+
+    Args:
+        name: The deploy workflow's name.
+        conclusion: The run's conclusion, or None while it is still running.
+        run_id: The run's id.
+        sha: The commit the run deploys.
+        created: The run's created_at timestamp.
+        finished: The run's updated_at timestamp.
+        attempt: The run's attempt number.
+
+    Returns:
+        The run mapping.
+    """
+    return deployed(name, conclusion, run_id=run_id, finished=finished, attempt=attempt) | {
+        "head_sha": sha,
+        "created_at": created,
+    }
+
+
+def moved_to(head: str) -> dict[str, list[object]]:
+    """Serve the staging branch head, and a compare that puts it ahead of the verified commit.
+
+    Args:
+        head: The branch head's sha.
+
+    Returns:
+        Fixture entries for the branch and compare reads.
+    """
+    return {BRANCH_HEAD: [{"commit": {"sha": head}}], TO_NEWER: [{"status": "ahead"}]}
+
+
+def run_newest_deploy_gate(
+    tmp_path: Path,
+    fixture: dict[str, list[object]],
+    *,
+    run_id: int,
+    branch: str = "staging",
+) -> Gate:
+    """Run the gate for a deploy-triggered event with newest-commit-only set.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: API path prefixes mapped to the responses served in turn.
+        run_id: The triggering deploy run's id.
+        branch: The deployed branch.
+
+    Returns:
+        The finished gate.
+    """
+    return run_gate(
+        tmp_path,
+        fixture,
+        EVENT_NAME="workflow_run",
+        HEAD_SHA=SHA,
+        HEAD_BRANCH=branch,
+        THIS_RUN_ID=str(run_id),
+        THIS_RUN_ATTEMPT="1",
+        FALLBACK_BRANCH="main",
+        GITHUB_SHA=OTHER_SHA,
+        NEWEST_COMMIT_ONLY="true",
+    )
+
+
+def test_newest_the_deploy_that_finished_last_verifies_the_moved_branch_head(tmp_path: Path) -> None:
+    """A superseded commit's deploy that finished last runs the suite on the branch head, without waiting."""
+    backend = on_branch("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:20:00Z")
+    frontend = on_branch("Frontend Deploy", "success", run_id=2, sha=HEAD_OF_STAGING, finished="2026-12-09T10:10:00Z")
+    gate = run_newest_deploy_gate(tmp_path, {**moved_to(HEAD_OF_STAGING), ON_BRANCH: [runs(frontend, backend)]}, run_id=1)
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs == {"run": "true", "sha": HEAD_OF_STAGING, "environment": "staging", "read-only": "false", "failed": ""}
+    assert gate.sleeps == []
+    assert not any(call.startswith(ON_COMMIT) for call in gate.calls)
+
+
+def test_newest_yields_at_once_while_any_deploy_runs_on_the_branch(tmp_path: Path) -> None:
+    """A deploy still running anywhere on the branch triggers the run that decides, so no runner waits for it."""
+    backend = on_branch("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:20:00Z")
+    frontend = on_branch("Frontend Deploy", None, run_id=2, sha=HEAD_OF_STAGING)
+    gate = run_newest_deploy_gate(tmp_path, {**moved_to(HEAD_OF_STAGING), ON_BRANCH: [runs(frontend, backend)]}, run_id=1)
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == ""
+    assert gate.sleeps == []
+    assert "Frontend Deploy run 2 on eeeeeee is still deploying" in gate.log
+
+
+def test_newest_a_deploy_that_finished_earlier_yields(tmp_path: Path) -> None:
+    """Only the e2e run of the deploy that finished last runs the suite, so a burst runs it once."""
+    backend = on_branch("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:20:00Z")
+    frontend = on_branch("Frontend Deploy", "success", run_id=2, sha=HEAD_OF_STAGING, finished="2026-12-09T10:10:00Z")
+    gate = run_newest_deploy_gate(tmp_path, {**moved_to(HEAD_OF_STAGING), ON_BRANCH: [runs(frontend, backend)]}, run_id=2)
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == ""
+    assert gate.sleeps == []
+
+
+def test_newest_a_failed_latest_deploy_fails_the_branch_head(tmp_path: Path) -> None:
+    """The head fails when the latest run of a listed deploy did not succeed, whichever commit it deployed."""
+    backend = on_branch("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:05:00Z")
+    frontend = on_branch("Frontend Deploy", "failure", run_id=2, sha=HEAD_OF_STAGING, finished="2026-12-09T10:20:00Z")
+    gate = run_newest_deploy_gate(tmp_path, {**moved_to(HEAD_OF_STAGING), ON_BRANCH: [runs(frontend, backend)]}, run_id=2)
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["sha"] == HEAD_OF_STAGING
+    assert gate.outputs["failed"] == "Frontend Deploy run 2 attempt 1 on eeeeeee concluded failure"
+
+
+def test_newest_a_failure_a_later_run_of_the_same_deploy_replaced_passes(tmp_path: Path) -> None:
+    """Only each deploy's latest run says what the environment holds."""
+    failed = on_branch("Frontend Deploy", "cancelled", run_id=2, created="2026-12-09T10:00:00Z", finished="2026-12-09T10:02:00Z")
+    replaced = on_branch(
+        "Frontend Deploy", "success", run_id=3, sha=HEAD_OF_STAGING, created="2026-12-09T10:01:00Z", finished="2026-12-09T10:15:00Z"
+    )
+    gate = run_newest_deploy_gate(tmp_path, {**moved_to(HEAD_OF_STAGING), ON_BRANCH: [runs(replaced, failed)]}, run_id=3)
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["sha"] == HEAD_OF_STAGING
+    assert gate.outputs["failed"] == ""
+
+
+def test_newest_an_unmoved_branch_verifies_the_deployed_commit(tmp_path: Path) -> None:
+    """When the deployed commit is still the head, it is the one verified, with no compare call."""
+    backend = on_branch("Deploy Backend", "success", run_id=1)
+    gate = run_newest_deploy_gate(tmp_path, {BRANCH_HEAD: [{"commit": {"sha": SHA}}], ON_BRANCH: [runs(backend)]}, run_id=1)
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["sha"] == SHA
+    assert not any("/compare/" in call for call in gate.calls)
+
+
+def test_newest_leaves_production_on_its_per_commit_gate(tmp_path: Path) -> None:
+    """Production keeps verifying every commit, so the branch head is never read for it."""
+    backend = deployed("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:20:00Z")
+    gate = run_newest_deploy_gate(tmp_path, {ON_COMMIT: [runs(backend)]}, run_id=1, branch="main")
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["environment"] == "production"
+    assert not any(call.startswith("repos/WebbPulse/Example/branches/") for call in gate.calls)
+
+
+def test_newest_falls_back_to_the_per_commit_gate_when_the_branch_runs_are_refused(tmp_path: Path) -> None:
+    """A refused branch listing degrades to the old wait on the deployed commit instead of skipping the check."""
+    backend = deployed("Deploy Backend", "success", run_id=1, finished="2026-12-09T10:20:00Z")
+    gate = run_newest_deploy_gate(tmp_path, {BRANCH_HEAD: [{"commit": {"sha": SHA}}], ON_COMMIT: [runs(backend)]}, run_id=1)
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["sha"] == SHA
+    assert "::warning::GitHub did not list the deploy runs on staging" in gate.log
+
+
+def test_newest_push_of_a_superseded_commit_yields_at_once(tmp_path: Path) -> None:
+    """A push run whose commit is no longer the head publishes nothing, because the head's runs decide."""
+    gate = run_gate(tmp_path, moved_to(HEAD_OF_STAGING), NEWEST_COMMIT_ONLY="true")
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == ""
+    assert gate.sleeps == []
+    assert not any(call.startswith(COMPARE) for call in gate.calls)
+
+
+def test_newest_push_yields_to_a_deploy_of_an_earlier_commit(tmp_path: Path) -> None:
+    """A push that deploys nothing does not wait out an earlier deploy; that deploy's e2e run verifies the head."""
+    running = on_branch("Deploy Backend", None, run_id=7, sha=OTHER_SHA)
+    gate = run_gate(
+        tmp_path,
+        {BRANCH_HEAD: [{"commit": {"sha": SHA}}], ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(running)]},
+        NEWEST_COMMIT_ONLY="true",
+    )
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == ""
+    assert sum(gate.sleeps) < 120
+
+
+def test_newest_push_waits_under_two_minutes_for_an_expected_deploy(tmp_path: Path) -> None:
+    """An expected deploy that never starts is looked for once, so the push run owns its check within two minutes."""
+    gate = run_gate(
+        tmp_path,
+        {BRANCH_HEAD: [{"commit": {"sha": SHA}}], ON_COMMIT: [runs()], COMPARE: [compare("backend/app.py")], ON_BRANCH: [runs()]},
+        NEWEST_COMMIT_ONLY="true",
+    )
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["sha"] == SHA
+    assert gate.sleeps == [100]
+
+
+def test_newest_push_fails_when_the_latest_deploy_on_the_branch_failed(tmp_path: Path) -> None:
+    """A commit that deploys nothing inherits the environment, so a failed latest deploy fails it."""
+    failed = on_branch("Deploy Backend", "failure", run_id=7, sha=OTHER_SHA)
+    gate = run_gate(
+        tmp_path,
+        {BRANCH_HEAD: [{"commit": {"sha": SHA}}], ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(failed)]},
+        NEWEST_COMMIT_ONLY="true",
+    )
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["sha"] == SHA
+    assert gate.outputs["failed"] == "Deploy Backend run 7 attempt 1 on aaaaaaa concluded failure"
+
+
+def test_newest_waits_fit_inside_two_minutes() -> None:
+    """No newest-commit-only path sleeps two minutes or more waiting for a deploy."""
+    env = decide_step()["env"]
+    assert isinstance(env, dict)
+    assert env["NEWEST_COMMIT_ONLY"] == "${{ inputs.newest-commit-only }}"
+    assert max(int(env["NEWEST_START_SECONDS"]), int(env["GRACE_SECONDS"])) < 120
+
+
+def test_newest_suite_jobs_queue_one_behind_the_running_one() -> None:
+    """Suite jobs share one group per caller and staging, never cancelling a running suite."""
+    concurrency = suite_job()["concurrency"]
+    assert isinstance(concurrency, dict)
+    assert concurrency["cancel-in-progress"] is False
+    group = str(concurrency["group"])
+    assert "inputs.newest-commit-only && needs.gate.outputs.environment == 'staging'" in group
+    assert "format('e2e-suite-{0}-{1}', github.workflow, needs.gate.outputs.environment)" in group
+    assert "format('e2e-suite-{0}-{1}', github.run_id, github.run_attempt)" in group
+
+
+def test_template_verifies_only_the_newest_staging_commit() -> None:
+    """The product template opts in, and the input is declared as an off-by-default boolean."""
+    jobs = load_template()["jobs"]
+    assert isinstance(jobs, dict)
+    inputs = jobs["e2e"]["with"]
+    assert isinstance(inputs, dict)
+    assert inputs["newest-commit-only"] is True
+    triggers = load_workflow()[True]
+    assert isinstance(triggers, dict)
+    declared = triggers["workflow_call"]["inputs"]["newest-commit-only"]
+    assert declared["type"] == "boolean"
+    assert declared["default"] is False
 
 
 def suite_job() -> dict[str, object]:
