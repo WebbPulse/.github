@@ -71,7 +71,7 @@ jobs:
     if: ${{ needs.prepare.outputs.merge-matrix != '[]' && needs.prepare.outputs.merge-matrix != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: ${{ needs.prepare.outputs.mode == 'live' && 'release' || '' }}
+    environment: ${{ matrix.mode == 'live' && 'release' || '' }}
     strategy:
       fail-fast: false
       max-parallel: 1
@@ -92,7 +92,7 @@ jobs:
 
       - name: Mint the release App token
         id: token
-        if: needs.prepare.outputs.mode == 'live'
+        if: matrix.mode == 'live'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
@@ -107,7 +107,7 @@ jobs:
       - name: Judge and merge the open release
         env:
           GH_TOKEN: ${{ steps.token.outputs.token || github.token }}
-          MODE: ${{ needs.prepare.outputs.mode }}
+          MODE: ${{ matrix.mode }}
           REPOSITORY: ${{ matrix.repository }}
         run: |
           set -euo pipefail

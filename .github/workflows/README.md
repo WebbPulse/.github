@@ -3921,7 +3921,7 @@ cron has no time zone). Since 3.79.0 (PLAT-505); it was 15:23 UTC daily.
 
 | Job | What it does |
 | --- | --- |
-| `prepare` | Resolves the mode and lists the repositories whose `repos.json` entry sets `auto_merge`. No API call. |
+| `prepare` | Resolves the mode and lists the repositories whose `repos.json` entry sets `auto_merge`, each with its own mode: `live` only when the run is live and the entry is `true`. No API call. |
 | `merge` | One job per opted-in repository, one at a time: judges its open `release/*` pull request and merges it when every gate holds. Since 3.79.0 (PLAT-505). |
 | `plan` | Judges every repository and picks the commit to promote. Runs after `merge` even when a merge job failed, so a merged release is not cut again. |
 | `release` | Hands each due promotion to [`release-branch.yml`](#release-branchyml). |
@@ -3973,27 +3973,37 @@ reasons. At most two repositories release at a time.
 ### Merging
 
 Since 3.79.0 (PLAT-505). A repository opts in with `"auto_merge": true` in `repos.json`;
-the default is `false`. Since 3.95.0 (PLAT-504) no repository opts in: WebbPulse-Portfolio
-is the pilot (PLAT-506) and opts back in once the PLAT lead approves its first live merge.
-For an opted-in repository's open
-`release/*` pull request, the `merge` job:
+the default is `false`. Since 3.97.0 (PLAT-505) `"auto_merge": "dry-run"` opts a
+repository in as a dry run: its `merge` job runs every night with no App token, judges
+every gate, reports what it would merge and writes nothing, whatever the run's mode.
+WebbPulse-Portfolio, the pilot (PLAT-506), is `"dry-run"` until the PLAT lead approves its
+first live merge; no repository is `true`. For an opted-in repository's open `release/*`
+pull request, the `merge` job:
 
-1. Sets a pending `release-freeze` commit status on the `staging` head, so nobody merges
+1. Honours a release freeze. A `release-freeze` commit status in `failure` or `error` on
+   the `staging` head or the release head holds the release, and the job then writes no
+   status of its own. To freeze by hand, post a `release-freeze` status with
+   `state=failure` and a description saying why to the `staging` head, and post `success`
+   to lift it. A `pending` one is only ever this job's own, left by a run that died, and
+   is taken over.
+2. Sets a pending `release-freeze` commit status on the `staging` head, so nobody merges
    to staging while the release is validated, and sets it to `success` when the job ends,
-   whatever the result.
-2. Judges four gates:
+   whatever the result, unless someone set it to `failure` meanwhile.
+3. Judges the gates:
 
    | Gate | Passes when |
    | --- | --- |
+   | `release-freeze` | No freeze is set, as in step 1. Since 3.97.0. |
    | `checks` | `all-checks-passed` and `e2e (staging)` passed on the pull request head. |
-   | `merge-state` | GitHub's `mergeable_state` is not `blocked`, `dirty` or `unknown`. A BLOCKED release is never merged around. |
+   | `known-good` | The head is on `staging`, and the plane's apply of the `staging_workspace` on it did not fail, as in [What it promotes](#what-it-promotes). A release pull request opened by hand at another commit is held. Since 3.97.0. |
+   | `merge-state` | GitHub's `mergeable_state` is `clean`. Since 3.97.0 every other state holds the release: `blocked`, `dirty`, `unknown`, `unstable`, `behind`, `draft` and `has_hooks`. A BLOCKED release is never merged around. |
    | `production-plan` | The plane's `webbpulse-terraform` check passed on the head (PLAT-365), and the `webbpulse-terraform/<production_workspace>` plan, when one ran, destroys nothing. Terraform counts a replace as a destroy, so a replace needs the label too. A pull request in the batch carrying `allow-destroy` lets a destroy through. |
    | `workflow-changes` | The release diff (`main...<promoted sha>`) touches nothing under `.github/workflows/`. SEC-30 keeps Workflows off the release App, so a release that changes a workflow is left open with the comment "contains workflow changes; needs an orchestrator merge". A diff of 300 or more files, more than the compare API lists, is left open the same way. |
 
-3. When every gate holds, merges with `gh pr merge --merge --match-head-commit <sha>`:
+4. When every gate holds, merges with `gh pr merge --merge --match-head-commit <sha>`:
    a merge commit, never a squash, never deleting the branch, and refused if the head
    moved after the gates were judged.
-4. After the merge, asserts that the merge commit's parents are `main`'s old head and the
+5. After the merge, asserts that the merge commit's parents are `main`'s old head and the
    released commit, and that `staging` still carries that commit, so `main` gained
    nothing `staging` lacks but the merge commit itself. A failure fails the job. It then
    prints that the owning orchestrator must verify the `main` rule suite for the merge
@@ -4019,6 +4029,7 @@ key is not in its own team.
 | Trigger | Mode |
 | --- | --- |
 | `workflow_dispatch`, `dry-run` on (the default) | Dry run: the job summaries list each repository's outcome, what would be merged and the pull requests that would open. Nothing is written. |
+| any, for a repository whose `auto_merge` is `"dry-run"` | Its `merge` job is a dry run, with no App token, even in a live run. Since 3.97.0. |
 | `workflow_dispatch`, `dry-run` off | Live. Fails at once when `RELEASE_APP_CLIENT_ID` is not set. |
 | `schedule` | Live once `RELEASE_APP_CLIENT_ID` is set on this repository, a dry run until then. |
 

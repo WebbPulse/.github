@@ -11,14 +11,17 @@ auto-release.yml, which hands it to release-branch.yml, with a pull request body
 lists the promoted commit, the pull requests and tickets it carries and the commits left
 behind.
 
-The merger (`--stage merge`) runs for each repository whose config sets `auto_merge`. It
-puts a pending `release-freeze` status on the staging head, judges the open release pull
-request's gates (both checks green on the head, a merge state that is not blocked, and a
-production plan with no destroy or replace unless a pull request in the batch carries
-`allow-destroy`), and merges it as a merge commit when every gate holds. After a merge it
-asserts the rule suite for the merge commit passed with no bypass and that `main` gained
-nothing but the merge commit. A failing gate is commented on the pull request, which stays
-open. The freeze lifts when the stage ends.
+The merger (`--stage merge`) runs for each repository whose config sets `auto_merge` to
+`true` (live) or `"dry-run"` (judged and reported, never written). It honours a
+`release-freeze` status someone set to failure on the staging head or the release head,
+then puts its own pending `release-freeze` status on the staging head and judges the open
+release pull request's gates: both checks green on the head, the head still a last known
+good staging commit, a CLEAN merge state, a production plan with no destroy or replace
+unless a pull request in the batch carries `allow-destroy`, and no workflow changes. It
+merges as a merge commit when every gate holds. After a merge it asserts that `main` gained
+nothing but the merge commit, and hands the rule suite check to the owning orchestrator,
+since the release App holds no Administration permission. A failing gate is commented on
+the pull request, which stays open. Its own freeze lifts when the stage ends.
 
 `--stage prepare` resolves the mode and lists the opted-in repositories for the merge
 matrix without calling the API.
@@ -49,6 +52,7 @@ CHECK_APP = "github-actions"
 PLANE_APP = "webbpulse-terraform"
 PLANE_CHECK = "webbpulse-terraform"
 FREEZE_CONTEXT = "release-freeze"
+FROZEN_STATES = frozenset({"failure", "error"})
 ALLOW_DESTROY_LABEL = "allow-destroy"
 GATE_MARKER = "<!-- auto-release-gates -->"
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -74,6 +78,7 @@ Outcome = Literal[
 ]
 MergeOutcome = Literal["no-release", "merged", "would-merge", "held", "error"]
 Mode = Literal["dry-run", "live"]
+AutoMerge = Literal["off", "dry-run", "live"]
 Stage = Literal["prepare", "plan", "merge"]
 StatusState = Literal["pending", "success", "error"]
 
@@ -380,7 +385,7 @@ class Target(TypedDict):
         repository: The repository as owner/name.
         team: The Standupless team key that owns it.
         tracking_issue: The standing release-tracking issue key, such as STUP-960.
-        auto_merge: Whether the merger may merge its release pull requests.
+        auto_merge: `off`, `dry-run` (judged and reported, never written) or `live`.
         staging_workspace: The plane workspace whose apply a good commit needs, if any.
         production_workspace: The plane workspace whose plan gates the merge, if any.
     """
@@ -388,7 +393,7 @@ class Target(TypedDict):
     repository: str
     team: str
     tracking_issue: str
-    auto_merge: bool
+    auto_merge: AutoMerge
     staging_workspace: str | None
     production_workspace: str | None
 
@@ -417,10 +422,12 @@ class MergeEntry(TypedDict):
     Attributes:
         repository: The repository as owner/name.
         name: The repository name alone, for scoping the App token.
+        mode: `live` only when both the run and the repository are live.
     """
 
     repository: str
     name: str
+    mode: Mode
 
 
 @dataclass(frozen=True)
@@ -606,18 +613,38 @@ def _target(entry: object, path: Path) -> Target:
     if match is None or match.group(1) != team:
         message = f"{path}: {repository} tracking_issue {issue!r} must be a {team}-N key."
         raise ConfigError(message)
-    auto_merge = fields.get("auto_merge", False)
-    if not isinstance(auto_merge, bool):
-        message = f"{path}: {repository} auto_merge must be true or false."
-        raise ConfigError(message)
     return Target(
         repository=repository,
         team=team,
         tracking_issue=issue,
-        auto_merge=auto_merge,
+        auto_merge=_auto_merge(fields.get("auto_merge", False), repository, path),
         staging_workspace=_workspace(fields, "staging_workspace", repository, path),
         production_workspace=_workspace(fields, "production_workspace", repository, path),
     )
+
+
+def _auto_merge(value: object, repository: str, path: Path) -> AutoMerge:
+    """Validate the auto_merge field.
+
+    Args:
+        value: The decoded field; absent is False.
+        repository: The entry's repository, for error messages.
+        path: The config file, for error messages.
+
+    Returns:
+        `live` for true, `off` for false, `dry-run` for "dry-run".
+
+    Raises:
+        ConfigError: When the field is anything else.
+    """
+    if value is True:
+        return "live"
+    if value is False:
+        return "off"
+    if value == "dry-run":
+        return "dry-run"
+    message = f'{path}: {repository} auto_merge must be true, false or "dry-run".'
+    raise ConfigError(message)
 
 
 def select_targets(targets: list[Target], only: str) -> list[Target]:
@@ -1189,19 +1216,37 @@ def matrix(decisions: list[Decision]) -> list[MatrixEntry]:
     ]
 
 
-def merge_matrix(targets: list[Target]) -> list[MergeEntry]:
+def merge_mode(run_mode: Mode, auto_merge: AutoMerge) -> Mode:
+    """Combine the run's mode with a repository's opt-in.
+
+    Args:
+        run_mode: The run's mode.
+        auto_merge: The repository's auto_merge setting.
+
+    Returns:
+        `live` only when both are live; otherwise `dry-run`.
+    """
+    return "live" if run_mode == "live" and auto_merge == "live" else "dry-run"
+
+
+def merge_matrix(targets: list[Target], run_mode: Mode) -> list[MergeEntry]:
     """List the opted-in repositories for the merge stage.
 
     Args:
         targets: The selected repositories.
+        run_mode: The run's mode.
 
     Returns:
-        One entry per repository whose config sets auto_merge.
+        One entry per repository whose config sets auto_merge to true or "dry-run".
     """
     return [
-        MergeEntry(repository=target["repository"], name=target["repository"].split("/", 1)[1])
+        MergeEntry(
+            repository=target["repository"],
+            name=target["repository"].split("/", 1)[1],
+            mode=merge_mode(run_mode, target["auto_merge"]),
+        )
         for target in targets
-        if target["auto_merge"]
+        if target["auto_merge"] != "off"
     ]
 
 
@@ -1259,8 +1304,19 @@ def checks_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
     return Gate("checks", passed=True, detail=f"`{ALL_CHECKS}` and `{E2E_CHECK}` passed.")
 
 
+MERGE_STATE_HOLDS = {
+    "blocked": "GitHub reports it BLOCKED: a ruleset requirement is not met.",
+    "dirty": "It conflicts with main.",
+    "unknown": "GitHub has not computed its merge state yet.",
+    "unstable": "A check on the head is failing or pending (UNSTABLE).",
+    "behind": "Its head is behind main (BEHIND).",
+    "draft": "It is a draft.",
+    "has_hooks": "GitHub reports HAS_HOOKS, not CLEAN.",
+}
+
+
 def merge_state_gate(pull: dict[str, object]) -> Gate:
-    """Require a merge state GitHub would allow.
+    """Require GitHub's merge state to be CLEAN, the only state merged without a person.
 
     Args:
         pull: The pull request as the single pull request API returns it.
@@ -1269,19 +1325,94 @@ def merge_state_gate(pull: dict[str, object]) -> Gate:
         The gate.
     """
     state = str(pull.get("mergeable_state") or "unknown")
-    if state == "blocked":
+    if state == "clean":
+        return Gate("merge-state", passed=True, detail="The merge state is CLEAN.")
+    detail = MERGE_STATE_HOLDS.get(state, f"The merge state is {state.upper()}, not CLEAN.")
+    return Gate("merge-state", passed=False, detail=detail)
+
+
+def known_good_gate(
+    api: GitHub, target: Target, head_sha: str, applies: ApplyLookup
+) -> Gate:
+    """Require the release head to still be a last known good staging commit.
+
+    The planner only cuts a release at a last known good commit, but a release pull
+    request can also be opened by hand. This re-checks the parts the checks gate does
+    not: the head is on staging, and the plane's apply of the staging workspace on it did
+    not fail.
+
+    Args:
+        api: The GitHub client.
+        target: The repository.
+        head_sha: The release head.
+        applies: Where the staging apply is read.
+
+    Returns:
+        The gate.
+    """
+    repository = target["repository"]
+    relation = _as_dict(
+        api.get(f"repos/{repository}/compare/{STAGING_BRANCH}...{head_sha}"), "compare"
+    ).get("status")
+    if relation not in {"behind", "identical"}:
         return Gate(
-            "merge-state",
+            "known-good",
             passed=False,
-            detail="GitHub reports it BLOCKED: a ruleset requirement is not met.",
+            detail=f"The head is not on {STAGING_BRANCH} (compare status {relation!r}).",
         )
-    if state == "dirty":
-        return Gate("merge-state", passed=False, detail="It conflicts with main.")
-    if state == "unknown":
-        return Gate(
-            "merge-state", passed=False, detail="GitHub has not computed its merge state yet."
-        )
-    return Gate("merge-state", passed=True, detail=f"The merge state is {state}.")
+    workspace = target["staging_workspace"]
+    if workspace is not None:
+        problem = applies.staging_apply_problem(repository, workspace, head_sha)
+        if problem is not None:
+            return Gate("known-good", passed=False, detail=f"The head is not good: {problem}.")
+    return Gate(
+        "known-good", passed=True, detail=f"The head is a known good {STAGING_BRANCH} commit."
+    )
+
+
+def freeze_state(api: GitHub, repository: str, sha: str) -> tuple[str, str] | None:
+    """Read the newest release-freeze commit status on a commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The commit.
+
+    Returns:
+        The status state and description, or None when the commit has none.
+    """
+    combined = _as_dict(api.get(f"repos/{repository}/commits/{sha}/status"), "status")
+    for status in _as_list(combined.get("statuses", []), "statuses"):
+        if status.get("context") == FREEZE_CONTEXT:
+            return str(status.get("state")), str(status.get("description") or "")
+    return None
+
+
+def release_freeze_gate(api: GitHub, repository: str, shas: dict[str, str]) -> Gate:
+    """Honour a release freeze someone set on the staging head or the release head.
+
+    A `release-freeze` status in `failure` or `error` freezes releases. The merger only
+    ever sets `pending` and `success`, so a `pending` left by a run that died is not a
+    freeze; this run takes it over.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        shas: Label mapped to commit, such as `staging head` to its sha.
+
+    Returns:
+        The gate.
+    """
+    for label, sha in shas.items():
+        found = freeze_state(api, repository, sha)
+        if found is not None and found[0] in FROZEN_STATES:
+            reason = f": {found[1]}" if found[1] else ""
+            return Gate(
+                "release-freeze",
+                passed=False,
+                detail=f"`{FREEZE_CONTEXT}` is {found[0]} on the {label}{reason}.",
+            )
+    return Gate("release-freeze", passed=True, detail="No release freeze is set.")
 
 
 def batch_pulls(api: GitHub, repository: str, head_sha: str) -> list[int]:
@@ -1476,6 +1607,20 @@ def set_freeze(
     api.post(f"repos/{repository}/statuses/{sha}", body)
 
 
+def lift_freeze(api: GitHubWriter, repository: str, sha: str) -> None:
+    """Lift this run's release-freeze, unless someone froze releases meanwhile.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The staging head this run froze.
+    """
+    found = freeze_state(api, repository, sha)
+    if found is not None and found[0] in FROZEN_STATES:
+        return
+    set_freeze(api, repository, sha, "success", "Release validation finished.")
+
+
 def _run_url() -> str:
     """Build this workflow run's URL from the Actions environment.
 
@@ -1610,21 +1755,26 @@ def merge_repository(
     target: Target,
     mode: Mode,
     merger: Merger,
+    applies: ApplyLookup | None = None,
 ) -> MergeReport:
     """Judge and, when every gate holds, merge one repository's open release.
 
     Args:
         api: The GitHub client; in live mode it holds the release App token.
         target: The repository.
-        mode: Dry run judges and writes nothing; live freezes, comments and merges.
+        mode: Dry run judges and writes nothing; live freezes, comments and merges. A
+            repository whose auto_merge is `dry-run` is always judged as a dry run.
         merger: How the merge is made.
+        applies: Where the staging apply is read; None reads the plane's check runs.
 
     Returns:
         The report.
 
     Raises:
-        ReleaseInvariantError: When a merged release bypassed a ruleset or diverged main.
+        ReleaseInvariantError: When a merged release is not a merge commit of the
+            released staging commit, or main diverged from staging.
     """
+    mode = merge_mode(mode, target["auto_merge"])
     repository = target["repository"]
     pulls = [
         pull
@@ -1644,11 +1794,22 @@ def merge_repository(
         )
     )
     live = mode == "live"
+    freeze = release_freeze_gate(
+        api, repository, {"staging head": staging_head, "release head": head_sha}
+    )
+    if not freeze.passed:
+        if live:
+            upsert_gate_comment(api, repository, number, gate_comment([freeze]))
+        return MergeReport(
+            repository, "held", f"#{number} held by release-freeze.", number, (freeze,)
+        )
     if live:
         set_freeze(api, repository, staging_head, "pending", f"Validating release #{number}.")
     try:
         gates = [
+            freeze,
             checks_gate(api, repository, head_sha),
+            known_good_gate(api, target, head_sha, applies or PlaneCheckRuns(api)),
             merge_state_gate(pull),
             production_plan_gate(api, repository, head_sha, target["production_workspace"]),
             workflow_changes_gate(api, repository, head_sha),
@@ -1681,7 +1842,7 @@ def merge_repository(
         )
     finally:
         if live:
-            set_freeze(api, repository, staging_head, "success", "Release validation finished.")
+            lift_freeze(api, repository, staging_head)
 
 
 def merge_summary(report: MergeReport, mode: Mode) -> str:
@@ -1761,7 +1922,7 @@ def _prepare(args: argparse.Namespace) -> int:
     except ConfigError as error:
         sys.stdout.write(f"::error::{error}\n")
         return 1
-    entries = merge_matrix(targets)
+    entries = merge_matrix(targets, mode)
     sys.stdout.write(f"Mode: {mode}. {len(entries)} repositories opted in to auto-merge.\n")
     _append(
         os.environ.get("GITHUB_OUTPUT"),
@@ -1774,6 +1935,7 @@ def _merge(
     args: argparse.Namespace,
     api: GitHubWriter | None,
     merger: Merger | None,
+    applies: ApplyLookup | None,
 ) -> int:
     """Run the merge stage for one repository.
 
@@ -1781,6 +1943,7 @@ def _merge(
         args: The parsed arguments.
         api: The GitHub client; None builds one from GH_TOKEN.
         merger: How merges are made; None uses gh.
+        applies: Where staging applies are read; None reads the plane's check runs.
 
     Returns:
         0 when the release merged, would merge, was held or there was none; 1 otherwise.
@@ -1790,13 +1953,13 @@ def _merge(
     except ConfigError as error:
         sys.stdout.write(f"::error::{error}\n")
         return 1
-    if len(targets) != 1 or not targets[0]["auto_merge"]:
+    if len(targets) != 1 or targets[0]["auto_merge"] == "off":
         sys.stdout.write(f"::error::{args.repository} is not one opted-in repository.\n")
         return 1
-    mode = cast("Mode", args.mode)
+    mode = merge_mode(cast("Mode", args.mode), targets[0]["auto_merge"])
     client = api or RestClient(os.environ.get("GH_TOKEN", ""))
     try:
-        report = merge_repository(client, targets[0], mode, merger or GhMerger())
+        report = merge_repository(client, targets[0], mode, merger or GhMerger(), applies)
     except (ApiError, ReleaseInvariantError) as error:
         report = MergeReport(targets[0]["repository"], "error", str(error))
     level = "::error::" if report.outcome == "error" else ""
@@ -1873,7 +2036,7 @@ def run(
     if stage == "prepare":
         return _prepare(args)
     if stage == "merge":
-        return _merge(args, api, merger)
+        return _merge(args, api, merger, applies)
     return _plan(args, api, applies)
 
 

@@ -324,7 +324,7 @@ def target(
     repo: str = REPO,
     issue: str = "STUP-960",
     *,
-    auto_merge: bool = False,
+    auto_merge: bool | str = False,
     staging_workspace: str | None = STAGING_WORKSPACE,
     production_workspace: str | None = PRODUCTION_WORKSPACE,
 ) -> dict[str, object]:
@@ -333,7 +333,7 @@ def target(
     Args:
         repo: The repository.
         issue: Its tracking issue.
-        auto_merge: Whether the merger may merge it.
+        auto_merge: true, false or "dry-run", as repos.json spells it.
         staging_workspace: The plane workspace a good commit's apply runs in.
         production_workspace: The plane workspace whose plan gates the merge.
 
@@ -704,7 +704,7 @@ def write_config(tmp_path: Path, entries: list[object]) -> Path:
         ([target(repo="Example")], "owner/name"),
         ([target(), target()], "twice"),
         ([{"repository": REPO, "team": "STUP"}], "needs a team and a tracking_issue"),
-        ([target() | {"auto_merge": "yes"}], "auto_merge must be true or false"),
+        ([target() | {"auto_merge": "yes"}], 'auto_merge must be true, false or "dry-run"'),
         ([target(staging_workspace="bad name")], "must be a workspace name"),
     ],
 )
@@ -720,13 +720,13 @@ def test_auto_merge_and_workspaces_are_optional_and_off_by_default(tmp_path: Pat
 
     (loaded,) = planner.load_targets(write_config(tmp_path, [entry]))
 
-    assert loaded["auto_merge"] is False
+    assert loaded["auto_merge"] == "off"
     assert loaded["staging_workspace"] is None
     assert loaded["production_workspace"] is None
 
 
 def test_the_shipped_config_covers_the_ten_products_and_merges_none() -> None:
-    """Each product has a tracking issue; none is merged live until its pilot is approved."""
+    """Each product has a tracking issue; only the Portfolio pilot is judged, as a dry run."""
     targets = planner.load_targets(TOOL / "repos.json")
     assert sorted(entry["repository"].split("/")[1] for entry in targets) == sorted(
         [
@@ -743,7 +743,10 @@ def test_the_shipped_config_covers_the_ten_products_and_merges_none() -> None:
         ]
     )
     assert all(entry["repository"].startswith("WebbPulse/") for entry in targets)
-    assert [entry["repository"] for entry in targets if entry["auto_merge"]] == []
+    assert [entry["repository"] for entry in targets if entry["auto_merge"] == "live"] == []
+    assert [entry["repository"] for entry in targets if entry["auto_merge"] == "dry-run"] == [
+        "WebbPulse/WebbPulse-Portfolio"
+    ]
 
 
 def test_repositories_are_selected_by_name_or_full_name() -> None:
@@ -846,7 +849,14 @@ def test_prepare_lists_the_opted_in_repositories_without_calling_the_api(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The prepare stage resolves the mode and the merge matrix from the config alone."""
-    config = write_config(tmp_path, [target(REPO, auto_merge=True), target(OTHER, "CAR-1")])
+    config = write_config(
+        tmp_path,
+        [
+            target(REPO, auto_merge=True),
+            target(OTHER, "CAR-1"),
+            target("WebbPulse/Pilot", "PORT-1", auto_merge="dry-run"),
+        ],
+    )
     output = tmp_path / "output"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     api = FakeGitHub({})
@@ -858,8 +868,41 @@ def test_prepare_lists_the_opted_in_repositories_without_calling_the_api(
     assert code == 0
     lines = outputs(output)
     assert lines["mode"] == "live"
-    assert json.loads(lines["merge-matrix"]) == [{"repository": REPO, "name": "Example"}]
+    assert json.loads(lines["merge-matrix"]) == [
+        {"repository": REPO, "name": "Example", "mode": "live"},
+        {"repository": "WebbPulse/Pilot", "name": "Pilot", "mode": "dry-run"},
+    ]
     assert api.calls == []
+
+
+def test_a_dry_run_makes_every_opted_in_repository_a_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dispatched dry run never hands a live mode to any merge job."""
+    config = write_config(tmp_path, [target(REPO, auto_merge=True)])
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+
+    code = planner.run(
+        [
+            "--stage",
+            "prepare",
+            "--config",
+            str(config),
+            "--event",
+            "workflow_dispatch",
+            "--dry-run-input",
+            "true",
+            "--has-client-id",
+            "true",
+        ],
+        FakeGitHub({}),
+    )
+
+    assert code == 0
+    assert json.loads(outputs(output)["merge-matrix"]) == [
+        {"repository": REPO, "name": "Example", "mode": "dry-run"}
+    ]
 
 
 def merge_bodies(
@@ -898,6 +941,8 @@ def merge_bodies(
             "files": files if files is not None else [{"filename": "app/main.py"}],
         },
         f"repos/{REPO}/compare/staging...{NEW}": {"status": "behind"},
+        f"repos/{REPO}/commits/{STAGING_HEAD}/status": {"statuses": []},
+        f"repos/{REPO}/commits/{NEW}/status": {"statuses": []},
     }
     bodies |= head_runs if head_runs is not None else green(NEW)
     if plan_summary is not None:
@@ -913,6 +958,7 @@ def merge(
     api: FakeGitHub,
     mode: str = "live",
     merger: FakeMerger | None = None,
+    auto_merge: str = "live",
 ) -> Any:  # noqa: ANN401
     """Run the merger for the opted-in example repository.
 
@@ -920,16 +966,30 @@ def merge(
         api: The fake API.
         mode: The run's mode.
         merger: The fake merger; default one bound to api.
+        auto_merge: The repository's loaded auto_merge setting.
 
     Returns:
         The merge report.
     """
     return planner.merge_repository(
         api,
-        target(auto_merge=True),
+        target() | {"auto_merge": auto_merge},
         mode,
         merger or FakeMerger(api),
     )
+
+
+def gate_named(report: Any, name: str) -> Any:  # noqa: ANN401
+    """Find one gate in a merge report.
+
+    Args:
+        report: The merge report.
+        name: The gate's name.
+
+    Returns:
+        The gate.
+    """
+    return next(gate for gate in report.gates if gate.name == name)
 
 
 def freezes(api: FakeGitHub) -> list[str]:
@@ -1014,9 +1074,11 @@ def test_a_red_check_on_the_head_holds_the_release_with_a_comment() -> None:
     assert freezes(api) == ["pending", "success"]
 
 
-@pytest.mark.parametrize("state", ["blocked", "dirty", "unknown"])
+@pytest.mark.parametrize(
+    "state", ["blocked", "dirty", "unknown", "unstable", "behind", "draft", "has_hooks"]
+)
 def test_a_merge_state_github_would_refuse_holds_the_release(state: str) -> None:
-    """A BLOCKED, conflicting or uncomputed merge state is never merged around."""
+    """Only a CLEAN merge state is merged; BLOCKED and every other state hold the release."""
     api = FakeGitHub(merge_bodies(state=state))
 
     report = merge(api)
@@ -1066,7 +1128,7 @@ def test_an_allow_destroy_label_in_the_batch_lets_a_destroy_through() -> None:
     report = merge(api)
 
     assert report.outcome == "merged", report.detail
-    assert "#12 carries `allow-destroy`" in report.gates[2].detail
+    assert "#12 carries `allow-destroy`" in gate_named(report, "production-plan").detail
 
 
 def test_a_missing_production_plan_check_holds_the_release() -> None:
@@ -1079,7 +1141,7 @@ def test_a_missing_production_plan_check_holds_the_release() -> None:
     report = merge(api)
 
     assert report.outcome == "held"
-    assert "PLAT-365" in report.gates[2].detail
+    assert "PLAT-365" in gate_named(report, "production-plan").detail
 
 
 def test_a_release_that_did_not_plan_production_passes_the_plan_gate() -> None:
@@ -1156,13 +1218,172 @@ def test_a_merge_that_is_not_a_merge_commit_of_the_release_fails_loudly() -> Non
         merge(api, merger=FakeMerger(api, parents=[MAIN_BEFORE]))
 
 
+class StagingRewritingMerger(FakeMerger):
+    """Merges, then serves staging as no longer carrying the released commit."""
+
+    def merge(self, repository: str, number: int, head_sha: str) -> None:
+        """Merge, then rewrite staging under the release.
+
+        Args:
+            repository: The repository.
+            number: The pull request number.
+            head_sha: The judged head.
+        """
+        super().merge(repository, number, head_sha)
+        self.api.bodies[f"repos/{repository}/compare/staging...{head_sha}"] = {
+            "status": "diverged"
+        }
+
+
 def test_a_released_commit_missing_from_staging_fails_loudly() -> None:
-    """If staging no longer carries the release, main has diverged from it."""
-    bodies = merge_bodies()
-    bodies[f"repos/{REPO}/compare/staging...{NEW}"] = {"status": "diverged"}
+    """If staging no longer carries the release after the merge, main has diverged from it."""
+    api = FakeGitHub(merge_bodies())
 
     with pytest.raises(planner.ReleaseInvariantError, match="has diverged"):
-        merge(FakeGitHub(bodies))
+        merge(api, merger=StagingRewritingMerger(api))
+
+
+def test_a_release_head_not_on_staging_is_held_before_merging() -> None:
+    """A release pull request opened by hand at a commit staging lacks is not merged."""
+    bodies = merge_bodies()
+    bodies[f"repos/{REPO}/compare/staging...{NEW}"] = {"status": "diverged"}
+    api = FakeGitHub(bodies)
+    merger = FakeMerger(api)
+
+    report = merge(api, merger=merger)
+
+    assert report.outcome == "held"
+    assert merger.merges == []
+    assert [gate.name for gate in report.gates if not gate.passed] == ["known-good"]
+
+
+def test_a_release_head_whose_staging_apply_failed_is_held() -> None:
+    """Only a last known good staging commit is promoted, even if its checks are green."""
+    api = FakeGitHub(
+        merge_bodies()
+        | runs(
+            NEW,
+            f"webbpulse-terraform/{STAGING_WORKSPACE}",
+            run_of("failure", app="webbpulse-terraform"),
+        )
+    )
+    merger = FakeMerger(api)
+
+    report = merge(api, merger=merger)
+
+    assert report.outcome == "held"
+    assert merger.merges == []
+    gate = gate_named(report, "known-good")
+    assert not gate.passed
+    assert f"the `{STAGING_WORKSPACE}` apply is failure" in gate.detail
+
+
+def freeze_status(state: str, description: str = "Hold for the TF-247 outage.") -> object:
+    """Serve a combined status carrying one release-freeze status.
+
+    Args:
+        state: The status state.
+        description: Its description.
+
+    Returns:
+        The combined status body.
+    """
+    return {
+        "statuses": [
+            {"context": "ci/other", "state": "success"},
+            {"context": "release-freeze", "state": state, "description": description},
+        ]
+    }
+
+
+@pytest.mark.parametrize("where", [STAGING_HEAD, NEW])
+def test_a_release_freeze_holds_the_release_and_keeps_the_freeze(where: str) -> None:
+    """A failure freeze on the staging or release head holds it and is never overwritten."""
+    bodies = merge_bodies()
+    bodies[f"repos/{REPO}/commits/{where}/status"] = freeze_status("failure")
+    api = FakeGitHub(bodies)
+    merger = FakeMerger(api)
+
+    report = merge(api, merger=merger)
+
+    assert report.outcome == "held"
+    assert merger.merges == []
+    assert freezes(api) == []
+    (written,) = comments(api)
+    assert "| release-freeze | FAIL |" in written[2]
+    assert "Hold for the TF-247 outage." in written[2]
+
+
+def test_a_pending_freeze_left_by_a_dead_run_is_taken_over() -> None:
+    """Only this job sets pending, so a stale one does not hold the release."""
+    bodies = merge_bodies()
+    bodies[f"repos/{REPO}/commits/{STAGING_HEAD}/status"] = freeze_status("pending")
+    api = FakeGitHub(bodies)
+
+    report = merge(api)
+
+    assert report.outcome == "merged", report.detail
+    assert freezes(api) == ["pending", "success"]
+
+
+class FreezingMerger(FakeMerger):
+    """Merges after someone sets a failure freeze on the staging head mid-validation."""
+
+    def merge(self, repository: str, number: int, head_sha: str) -> None:
+        """Freeze staging by hand, then merge.
+
+        Args:
+            repository: The repository.
+            number: The pull request number.
+            head_sha: The judged head.
+        """
+        self.api.bodies[f"repos/{repository}/commits/{STAGING_HEAD}/status"] = freeze_status(
+            "failure"
+        )
+        super().merge(repository, number, head_sha)
+
+
+def test_a_freeze_set_during_validation_is_not_lifted() -> None:
+    """The job lifts only its own freeze, never one a person set while it ran."""
+    api = FakeGitHub(merge_bodies())
+
+    report = merge(api, merger=FreezingMerger(api))
+
+    assert report.outcome == "merged", report.detail
+    assert freezes(api) == ["pending"]
+
+
+def test_a_dry_run_repository_is_never_merged_in_a_live_run() -> None:
+    """auto_merge "dry-run" judges every gate and writes nothing, whatever the run's mode."""
+    api = FakeGitHub(merge_bodies())
+    merger = FakeMerger(api)
+
+    report = merge(api, "live", merger, auto_merge="dry-run")
+
+    assert report.outcome == "would-merge"
+    assert merger.merges == []
+    assert api.writes == []
+    assert all(gate.passed for gate in report.gates)
+
+
+def test_the_merge_stage_keeps_a_dry_run_repository_dry_when_asked_for_live(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The merge stage itself refuses to go live for a repository opted in as a dry run."""
+    config = write_config(tmp_path, [target(REPO, auto_merge="dry-run")])
+    api = FakeGitHub(merge_bodies())
+    merger = FakeMerger(api)
+
+    code = planner.run(
+        ["--stage", "merge", "--config", str(config), "--repository", REPO, "--mode", "live"],
+        api,
+        merger=merger,
+    )
+
+    assert code == 0
+    assert merger.merges == []
+    assert api.writes == []
+    assert f"{REPO}: would-merge. Would merge #50." in capsys.readouterr().out
 
 
 def test_no_open_release_branch_means_nothing_to_merge() -> None:
@@ -1306,11 +1527,11 @@ def test_the_order_is_merge_before_plan() -> None:
 def test_the_merge_job_uses_the_release_app_only_in_live_mode() -> None:
     """The App token is minted in the release Environment, scoped to one repository."""
     job = workflow()["jobs"]["merge"]
-    assert job["environment"] == "${{ needs.prepare.outputs.mode == 'live' && 'release' || '' }}"
+    assert job["environment"] == "${{ matrix.mode == 'live' && 'release' || '' }}"
     assert job["strategy"]["max-parallel"] == 1
     assert job["strategy"]["fail-fast"] is False
     token = next(step for step in job["steps"] if step.get("id") == "token")
-    assert token["if"] == "needs.prepare.outputs.mode == 'live'"
+    assert token["if"] == "matrix.mode == 'live'"
     assert token["with"]["repositories"] == "${{ matrix.name }}"
     assert "permission-workflows" not in token["with"]
     assert "permission-administration" not in token["with"]
@@ -1319,6 +1540,7 @@ def test_the_merge_job_uses_the_release_app_only_in_live_mode() -> None:
     merge_step = job["steps"][-1]
     fallback = {"GH_TOKEN": "${{ steps.token.outputs.token || github.token }}"}
     assert fallback.items() <= merge_step["env"].items()
+    assert merge_step["env"]["MODE"] == "${{ matrix.mode }}"
     assert "--stage merge" in merge_step["run"]
 
 
@@ -1352,3 +1574,4 @@ def test_the_readme_documents_the_workflow() -> None:
     assert "## `auto-release.yml`" in text
     assert "Since 3.73.0 (PLAT-378)" in text
     assert "Since 3.79.0 (PLAT-505)" in text
+    assert "Since 3.97.0 (PLAT-505)" in text
