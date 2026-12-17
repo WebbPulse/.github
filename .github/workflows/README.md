@@ -1700,6 +1700,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `python-version` | string | `3.13` | |
 | `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
 | `browser` | string | `chromium` | Playwright browser the suite drives. |
+| `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `timeout-minutes` | number | `90` | Minutes the suite job may run before GitHub cancels it, so a hung run never blocks the next one queued in the concurrency group. |
 | `headless` | boolean | `true` | Run the browser headless. |
 | `check-name` | string | `""` | Empty derives `e2e (<environment>)`. |
@@ -2200,6 +2201,7 @@ commit nobody is looking at.
 | `floci-port` | number | `4566` | Host port on 127.0.0.1. `FLOCI_BASE_URL` is set to match, so presigned URLs point at it. |
 | `floci-services` | string | `{}` | JSON object of `FLOCI_SERVICES_*` variables passed to the container, for example `{"FLOCI_SERVICES_SQS_ENABLED": "false"}`. Other keys are refused. |
 | `browser` | string | `chromium` | |
+| `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `headless` | boolean | `true` | |
 | `read-only` | boolean | `false` | True sets `E2E_READ_ONLY=true`, so the plugin skips every signed-in and mutating test and needs no `E2E_USER_EMAIL` or `E2E_USER_PASSWORD`. For products with no sign-in. Since 3.44.0. |
 | `check-name` | string | `e2e (local)` | |
@@ -2217,7 +2219,8 @@ Outputs: none. The result is the check run.
 ### Environment the workflow sets itself
 
 `E2E_ENVIRONMENT=local`, `E2E_API_BASE_URL`, `E2E_WEB_BASE_URL`, `E2E_AWS_REGION`,
-`E2E_BROWSER`, `E2E_HEADLESS`, `E2E_READ_ONLY` (from `read-only`, `false` by default) and
+`E2E_BROWSER`, `E2E_BROWSER_CHANNEL` (from `browser-channel`, empty by default), `E2E_HEADLESS`,
+`E2E_READ_ONLY` (from `read-only`, `false` by default) and
 `E2E_RUN_ID=<run_id>-<run_attempt>`. `E2E_API_ID`, `E2E_ACCESS_LOG_GROUP`,
 `E2E_GATE_SSM_PARAMETER` and `E2E_MINT_ENABLED` are deliberately left unset, which is what
 selects the local behaviour in the plugin. `E2E_USER_EMAIL` and `E2E_USER_PASSWORD` come from

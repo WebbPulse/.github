@@ -177,6 +177,11 @@ on:
         type: string
         required: false
         default: "chromium"
+      browser-channel:
+        description: "Playwright channel for chromium, such as chromium (new headless), chrome or msedge. Empty uses the bundled build."
+        type: string
+        required: false
+        default: ""
       headless:
         description: "Run the browser headless."
         type: boolean
@@ -247,6 +252,7 @@ jobs:
       E2E_WEB_BASE_URL: ${{ inputs.web-base-url }}
       E2E_AWS_REGION: ${{ inputs.aws-region }}
       E2E_BROWSER: ${{ inputs.browser }}
+      E2E_BROWSER_CHANNEL: ${{ inputs.browser-channel }}
       E2E_HEADLESS: ${{ inputs.headless }}
       E2E_READ_ONLY: ${{ inputs.read-only }}
       E2E_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
@@ -647,14 +653,29 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: ms-playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}-${{ inputs.browser }}
+          key: ms-playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}-${{ inputs.browser }}${{ inputs.browser-channel != '' && format('-{0}', inputs.browser-channel) || '' }}
 
       - name: Install the browser
         if: steps.playwright-version.outputs.version != ''
         working-directory: ${{ inputs.working-directory }}
         env:
           E2E_BROWSER: ${{ inputs.browser }}
-        run: python -m playwright install --with-deps "$E2E_BROWSER"
+          E2E_BROWSER_CHANNEL: ${{ inputs.browser-channel }}
+        run: |
+          set -euo pipefail
+          channel=$(printf '%s' "$E2E_BROWSER_CHANNEL" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [ -z "$channel" ]; then
+            python -m playwright install --with-deps "$E2E_BROWSER"
+            exit 0
+          fi
+          if [ "$E2E_BROWSER" != "chromium" ]; then
+            echo "::error::browser-channel is '$channel', but a Playwright channel is a Chromium build and browser is '$E2E_BROWSER'. Set browser to chromium or clear browser-channel."
+            exit 1
+          fi
+          python -m playwright install --with-deps "$E2E_BROWSER"
+          if [ "$channel" != "chromium" ]; then
+            python -m playwright install --with-deps "$channel"
+          fi
 
       - name: Run the suite
         id: suite
