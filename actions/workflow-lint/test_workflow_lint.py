@@ -155,6 +155,83 @@ def test_trusted_owners_are_configurable_and_case_insensitive(
     ]
 
 
+@pytest.mark.parametrize(
+    ("original", "replacement", "line"),
+    [
+        (
+            "WebbPulse/.github/.github/workflows/python-ci.yml@v3",
+            f"WebbPulse/.github/.github/workflows/python-ci.yml@{SHA} # v3.71.0",
+            15,
+        ),
+        (
+            "WebbPulse/.github/.github/workflows/python-ci.yml@v3",
+            "WebbPulse/.github/.github/workflows/python-ci.yml@v3.107.0",
+            15,
+        ),
+        (
+            "WebbPulse/.github/actions/affected-domains@v3",
+            "webbpulse/.GitHub/actions/affected-domains@main",
+            13,
+        ),
+        (
+            "WebbPulse/.github/actions/affected-domains@v3",
+            "WebbPulse/.github/actions/affected-domains@v2",
+            13,
+        ),
+    ],
+)
+def test_shared_repository_reference_not_at_v3_fails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    original: str,
+    replacement: str,
+    line: int,
+) -> None:
+    """A WebbPulse/.github action or workflow pinned to a SHA, another tag or a branch is reported."""
+    workflow = CLEAN_WORKFLOW.replace(original, replacement)
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
+    status, lines = run(root, capsys)
+    reference = replacement.split(" #", 1)[0]
+    assert status == 1
+    assert lines == [
+        f".github/workflows/ci.yml:{line}: `{reference}` must call WebbPulse/.github at `@v3`; a SHA or other tag misses every shared check added since it was cut"
+    ]
+
+
+def test_shared_repository_pin_is_checked_in_composite_actions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A composite action step that pins a WebbPulse/.github action off v3 is reported."""
+    action = f"""\
+name: Example
+runs:
+  using: composite
+  steps:
+    - uses: WebbPulse/.github/actions/workflow-lint@{SHA} # v3.89.0
+"""
+    root = make_repo(tmp_path, {"actions/example/action.yml": action})
+    status, lines = run(root, capsys)
+    assert status == 1
+    assert lines == [
+        f"actions/example/action.yml:5: `WebbPulse/.github/actions/workflow-lint@{SHA}` must call WebbPulse/.github at `@v3`; a SHA or other tag misses every shared check added since it was cut"
+    ]
+
+
+def test_shared_repository_rule_ignores_lookalike_repositories(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Another WebbPulse repository, or a repository merely named like `.github`, keeps its own pin rules."""
+    workflow = CLEAN_WORKFLOW.replace(
+        "WebbPulse/.github/actions/affected-domains@v3",
+        f"WebbPulse/.github-extras/actions/x@{SHA} # v1.0.0",
+    ).replace(
+        f"actions/checkout@{SHA} # v7.0.1",
+        f"octo/.github/actions/x@{SHA} # v1.0.0",
+    )
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
+    assert run(root, capsys) == (0, [])
+
+
 def test_job_with_steps_needs_timeout(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
