@@ -757,10 +757,7 @@ def test_the_shipped_config_merges_every_unfrozen_product_live() -> None:
     """
     targets = planner.load_targets(TOOL / "repos.json")
     assert sorted(entry["repository"] for entry in targets if entry["frozen"]) == [
-        "WebbPulse/CarModPicker",
         "WebbPulse/Standupless",
-        "WebbPulse/Watchlamp",
-        "WebbPulse/WebbPulse-Site",
         "WebbPulse/WebbPulse-Terraform",
     ]
     assert sorted(entry["repository"].split("/")[1] for entry in targets) == sorted(
