@@ -1781,6 +1781,8 @@ on:
     branches: [main, staging]
   push:
     branches: [staging, main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -1847,6 +1849,33 @@ repository:
 ```bash
 gh api repos/<owner>/<repo>/environments/staging/deployment-branch-policies -f name=main -f type=branch
 ```
+
+### Hotfix pull requests
+
+A hotfix branches from `main` and opens a pull request into `main`. Where `main` requires
+`e2e (staging)`, that pull request can only merge once the check sits on its head commit, and
+the staging suite never runs on a hotfix commit. The `pull_request` stanza in the caller lets
+the `hotfix` job earn the check instead: it publishes `e2e (staging)` from GitHub Actions on
+the pull request's head commit, with success only when
+
+- every file the pull request changes against `main` has the same content and mode on the
+  `staging-branch` head, a file it deletes or renames away is gone from staging too, and
+- that staging head carries a green `e2e (staging)` check run from GitHub Actions. While it is
+  still running the job reads it again every two minutes for up to half an hour.
+
+Anything else publishes a failure naming the paths staging does not hold, or the state of the
+staging e2e. **Land the change on staging first**: open the same change as a pull request
+into `staging`, merge it, let `e2e (staging)` pass on the staging head, then open the hotfix
+into `main` (or re-run its `hotfix` job) and merge it. Back-merge `main` into `staging`
+afterwards as usual.
+
+The job reads trees only (`tools/hotfix-e2e/hotfix_e2e.py`, checked out from this repository
+at the called commit) and never runs the pull request's code. It holds `contents: read` and
+`checks: write`, runs on `pull_request` and never `pull_request_target`, and skips a pull
+request from a fork, whose token cannot write checks. A pull request whose head is the
+`staging-branch` is a release; the hotfix job does not run for it and the staging push run's
+check carries it as before. The gate, and so the deployed suite and ZAP, skip every
+`pull_request` event, so adding the stanza never runs the suite against a pull request.
 
 ### The gate
 

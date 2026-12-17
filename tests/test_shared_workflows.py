@@ -1145,6 +1145,7 @@ def test_image_deploy_fails_on_an_unpublished_or_malformed_role(
 
 TOOLING_WORKFLOWS = (
     "dependency-pins.yml",
+    "e2e.yml",
     "lambda-api-deploy.yml",
     "python-ci.yml",
     "python-lambda-zip.yml",
