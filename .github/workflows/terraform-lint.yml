@@ -113,15 +113,27 @@ on:
         default: ""
       policy-exceptions:
         description: >-
-          With policy-checks, path, relative to the repository root, of the YAML file
-          of per-resource exceptions to the org starter set: a policy_exceptions list
-          whose entries name a rule, a resource address and a ticket. A missing file
-          means none.
+          With policy-checks or state-secrets, path, relative to the repository root,
+          of the YAML file of per-resource exceptions to the org starter set and the
+          state-secrets rule: a policy_exceptions list whose entries name a rule, a
+          resource address and a ticket. A state-secrets entry also needs a reason.
+          A missing file means none.
         type: string
         required: false
         default: ".github/terraform-policy-exceptions.yaml"
+      state-secrets:
+        description: >-
+          The state-secrets gate: conftest over every directory's .tf files with the
+          rule in policies/terraform-state-secrets, which reports secret-bearing
+          arguments set in plain form, and resources or data sources whose secret
+          lands in state, when a write-only (*_wo) argument or an ephemeral block
+          would keep it out. warn, the default, annotates each hit without failing;
+          enforce fails the gate; off skips it. Independent of policy-checks.
+        type: string
+        required: false
+        default: "warn"
       conftest-version:
-        description: "conftest release to install for policy-checks. Change conftest-checksums with it."
+        description: "conftest release to install for policy-checks and state-secrets. Change conftest-checksums with it."
         type: string
         required: false
         default: "0.71.1"
@@ -146,14 +158,14 @@ on:
         default: ""
     outputs:
       failed-gates:
-        description: "The gates that failed, separated by spaces: any of fmt, validate, test, tflint, tflint-disables and policy."
+        description: "The gates that failed, separated by spaces: any of fmt, validate, test, tflint, tflint-disables, policy and state-secrets."
         value: ${{ jobs.terraform-lint.outputs.failed-gates }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ format('terraform-lint-{0}-{1}-{2}-{3}', github.workflow, github.ref, inputs.working-directories, inputs.policy-checks) }}
+  group: ${{ format('terraform-lint-{0}-{1}-{2}-{3}-{4}', github.workflow, github.ref, inputs.working-directories, inputs.policy-checks, inputs.state-secrets) }}
   cancel-in-progress: true
 
 jobs:
@@ -164,7 +176,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      failed-gates: ${{ steps.policy.outputs.failed-gates || steps.lint.outputs.failed-gates }}
+      failed-gates: ${{ steps.state-secrets.outputs.failed-gates || steps.policy.outputs.failed-gates || steps.lint.outputs.failed-gates }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -255,7 +267,7 @@ jobs:
           run-tests: ${{ inputs.run-tests }}
 
       - name: Install conftest
-        if: ${{ !cancelled() && inputs.policy-checks }}
+        if: ${{ !cancelled() && (inputs.policy-checks || inputs.state-secrets != 'off') }}
         env:
           CONFTEST_VERSION: ${{ inputs.conftest-version }}
           CONFTEST_CHECKSUMS: ${{ inputs.conftest-checksums }}
@@ -370,6 +382,87 @@ jobs:
           fi
           echo "failed-gates=$gates" >> "$GITHUB_OUTPUT"
           exit "$failed"
+
+      - name: Check Terraform for secret values stored in state
+        id: state-secrets
+        if: ${{ !cancelled() && inputs.state-secrets != 'off' }}
+        env:
+          STATE_SECRETS: ${{ inputs.state-secrets }}
+          WORKING_DIRECTORIES: ${{ inputs.working-directories }}
+          MODULE_DIRECTORIES: ${{ inputs.module-directories }}
+          POLICY_EXCEPTIONS: ${{ inputs.policy-exceptions }}
+          STATE_SECRETS_POLICY: ${{ github.workspace }}/.terraform-lint-tooling/policies/terraform-state-secrets
+          STARTER_POLICIES: ${{ github.workspace }}/.terraform-lint-tooling/policies/terraform
+          EXCEPTIONS_POLICY: ${{ github.workspace }}/.terraform-lint-tooling/policies/terraform-exceptions
+          EARLIER_FAILED_GATES: ${{ steps.policy.outputs.failed-gates || steps.lint.outputs.failed-gates }}
+        run: |
+          set -euo pipefail
+          case "$STATE_SECRETS" in
+            enforce | warn) ;;
+            *)
+              echo "::error::state-secrets \"$STATE_SECRETS\" is not one of enforce, warn or off."
+              echo "failed-gates=${EARLIER_FAILED_GATES:+$EARLIER_FAILED_GATES }state-secrets" >> "$GITHUB_OUTPUT"
+              exit 1
+              ;;
+          esac
+          annotate() {
+            if [ "$STATE_SECRETS" = "enforce" ]; then
+              cat
+            else
+              sed 's/^::error /::warning /'
+            fi
+          }
+          found=0
+          data_flags=()
+          if [ -f "$POLICY_EXCEPTIONS" ]; then
+            echo "::group::Check the exceptions in $POLICY_EXCEPTIONS"
+            conftest test --no-color --output github --parser yaml --policy "$EXCEPTIONS_POLICY" \
+              --namespace terraform.policy_exceptions "$POLICY_EXCEPTIONS" | annotate || found=1
+            echo "::endgroup::"
+            data_flags=(--data "$POLICY_EXCEPTIONS")
+          fi
+          declare -A seen=()
+          directories=()
+          read -r -d '' -a patterns < <(printf '%s %s\0' "$WORKING_DIRECTORIES" "$MODULE_DIRECTORIES") || true
+          for pattern in "${patterns[@]}"; do
+            while IFS= read -r directory; do
+              directory="${directory%/}"
+              directory="${directory#./}"
+              if [ ! -d "$directory" ] || [[ "/$directory/" == */.* ]] || [ -n "${seen[$directory]:-}" ]; then
+                continue
+              fi
+              if [ -z "$(find "$directory" -maxdepth 1 -name '*.tf' -print -quit)" ]; then
+                continue
+              fi
+              seen[$directory]=1
+              directories+=("$directory")
+            done < <(compgen -G "$pattern" || true)
+          done
+          {
+            echo "### State secrets ($STATE_SECRETS)"
+            echo
+            echo "| Directory | Result |"
+            echo "| --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for directory in "${directories[@]}"; do
+            result=pass
+            echo "::group::state-secrets $directory"
+            conftest test --no-color --output github --parser hcl2 --namespace terraform.state_secrets \
+              --policy "$STATE_SECRETS_POLICY" --policy "$STARTER_POLICIES" "${data_flags[@]}" \
+              "$directory"/*.tf | annotate || { result=fail; found=1; }
+            echo "::endgroup::"
+            echo "| \`$directory\` | $result |" >> "$GITHUB_STEP_SUMMARY"
+          done
+          gates="$EARLIER_FAILED_GATES"
+          if [ "$found" -ne 0 ] && [ "$STATE_SECRETS" = "enforce" ]; then
+            gates="${gates:+$gates }state-secrets"
+            echo "failed-gates=$gates" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          if [ "$found" -ne 0 ]; then
+            echo "::warning::state-secrets found secret values Terraform would store in state. It only warns now; set state-secrets: enforce to fail on them (SEC-56)."
+          fi
+          echo "failed-gates=$gates" >> "$GITHUB_OUTPUT"
 
       - name: Save the Terraform provider cache
         if: ${{ !cancelled() && steps.provider-cache.outputs.cache-hit != 'true' }}

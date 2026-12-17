@@ -1,0 +1,53 @@
+policy_exceptions:
+  - rule: state-secrets
+    resource: aws_secretsmanager_secret_version.plain
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_ssm_parameter.secure
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_ssm_parameter.insecure
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: random_password.db
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: tls_private_key.signing
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_iam_access_key.ci
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: github_actions_secret.token
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: github_actions_environment_secret.token
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_db_instance.db
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: azuread_application_password.client
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: google_service_account_key.ci
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_iam_user_login_profile.console
+    ticket: SEC-56
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: data.aws_secretsmanager_secret_version.read
+    ticket: SEC-56
+    reason: Fixture for the exception path.

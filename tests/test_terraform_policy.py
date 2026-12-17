@@ -117,10 +117,13 @@ def test_policy_checks_are_opt_in_with_pinned_conftest() -> None:
 
 
 def test_policy_steps_run_only_when_opted_in_and_take_inputs_through_env() -> None:
-    """Both steps are gated on policy-checks and no run script interpolates an input."""
+    """The policy step is gated on policy-checks, conftest also installs for state-secrets."""
+    assert step(POLICY_STEP)["if"] == "${{ !cancelled() && inputs.policy-checks }}"
+    assert step(INSTALL_STEP)["if"] == (
+        "${{ !cancelled() && (inputs.policy-checks || inputs.state-secrets != 'off') }}"
+    )
     for name in (INSTALL_STEP, POLICY_STEP):
         current = step(name)
-        assert current["if"] == "${{ !cancelled() && inputs.policy-checks }}"
         assert "${{" not in str(current["run"])
         assert isinstance(current["env"], dict)
 
@@ -156,13 +159,17 @@ def test_tooling_checkout_includes_the_policies() -> None:
 
 
 def test_failed_gates_output_includes_the_policy_gate() -> None:
-    """The job output prefers the policy step's list, which carries the lint gates too."""
+    """The job output prefers the latest gate step's list, which carries earlier gates too."""
     jobs = load("terraform-lint.yml")["jobs"]
     assert isinstance(jobs, dict)
     job = jobs["terraform-lint"]
     assert isinstance(job, dict)
     assert job["outputs"] == {
-        "failed-gates": "${{ steps.policy.outputs.failed-gates || steps.lint.outputs.failed-gates }}"
+        "failed-gates": (
+            "${{ steps.state-secrets.outputs.failed-gates"
+            " || steps.policy.outputs.failed-gates"
+            " || steps.lint.outputs.failed-gates }}"
+        )
     }
 
 
@@ -220,6 +227,7 @@ def test_ci_runs_the_policy_checks_and_pins_conftest_like_the_workflow() -> None
         "policy-checks": True,
         "policy-directory": "tests/fixtures/terraform-policy/policies",
         "policy-exceptions": "tests/fixtures/terraform-policy/exceptions.yaml",
+        "state-secrets": "enforce",
     }
     rules = jobs["terraform-policy-rules"]
     assert isinstance(rules, dict)

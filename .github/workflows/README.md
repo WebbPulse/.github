@@ -3346,7 +3346,7 @@ Since 3.45.0 the job survives a registry.terraform.io outage (PLAT-343):
   (`cache: true`), keyed on the tflint configs, so a warm run does not download it.
 
 The workflow has `permissions: contents: read`, a 20 minute timeout, and a `concurrency`
-group per caller workflow, ref, `working-directories` and `policy-checks` that cancels
+group per caller workflow, ref, `working-directories`, `policy-checks` and `state-secrets` that cancels
 superseded runs, so two calls from one workflow with different inputs do not cancel each
 other.
 
@@ -3398,6 +3398,46 @@ alone with `org-policies: false`). Any package name works, since every namespace
 evaluated; a policy may import `data.terraform.lib` from the starter set to honour the same
 exceptions file.
 
+### State secrets
+
+Since 3.98.0 (SEC-56), a `state-secrets` gate runs after the policy gate on every call,
+whatever `policy-checks` says. Terraform writes every argument and computed attribute to
+state in plain text, and `sensitive = true` only hides a value from CLI output, so anything
+that can read a workspace's state can read the secret. The rule in
+[`policies/terraform-state-secrets`](../../policies/terraform-state-secrets) runs through
+conftest over each directory's `.tf` files and reports these, each with its fix:
+
+| Address | Reported when | Passes with |
+| --- | --- | --- |
+| `aws_secretsmanager_secret_version` | `secret_string` or `secret_binary` is set | `secret_string_wo` and `secret_string_wo_version` |
+| `aws_ssm_parameter` | `value` or `insecure_value` is set and `type` is not a literal `String` or `StringList` | `value_wo` and `value_wo_version` |
+| `aws_db_instance`, `aws_rds_cluster` | `password` or `master_password` is set | the `_wo` argument, or `manage_master_user_password = true` |
+| `github_actions_secret`, `github_actions_environment_secret`, `github_actions_organization_secret`, `github_dependabot_secret`, `github_dependabot_organization_secret` | `plaintext_value` is set | `encrypted_value`, sealed to the repository or organization public key |
+| `random_password`, `tls_private_key` | always, as a resource | the `ephemeral` block of the same type, passed to a write-only argument |
+| `aws_iam_access_key` | always: `pgp_key` does not cover `ses_smtp_password_v4` | an IAM role through OIDC, or a key created outside Terraform |
+| `azuread_application_password` | always | a federated identity credential, or a password created outside Terraform |
+| `google_service_account_key` | `public_key_data` is not set | `public_key_data` with a key generated outside Terraform |
+| `aws_iam_user_login_profile` | `pgp_key` is not set | `pgp_key` |
+| `data.aws_secretsmanager_secret_version`, `data.aws_secretsmanager_random_password` | always, as a data source | the `ephemeral` block of the same type |
+| `data.aws_ssm_parameter` | `with_decryption` is not `false` | the `ephemeral` block, or `with_decryption = false` |
+
+`state-secrets: warn`, the default, annotates each hit as a warning and passes, because some
+callers had hits when it shipped; `enforce` fails the `state-secrets` gate; `off` skips it.
+Write-only arguments need Terraform 1.11 or later and ephemeral blocks 1.10 or later, so a
+module that adopts one raises its `required_version` floor to match.
+
+An exception goes in the same `policy-exceptions` file, and a `state-secrets` entry must
+also say why the secret may sit in state; one without a `reason` excepts nothing and fails
+the exceptions check:
+
+```yaml
+policy_exceptions:
+  - rule: state-secrets
+    resource: aws_iam_access_key.smtp
+    ticket: SEC-56
+    reason: SES SMTP credentials have no role-based alternative.
+```
+
 ### Inputs
 
 | Input | Default | Meaning |
@@ -3416,7 +3456,8 @@ exceptions file.
 | `policy-checks` | `false` | Run the `policy` gate: conftest over every directory's `.tf` files. See [Policy checks](#policy-checks). Since 3.91.0. |
 | `org-policies` | `true` | With `policy-checks`, evaluate the org starter set in `policies/terraform`. |
 | `policy-directory` | `""` | With `policy-checks`, a directory of the caller's own Rego policies, evaluated alongside the starter set. |
-| `policy-exceptions` | `.github/terraform-policy-exceptions.yaml` | With `policy-checks`, the YAML file of per-resource exceptions. A missing file means none. |
+| `policy-exceptions` | `.github/terraform-policy-exceptions.yaml` | With `policy-checks` or `state-secrets`, the YAML file of per-resource exceptions. A missing file means none. |
+| `state-secrets` | `warn` | `warn`, `enforce` or `off` for the `state-secrets` gate. See [State secrets](#state-secrets). Since 3.98.0. |
 | `conftest-version` | `0.71.1` | conftest release to install. Change `conftest-checksums` with it. |
 | `conftest-checksums` | the 0.71.1 Linux x86_64 and arm64 archive SHA-256s | Newline separated checksums the conftest archive must match. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
@@ -3441,12 +3482,13 @@ A module repository:
       registry-modules: checkout
 ```
 
-With the policy gate:
+With the policy gate, and the state-secrets gate failing instead of warning:
 
 ```yaml
     with:
       working-directories: terraform
       policy-checks: true
+      state-secrets: enforce
 ```
 
 Add `terraform-lint` to the `needs:` of the repository's `all-checks-passed` job, and
