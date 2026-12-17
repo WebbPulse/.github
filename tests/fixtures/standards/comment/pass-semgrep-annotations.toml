@@ -1,0 +1,28 @@
+description = "Semgrep test annotations and nosemgrep are directives, not new comments."
+expect = []
+
+[event]
+title = "SEC-64: Flag authoritative org IAM in Terraform"
+
+[head]
+"tests/fixtures/rules/org.tf" = '''
+# ruleid: gcp-org-iam-authoritative
+resource "google_organization_iam_policy" "a" {
+  org_id = "1"
+}
+
+# ok: gcp-org-iam-authoritative
+resource "google_project_iam_member" "b" {
+  project = "p"
+}
+
+# todoruleid: gcp-org-iam-member-organization-admin
+resource "google_organization_iam_member" "c" {
+  org_id = "1"
+}
+'''
+"app/handler.py" = '''
+"""The handler."""
+
+VALUE: str = "x"  # nosemgrep: python.lang.security.audit.eval
+'''

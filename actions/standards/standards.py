@@ -141,7 +141,7 @@ DIRECTIVES = re.compile(
     r"|shellcheck\s+(?:disable|enable|source|shell|external-sources)="
     r"|tflint-ignore(?:-file)?:|nolint\b|go:\w|lint:(?:ignore|file-ignore)\b"
     r"|yamllint\s+(?:disable|enable)|zizmor:\s*ignore\b|yaml-language-server:"
-    r"|nosec\b|checkov:skip=)"
+    r"|nosec\b|checkov:skip=|nosemgrep\b|(?:todo)?(?:ruleid|ok):\s*[\w.-]+)"
 )
 CODES = r"\s*:\s*[A-Z]+[0-9]+"
 UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
