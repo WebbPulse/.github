@@ -361,6 +361,8 @@ jobs:
 
       - name: Install mutmut from its lockfile
         if: inputs.language == 'python'
+        env:
+          UV_NO_CONFIG: "1"
         run: uv pip install --require-hashes -r "$RUNNER_TEMP/mutation-tools/mutmut/requirements.txt"
 
       - name: Install Stryker from its lockfile

@@ -1398,7 +1398,12 @@ def test_run_scripts_take_expressions_through_env(path: Path) -> None:
 
 
 def run_step_script(
-    tmp_path: Path, workflow: str, job: str, name: str, env: dict[str, str]
+    tmp_path: Path,
+    workflow: str,
+    job: str,
+    name: str,
+    env: dict[str, str],
+    cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run one step's script the way the runner's default bash shell does.
 
@@ -1408,6 +1413,7 @@ def run_step_script(
         job: The job id.
         name: The step name.
         env: Environment values the step's env block would set.
+        cwd: The directory the script runs in. None keeps the test's own.
 
     Returns:
         The completed process.
@@ -1419,6 +1425,7 @@ def run_step_script(
     return subprocess.run(  # noqa: S603
         ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
         env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", **env},
+        cwd=cwd,
         capture_output=True,
         text=True,
         check=False,
@@ -1442,3 +1449,78 @@ def test_command_inputs_run_as_scripts_and_stop_at_the_first_failure(tmp_path: P
     )
     assert result.returncode != 0
     assert result.stdout.splitlines() == ["one"]
+
+
+TOOLING_UV_INSTALLS = [
+    ("code-scanning.yml", "semgrep", "Install Semgrep from its lockfile"),
+    ("ci.yml", "semgrep-gate", "Install Semgrep from its lockfile"),
+    ("mutation.yml", "mutation", "Install mutmut from its lockfile"),
+]
+UV_CONFIG_STUB = """#!/bin/bash
+if [ "${UV_NO_CONFIG:-}" != "1" ] && [ -f uv.toml ]; then
+  echo "error: No solution found when resolving dependencies" >&2
+  exit 1
+fi
+printf "%s\\n" "$*"
+"""
+
+
+def tooling_install_step(workflow: str, job: str, name: str) -> dict[str, object]:
+    """Return one step that installs shared tooling with uv.
+
+    Args:
+        workflow: The workflow file name under .github/workflows.
+        job: The job id.
+        name: The step name.
+
+    Returns:
+        The step mapping.
+    """
+    matches = [step for step in load_steps(workflow_jobs(workflow)[job]) if step.get("name") == name]
+    assert len(matches) == 1
+    return matches[0]
+
+
+def test_every_hash_pinned_uv_install_is_a_known_tooling_install() -> None:
+    """Each uv pip install of a hashed tooling lockfile is covered by the isolation checks."""
+    found: list[tuple[str, str, str]] = []
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        for job_id, job in workflow_jobs(path.name).items():
+            for step in load_steps(job):
+                script = step.get("run")
+                if isinstance(script, str) and "uv pip install --require-hashes" in script:
+                    found.append((path.name, job_id, str(step.get("name"))))
+    assert sorted(found) == sorted(TOOLING_UV_INSTALLS)
+
+
+@pytest.mark.parametrize(("workflow", "job", "name"), TOOLING_UV_INSTALLS)
+def test_tooling_uv_installs_ignore_the_caller_uv_config(
+    tmp_path: Path, workflow: str, job: str, name: str
+) -> None:
+    """A caller's uv.toml, such as an exclude-newer cooldown, cannot break a tooling install."""
+    step = tooling_install_step(workflow, job, name)
+    environment = step.get("env")
+    assert isinstance(environment, dict)
+    stub = tmp_path / "uv"
+    stub.write_text(UV_CONFIG_STUB, encoding="utf-8")
+    stub.chmod(0o755)
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    (caller / "uv.toml").write_text('exclude-newer = "7 days"\n', encoding="utf-8")
+    step_env = {key: str(value) for key, value in environment.items()}
+    result = run_step_script(
+        tmp_path,
+        workflow,
+        job,
+        name,
+        {**step_env, "RUNNER_TEMP": str(tmp_path), "GITHUB_PATH": str(tmp_path / "github_path")},
+        cwd=caller,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "pip install --require-hashes -r" in result.stdout
+
+
+def test_semgrep_install_runs_outside_the_caller_checkout() -> None:
+    """The shared Semgrep install runs from the runner temp directory, not the caller's repo."""
+    step = tooling_install_step(*TOOLING_UV_INSTALLS[0])
+    assert step.get("working-directory") == "${{ runner.temp }}"

@@ -2451,6 +2451,8 @@ mutmut and Stryker install from hash-pinned lockfiles in this repository's `tool
 and `tools/stryker` at `tooling-ref`. mutmut is installed into the project's uv environment
 after `install-command`; Stryker is installed under `node_modules/.mutation-stryker` without
 its peer dependencies, so the Vitest or Jest runner resolves the project's own test runner.
+Since 3.104.0 (PLAT-559) mutmut installs with `UV_NO_CONFIG=1`, so the project's
+`[tool.uv]` or `uv.toml`, such as an `exclude-newer` cooldown, cannot change how it resolves.
 Configure what is mutated in the project: `[tool.mutmut]` in `pyproject.toml`, or a
 `stryker.config.*` file or `stryker-args`.
 
@@ -2543,7 +2545,7 @@ gets a read-only token, so its analysis runs but nothing is uploaded.
 | --- | --- |
 | `Detect CodeQL languages` | Reads `languages`, or detects `python`, `javascript-typescript`, `go` and `actions` from the files git tracks. |
 | `CodeQL (<language>)` | One job per language: `init` and `analyze` from `github/codeql-action`. Go builds with `autobuild`, the rest with `build-mode: none`. Category `/language:<language>`. |
-| `Semgrep` | Semgrep OSS from the hash-pinned `tools/semgrep/requirements.txt` at `tooling-ref`, with `--metrics=off`. Registry rulesets download anonymously: no Semgrep login, no token, no Semgrep App. A `.semgrep/` directory at the repository root is added as a config when present. `tools/semgrep/sarif_gate.py` writes a findings-per-level table to the job summary, then `upload-sarif` uploads under the category `semgrep`. |
+| `Semgrep` | Semgrep OSS from the hash-pinned `tools/semgrep/requirements.txt` at `tooling-ref`, with `--metrics=off`. Registry rulesets download anonymously: no Semgrep login, no token, no Semgrep App. A `.semgrep/` directory at the repository root is added as a config when present. `tools/semgrep/sarif_gate.py` writes a findings-per-level table to the job summary, then `upload-sarif` uploads under the category `semgrep`. Since 3.104.0 (PLAT-559) the install runs from `$RUNNER_TEMP` with `UV_NO_CONFIG=1`, so the caller's `[tool.uv]`, `uv.toml` or index settings, such as an `exclude-newer` cooldown, cannot break it. |
 
 Only the CodeQL and Semgrep jobs hold `security-events: write`; the workflow default and the
 detect job hold `contents: read`.
