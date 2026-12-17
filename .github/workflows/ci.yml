@@ -39,6 +39,23 @@ jobs:
       test-command: ""
       build-command: ""
 
+  typescript-ci-shards:
+    name: TypeScript CI with sharded Vitest and Playwright
+    uses: ./.github/workflows/typescript-ci.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      working-directory: tests/fixtures/shards-caller
+      lint-command: ""
+      typecheck-command: ""
+      test-command: npm run test:run -- --coverage
+      coverage_min_lines: "90"
+      vitest-shards: 3
+      build-command: ""
+      run-playwright: true
+      playwright-shards: 3
+
   terraform-lint-clean:
     name: Terraform lint on a clean fixture
     uses: ./.github/workflows/terraform-lint.yml
@@ -327,7 +344,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, action-tests]
     if: always()
     steps:
       - name: Check out the repository

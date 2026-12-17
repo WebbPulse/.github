@@ -1,0 +1,14 @@
+{
+  "name": "shards-caller-fixture",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:run": "vitest run"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@vitest/coverage-v8": "5.1.2",
+    "vitest": "5.1.2"
+  }
+}

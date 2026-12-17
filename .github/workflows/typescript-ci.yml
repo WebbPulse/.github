@@ -69,6 +69,20 @@ on:
         type: string
         required: false
         default: ""
+      vitest-shards:
+        description: >-
+          How many parallel jobs run the Vitest unit tests, from 1 to 8. 1, the default,
+          runs test-command once in the main job. Above 1, each "Unit tests (shard i of n)"
+          job runs test-command with --shard=i/n and the blob reporter while the main job
+          runs the other checks, and a "Unit test report" job merges the shards with
+          vitest --merge-reports, which enforces the vitest.config coverage thresholds on
+          the whole suite and feeds the coverage gate. test-command must run Vitest 1 or
+          later and accept appended Vitest flags; an npm command gets a -- separator when it
+          has none. Each shard zeroes the four global coverage thresholds, which only the
+          merged report can meet.
+        type: number
+        required: false
+        default: 1
       property_tests:
         description: >-
           Run the fast-check property tests in their own Property tests job, which
@@ -156,6 +170,18 @@ on:
         type: string
         required: false
         default: "npx playwright test"
+      playwright-shards:
+        description: >-
+          How many parallel jobs run the Playwright tests, from 1 to 8. 1, the default,
+          runs playwright-command once in the "Playwright end to end tests" job. Above 1,
+          each "Playwright end to end tests (shard i of n)" job runs playwright-command with
+          --shard=i/n and the list and blob reporters, and a "Playwright report" job merges
+          the shards with playwright merge-reports into one HTML report, uploaded under the
+          usual report name. playwright-command must run playwright test and accept
+          appended flags; an npm command gets a -- separator when it has none.
+        type: number
+        required: false
+        default: 1
       playwright-browsers:
         description: "Browsers passed to playwright install."
         type: string
@@ -227,6 +253,7 @@ on:
         description: >-
           Ref of WebbPulse/.github whose tools/madge lockfile the circular-imports check
           installs madge from, whose tools/coverage-gate checks the coverage thresholds,
+          whose tools/test-shards builds the sharded Vitest and Playwright commands,
           whose tools/property-tests resolves the property test settings, and whose actions/all-needs-passed gates the all-checks-passed job. Empty,
           the default, uses the commit this workflow was called at (job.workflow_sha),
           so a caller that pins uses: by SHA runs checker code from that same SHA. Set
@@ -478,13 +505,13 @@ jobs:
         run: eval "$TYPECHECK_COMMAND"
 
       - name: Unit tests
-        if: inputs.test-command != ''
+        if: inputs.test-command != '' && inputs.vitest-shards == 1
         env:
           TEST_COMMAND: ${{ inputs.test-command }}
         run: eval "$TEST_COMMAND"
 
       - name: Gate the unit test coverage
-        if: inputs.test-command != '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '')
+        if: inputs.test-command != '' && inputs.vitest-shards == 1 && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '')
         env:
           MIN_LINES: ${{ inputs.coverage_min_lines }}
           MIN_BRANCHES: ${{ inputs.coverage_min_branches }}
@@ -564,13 +591,17 @@ jobs:
           esac
 
   playwright:
-    name: Playwright end to end tests
+    name: ${{ inputs.playwright-shards == 1 && 'Playwright end to end tests' || format('Playwright end to end tests (shard {0} of {1})', matrix.shard, inputs.playwright-shards) }}
     if: inputs.run-playwright
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON('{"1":[1],"2":[1,2],"3":[1,2,3],"4":[1,2,3,4],"5":[1,2,3,4,5],"6":[1,2,3,4,5,6],"7":[1,2,3,4,5,6,7],"8":[1,2,3,4,5,6,7,8]}')[format('{0}', inputs.playwright-shards)] || fromJSON('[0]') }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -723,19 +754,282 @@ jobs:
           eval "set -- $PLAYWRIGHT_BROWSERS"
           npx --no playwright install --with-deps "$@"
 
-      - name: Run Playwright tests
+
+      - name: Resolve the tooling ref
+        if: inputs.playwright-shards != 1
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the shard tooling
+        if: inputs.playwright-shards != 1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .typescript-ci-tooling
+          sparse-checkout: |
+            tools/test-shards
+          persist-credentials: false
+
+      - name: Move the shard tooling out of the workspace
+        if: inputs.playwright-shards != 1
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .typescript-ci-tooling/tools/test-shards "$RUNNER_TEMP/test-shards"
+          rm -rf .typescript-ci-tooling
+
+      - name: Plan the shard
+        id: plan
+        if: inputs.playwright-shards != 1
         env:
           PLAYWRIGHT_COMMAND: ${{ inputs.playwright-command }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.playwright-shards }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/test-shards/test_shards.py" playwright-shard \
+            --playwright-command "$PLAYWRIGHT_COMMAND" \
+            --index "$SHARD_INDEX" \
+            --count "$SHARD_COUNT" \
+            --working-directory "$WORKING_DIRECTORY"
+
+      - name: Run Playwright tests
+        env:
+          PLAYWRIGHT_COMMAND: ${{ inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command }}
+          PLAYWRIGHT_BLOB_OUTPUT_DIR: ${{ inputs.playwright-shards != 1 && format('{0}/playwright-blobs', runner.temp) || '' }}
         run: eval "$PLAYWRIGHT_COMMAND"
 
       - name: Upload the Playwright report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ steps.report-name.outputs.name }}
+          name: ${{ inputs.playwright-shards == 1 && steps.report-name.outputs.name || format('{0}-shard-{1}', steps.report-name.outputs.name, matrix.shard) }}
           path: |
             ${{ inputs.working-directory }}/playwright-report/
             ${{ inputs.working-directory }}/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload the shard blob report
+        if: always() && inputs.playwright-shards != 1 && steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/playwright-blobs/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  playwright-report:
+    name: Playwright report
+    needs: [playwright]
+    if: always() && inputs.run-playwright && inputs.playwright-shards != 1 && needs.playwright.result != 'cancelled' && needs.playwright.result != 'skipped'
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Name the Playwright report
+        id: report-name
+        working-directory: .
+        env:
+          REPORT_NAME: ${{ inputs.playwright-report-name }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          name="$REPORT_NAME"
+          if [ -z "$name" ]; then
+            suffix="$(printf '%s' "$WORKING_DIRECTORY" | sed -E 's#^(\./)+##; s#[^A-Za-z0-9._-]+#-#g; s#^[-.]+##; s#[-.]+$##')"
+            name="playwright-report${suffix:+-$suffix}"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable corepack for pnpm
+        if: inputs.package-manager == 'pnpm'
+        run: corepack enable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || format('{0}/{1}', inputs.working-directory, inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json') }}
+
+      - name: Validate the CodeArtifact inputs
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          AWS_REGION_INPUT: ${{ inputs.aws-region }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -n "$CODEARTIFACT_REPOSITORY" ] || MISSING="$MISSING codeartifact-repository"
+          [ -n "$AWS_REGION_INPUT" ] || MISSING="$MISSING aws-region"
+          if [ -n "$MISSING" ]; then
+            echo "codeartifact-domain is set, so these inputs are required too:$MISSING"
+            exit 1
+          fi
+          if [ -z "$CODEARTIFACT_NAMESPACE" ]; then
+            echo "::error::codeartifact-namespace is empty. Pass the npm scope to bind, for example @webbpulse. Without it the npm login rewrites the default registry and proxies the whole public npm registry through CodeArtifact."
+            exit 1
+          fi
+          case "$CODEARTIFACT_NAMESPACE" in
+            @*) ;;
+            *)
+              echo "::error::codeartifact-namespace must start with @, got $CODEARTIFACT_NAMESPACE."
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+          else
+            echo "Reading CodeArtifact through this repository's CI role."
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials for CodeArtifact
+        if: inputs.codeartifact-domain != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+      - name: Log in to CodeArtifact for npm
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          aws codeartifact login \
+            --tool npm \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --repository "$CODEARTIFACT_REPOSITORY" \
+            --namespace "$CODEARTIFACT_NAMESPACE"
+
+      - name: Install dependencies
+        env:
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          if [ -n "$INSTALL_COMMAND" ]; then
+            eval "$INSTALL_COMMAND"
+          elif [ "$PACKAGE_MANAGER" = "pnpm" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          else
+            npm ci --no-progress
+          fi
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the shard tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .typescript-ci-tooling
+          sparse-checkout: |
+            tools/test-shards
+          persist-credentials: false
+
+      - name: Move the shard tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .typescript-ci-tooling/tools/test-shards "$RUNNER_TEMP/test-shards"
+          rm -rf .typescript-ci-tooling
+
+      - name: Plan the merge
+        id: plan
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/test-shards/test_shards.py" playwright-merge \
+            --blob-dir "$RUNNER_TEMP/playwright-blobs" \
+            --working-directory "$WORKING_DIRECTORY" \
+            --workspace "$GITHUB_WORKSPACE"
+
+      - name: Download the shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ steps.plan.outputs.pattern }}
+          path: ${{ runner.temp }}/playwright-blobs
+          merge-multiple: true
+
+      - name: Merge the Playwright reports
+        env:
+          MERGE_COMMAND: ${{ steps.plan.outputs.command }}
+          PLAYWRIGHT_HTML_OPEN: never
+        run: eval "$MERGE_COMMAND"
+
+      - name: Upload the Playwright report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.report-name.outputs.name }}
+          path: ${{ inputs.working-directory }}/playwright-report/
           retention-days: 7
           if-no-files-found: ignore
 
@@ -906,11 +1200,395 @@ jobs:
           PROPERTY_TESTS_COMMAND: ${{ inputs.property_tests_command }}
         run: eval "$PROPERTY_TESTS_COMMAND"
 
+  vitest-shards:
+    name: Unit tests (shard ${{ matrix.shard }} of ${{ inputs.vitest-shards }})
+    if: inputs.test-command != '' && inputs.vitest-shards != 1
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON('{"2":[1,2],"3":[1,2,3],"4":[1,2,3,4],"5":[1,2,3,4,5],"6":[1,2,3,4,5,6],"7":[1,2,3,4,5,6,7],"8":[1,2,3,4,5,6,7,8]}')[format('{0}', inputs.vitest-shards)] || fromJSON('[0]') }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable corepack for pnpm
+        if: inputs.package-manager == 'pnpm'
+        run: corepack enable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || format('{0}/{1}', inputs.working-directory, inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json') }}
+
+      - name: Validate the CodeArtifact inputs
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          AWS_REGION_INPUT: ${{ inputs.aws-region }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -n "$CODEARTIFACT_REPOSITORY" ] || MISSING="$MISSING codeartifact-repository"
+          [ -n "$AWS_REGION_INPUT" ] || MISSING="$MISSING aws-region"
+          if [ -n "$MISSING" ]; then
+            echo "codeartifact-domain is set, so these inputs are required too:$MISSING"
+            exit 1
+          fi
+          if [ -z "$CODEARTIFACT_NAMESPACE" ]; then
+            echo "::error::codeartifact-namespace is empty. Pass the npm scope to bind, for example @webbpulse. Without it the npm login rewrites the default registry and proxies the whole public npm registry through CodeArtifact."
+            exit 1
+          fi
+          case "$CODEARTIFACT_NAMESPACE" in
+            @*) ;;
+            *)
+              echo "::error::codeartifact-namespace must start with @, got $CODEARTIFACT_NAMESPACE."
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+          else
+            echo "Reading CodeArtifact through this repository's CI role."
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials for CodeArtifact
+        if: inputs.codeartifact-domain != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+      - name: Log in to CodeArtifact for npm
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          aws codeartifact login \
+            --tool npm \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --repository "$CODEARTIFACT_REPOSITORY" \
+            --namespace "$CODEARTIFACT_NAMESPACE"
+
+      - name: Install dependencies
+        env:
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          if [ -n "$INSTALL_COMMAND" ]; then
+            eval "$INSTALL_COMMAND"
+          elif [ "$PACKAGE_MANAGER" = "pnpm" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          else
+            npm ci --no-progress
+          fi
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the shard tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .typescript-ci-tooling
+          sparse-checkout: |
+            tools/test-shards
+            tools/coverage-gate
+          persist-credentials: false
+
+      - name: Move the shard tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .typescript-ci-tooling/tools/test-shards "$RUNNER_TEMP/test-shards"
+          mv .typescript-ci-tooling/tools/coverage-gate "$RUNNER_TEMP/coverage-gate"
+          rm -rf .typescript-ci-tooling
+
+      - name: Plan the shard
+        id: plan
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ inputs.vitest-shards }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/test-shards/test_shards.py" vitest-shard \
+            --test-command "$TEST_COMMAND" \
+            --index "$SHARD_INDEX" \
+            --count "$SHARD_COUNT" \
+            --blob-dir "$RUNNER_TEMP/vitest-blobs" \
+            --working-directory "$WORKING_DIRECTORY"
+
+      - name: Unit tests
+        env:
+          SHARD_COMMAND: ${{ steps.plan.outputs.command }}
+        run: eval "$SHARD_COMMAND"
+
+      - name: Upload the shard report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ runner.temp }}/vitest-blobs/
+          retention-days: 1
+          if-no-files-found: error
+
+  vitest-report:
+    name: Unit test report
+    needs: [vitest-shards]
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Enable corepack for pnpm
+        if: inputs.package-manager == 'pnpm'
+        run: corepack enable
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || format('{0}/{1}', inputs.working-directory, inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json') }}
+
+      - name: Validate the CodeArtifact inputs
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          AWS_REGION_INPUT: ${{ inputs.aws-region }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          MISSING=""
+          [ -n "$CODEARTIFACT_REPOSITORY" ] || MISSING="$MISSING codeartifact-repository"
+          [ -n "$AWS_REGION_INPUT" ] || MISSING="$MISSING aws-region"
+          if [ -n "$MISSING" ]; then
+            echo "codeartifact-domain is set, so these inputs are required too:$MISSING"
+            exit 1
+          fi
+          if [ -z "$CODEARTIFACT_NAMESPACE" ]; then
+            echo "::error::codeartifact-namespace is empty. Pass the npm scope to bind, for example @webbpulse. Without it the npm login rewrites the default registry and proxies the whole public npm registry through CodeArtifact."
+            exit 1
+          fi
+          case "$CODEARTIFACT_NAMESPACE" in
+            @*) ;;
+            *)
+              echo "::error::codeartifact-namespace must start with @, got $CODEARTIFACT_NAMESPACE."
+              exit 1
+              ;;
+          esac
+
+      - name: Resolve the CodeArtifact role
+        if: inputs.codeartifact-domain != ''
+        env:
+          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
+          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
+          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+        run: |
+          set -euo pipefail
+          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+            exit 1
+          fi
+          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+          fi
+          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+            exit 1
+          fi
+          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+          else
+            echo "Reading CodeArtifact through this repository's CI role."
+          fi
+          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+      - name: Configure AWS credentials for CodeArtifact
+        if: inputs.codeartifact-domain != ''
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+      - name: Log in to CodeArtifact for npm
+        if: inputs.codeartifact-domain != ''
+        env:
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+          CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        run: |
+          set -euo pipefail
+          aws codeartifact login \
+            --tool npm \
+            --domain "$CODEARTIFACT_DOMAIN" \
+            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+            --repository "$CODEARTIFACT_REPOSITORY" \
+            --namespace "$CODEARTIFACT_NAMESPACE"
+
+      - name: Install dependencies
+        env:
+          NPM_CONFIG_AUDIT: "false"
+          NPM_CONFIG_FUND: "false"
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          if [ -n "$INSTALL_COMMAND" ]; then
+            eval "$INSTALL_COMMAND"
+          elif [ "$PACKAGE_MANAGER" = "pnpm" ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          else
+            npm ci --no-progress
+          fi
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the shard tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .typescript-ci-tooling
+          sparse-checkout: |
+            tools/test-shards
+            tools/coverage-gate
+          persist-credentials: false
+
+      - name: Move the shard tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .typescript-ci-tooling/tools/test-shards "$RUNNER_TEMP/test-shards"
+          mv .typescript-ci-tooling/tools/coverage-gate "$RUNNER_TEMP/coverage-gate"
+          rm -rf .typescript-ci-tooling
+
+      - name: Plan the merge
+        id: plan
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/test-shards/test_shards.py" vitest-merge \
+            --test-command "$TEST_COMMAND" \
+            --blob-dir "$RUNNER_TEMP/vitest-blobs" \
+            --working-directory "$WORKING_DIRECTORY" \
+            --workspace "$GITHUB_WORKSPACE"
+
+      - name: Download the shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ steps.plan.outputs.pattern }}
+          path: ${{ runner.temp }}/vitest-blobs
+          merge-multiple: true
+
+      - name: Merge the unit test reports
+        env:
+          MERGE_COMMAND: ${{ steps.plan.outputs.command }}
+        run: eval "$MERGE_COMMAND"
+
+      - name: Gate the unit test coverage
+        if: inputs.coverage_min_lines != '' || inputs.coverage_min_branches != ''
+        env:
+          MIN_LINES: ${{ inputs.coverage_min_lines }}
+          MIN_BRANCHES: ${{ inputs.coverage_min_branches }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/coverage-gate/coverage_gate.py" \
+            --format vitest \
+            --report coverage \
+            --min-lines "$MIN_LINES" \
+            --min-branches "$MIN_BRANCHES" \
+            --title "TypeScript unit test coverage"
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
-    needs: [typescript-ci, playwright, property-tests]
+    needs: [typescript-ci, vitest-shards, vitest-report, playwright, playwright-report, property-tests]
     if: always()
     steps:
       - name: Resolve the tooling ref
