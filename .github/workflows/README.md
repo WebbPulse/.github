@@ -2562,7 +2562,28 @@ and `test/` directories, so findings come from product code.
 | `codeql-queries` | `""` | CodeQL query suite, for example `security-extended`; empty runs the default suite |
 | `semgrep-configs` | `p/ci p/python p/typescript p/golang p/terraform p/github-actions` | Semgrep registry rulesets or config paths |
 | `semgrep-fail-on` | `none` | `none`, `error` or `warning` |
+| `semgrep-exclude-rules` | the five rules below | Semgrep rule IDs to skip, separated by whitespace, each passed as `--exclude-rule`; empty runs every rule. Since 3.105.0 |
 | `tooling-ref` | `""` | Ref of this repository whose `tools/semgrep` runs; empty uses `job.workflow_sha` |
+
+### Excluded Semgrep rules
+
+SEC triaged every open Semgrep warning and note across the estate on 2026-12-11 (PLAT-557)
+and judged these rules noise for our stack, so `semgrep-exclude-rules` skips them by
+default. An excluded rule produces no SARIF result, so `sarif_gate.py` neither counts it nor
+fails on it, and its open alerts close as fixed on the next scan that uploads.
+
+| Rule | Why it is excluded |
+| --- | --- |
+| `terraform.aws.security.aws-lambda-x-ray-tracing-not-active.aws-lambda-x-ray-tracing-not-active` | We trace with OpenTelemetry; X-Ray is a paid feature that stays off by default. |
+| `terraform.aws.security.aws-dynamodb-table-unencrypted.aws-dynamodb-table-unencrypted` | DynamoDB always encrypts at rest; a customer-managed key is opt-in. |
+| `terraform.aws.security.aws-cloudfront-insecure-tls.aws-insecure-cloudfront-distribution-tls-version` | The default certificate cannot set a TLS version; custom domains already enforce TLSv1.2_2021 or later. |
+| `yaml.github-actions.security.audit.unsafe-add-mask-workflow-command.unsafe-add-mask-workflow-command` | Every use masks a single-line value. |
+| `yaml.github-actions.security.secrets-inherit.secrets-inherit` | Every hit calls a first-party reusable workflow that needs Environment secrets. |
+
+Rules SEC kept, whose hits are fixed instead: `run-shell-injection`,
+`github-actions-mutable-action-tag`, `aws-kms-no-rotation`, and the uv and npm cooldown
+rules. A caller that passes its own `semgrep-exclude-rules` replaces the default, so copy
+the five IDs into the list when adding to it.
 
 ### The caller
 
@@ -3789,11 +3810,13 @@ it to `.github/dependabot.yml`, delete the entries for ecosystems the repository
 use, and point each `directory` at the right place (`directories:` with a glob such as
 `/actions/*` covers several). Keep the rest as it is:
 
-- **Cooldown on every entry.** `default-days: 5`, plus `semver-major-days: 14` where
+- **Cooldown on every entry.** `default-days: 7` (since 3.105.0, PLAT-557; it was 5), plus `semver-major-days: 14` where
   the ecosystem supports semver cooldowns (uv, pip, npm, gomod). docker, docker-compose,
   terraform and github-actions support only `default-days`, per GitHub's cooldown
   reference. A version is not proposed until it has been public for that long, so
   a hijacked release is usually caught and yanked upstream before it reaches us.
+  Seven days matches the uv `exclude-newer` window (PLAT-555), and Semgrep's
+  `dependabot-missing-cooldown` rule fires on any `default-days` below 7.
   Cooldown applies to version updates only: **security updates ignore it** and open as
   soon as an advisory is published.
 - **One `minor-patch` group per entry**, `applies-to: version-updates`, so a week of
@@ -3840,7 +3863,7 @@ is announced, and do not add the entry. Once PLAT-182 ships, this is the entry t
       day: "monday"
     open-pull-requests-limit: 5
     cooldown:
-      default-days: 5
+      default-days: 7
     groups:
       minor-patch:
         applies-to: version-updates

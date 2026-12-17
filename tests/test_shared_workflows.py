@@ -1524,3 +1524,103 @@ def test_semgrep_install_runs_outside_the_caller_checkout() -> None:
     """The shared Semgrep install runs from the runner temp directory, not the caller's repo."""
     step = tooling_install_step(*TOOLING_UV_INSTALLS[0])
     assert step.get("working-directory") == "${{ runner.temp }}"
+
+
+NOISY_SEMGREP_RULES = [
+    "terraform.aws.security.aws-lambda-x-ray-tracing-not-active.aws-lambda-x-ray-tracing-not-active",
+    "terraform.aws.security.aws-dynamodb-table-unencrypted.aws-dynamodb-table-unencrypted",
+    "terraform.aws.security.aws-cloudfront-insecure-tls.aws-insecure-cloudfront-distribution-tls-version",
+    "yaml.github-actions.security.audit.unsafe-add-mask-workflow-command.unsafe-add-mask-workflow-command",
+    "yaml.github-actions.security.secrets-inherit.secrets-inherit",
+]
+
+
+def code_scanning_input_default(name: str) -> str:
+    """Return the default of one code-scanning.yml workflow_call input.
+
+    Args:
+        name: The input name.
+
+    Returns:
+        The input's default value.
+    """
+    workflow = parse((WORKFLOWS / "code-scanning.yml").read_text(encoding="utf-8"))
+    on = workflow[True] if True in workflow else workflow["on"]
+    assert isinstance(on, dict)
+    default = on["workflow_call"]["inputs"][name]["default"]
+    assert isinstance(default, str)
+    return default
+
+
+def semgrep_arguments(tmp_path: Path, exclude_rules: str) -> list[str]:
+    """Run the Run Semgrep step against a stub semgrep and return its arguments.
+
+    Args:
+        tmp_path: A scratch directory for the stub and the scan root.
+        exclude_rules: The value semgrep-exclude-rules resolved to.
+
+    Returns:
+        The arguments the step passed to semgrep, one per entry.
+    """
+    stub = tmp_path / "semgrep"
+    stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n', encoding="utf-8")
+    stub.chmod(0o755)
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    result = run_step_script(
+        tmp_path,
+        "code-scanning.yml",
+        "semgrep",
+        "Run Semgrep",
+        {
+            "SEMGREP_CONFIGS": "p/ci p/terraform",
+            "SEMGREP_EXCLUDE_RULES": exclude_rules,
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        cwd=caller,
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+def excluded_rules(arguments: list[str]) -> list[str]:
+    """Collect the rule IDs passed with --exclude-rule.
+
+    Args:
+        arguments: The semgrep arguments in order.
+
+    Returns:
+        Each value that follows an --exclude-rule flag.
+    """
+    return [arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == "--exclude-rule"]
+
+
+def test_semgrep_excludes_the_noisy_rules_by_default() -> None:
+    """The default exclude list is exactly the rules SEC judged noise."""
+    assert code_scanning_input_default("semgrep-exclude-rules").split() == NOISY_SEMGREP_RULES
+
+
+def test_semgrep_passes_each_excluded_rule_to_the_scan(tmp_path: Path) -> None:
+    """Every default rule reaches semgrep scan as its own --exclude-rule."""
+    arguments = semgrep_arguments(tmp_path, code_scanning_input_default("semgrep-exclude-rules"))
+    assert arguments[0] == "scan"
+    assert excluded_rules(arguments) == NOISY_SEMGREP_RULES
+    assert arguments[-1] == "."
+
+
+def test_semgrep_runs_every_rule_when_the_exclude_list_is_empty(tmp_path: Path) -> None:
+    """An empty semgrep-exclude-rules passes no --exclude-rule and keeps the configs."""
+    arguments = semgrep_arguments(tmp_path, "")
+    assert excluded_rules(arguments) == []
+    assert "--exclude-rule" not in arguments
+    assert arguments.count("--config") == 2
+
+
+@pytest.mark.parametrize("path", [ROOT / "templates" / "dependabot.yml", ROOT / ".github" / "dependabot.yml"])
+def test_dependabot_cooldown_is_at_least_seven_days(path: Path) -> None:
+    """Every Dependabot entry waits seven days, which the cooldown rule and PLAT-555 require."""
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    updates = config["updates"]
+    assert updates
+    for update in updates:
+        assert update["cooldown"]["default-days"] >= 7, update["package-ecosystem"]

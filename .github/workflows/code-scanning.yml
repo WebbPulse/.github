@@ -34,6 +34,20 @@ on:
         type: string
         required: false
         default: "none"
+      semgrep-exclude-rules:
+        description: >-
+          Semgrep rule IDs to skip, separated by whitespace, each passed as
+          --exclude-rule. Use the full registry ID. The default drops the rules SEC
+          judged noise for the estate (PLAT-557); pass an empty string to run every
+          rule, or a longer list to add to it.
+        type: string
+        required: false
+        default: >-
+          terraform.aws.security.aws-lambda-x-ray-tracing-not-active.aws-lambda-x-ray-tracing-not-active
+          terraform.aws.security.aws-dynamodb-table-unencrypted.aws-dynamodb-table-unencrypted
+          terraform.aws.security.aws-cloudfront-insecure-tls.aws-insecure-cloudfront-distribution-tls-version
+          yaml.github-actions.security.audit.unsafe-add-mask-workflow-command.unsafe-add-mask-workflow-command
+          yaml.github-actions.security.secrets-inherit.secrets-inherit
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/semgrep runs. Empty, the default, uses the
@@ -211,6 +225,7 @@ jobs:
         id: semgrep
         env:
           SEMGREP_CONFIGS: ${{ inputs.semgrep-configs }}
+          SEMGREP_EXCLUDE_RULES: ${{ inputs.semgrep-exclude-rules }}
           SEMGREP_SEND_METRICS: "off"
           SEMGREP_ENABLE_VERSION_CHECK: "0"
         run: |
@@ -227,6 +242,10 @@ jobs:
             echo "::error::semgrep-configs is empty and there is no .semgrep directory."
             exit 1
           fi
+          read -r -a excluded <<< "$SEMGREP_EXCLUDE_RULES"
+          for rule in ${excluded[@]+"${excluded[@]}"}; do
+            args+=(--exclude-rule "$rule")
+          done
           semgrep scan --metrics=off "${args[@]}" --sarif-output "$RUNNER_TEMP/semgrep.sarif" .
 
       - name: Summarise Semgrep findings
