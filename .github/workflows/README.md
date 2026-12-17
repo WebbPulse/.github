@@ -1074,7 +1074,7 @@ ENV DEPLOY_COMMIT_SHA=$DEPLOY_COMMIT_SHA
 
 `/health` then reads it under the same contract as
 [`python-lambda-zip.yml`](#the-deployed-commit-in-the-zip): the environment variable first, then
-`$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`, otherwise no commit. A Dockerfile without the
+`$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`, otherwise `commit: null`. A Dockerfile without the
 lines builds exactly as before.
 
 ### The serial chain
@@ -1555,8 +1555,9 @@ Since PLAT-737. The build writes the commit it was built from, the full 40 chara
 sha with no newline, to a file named `DEPLOY_COMMIT_SHA` at the zip root, so `/health`
 can report which commit is serving. The file sits in the Lambda task root, and the
 reader contract every backend follows is: the `DEPLOY_COMMIT_SHA` environment variable
-first, then `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`, otherwise `commit: null` (or the field
-left out). The stamp is baked into the artifact rather than set on the function
+first, then `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`, otherwise `commit: null`. A reader of
+`/health` treats a missing field, `null` and anything that is not a 40 character hex sha
+the same way: unknown, which is reported and never fails a check. The stamp is baked into the artifact rather than set on the function
 configuration so it needs no Terraform module change and cannot drift from the code
 that is actually running.
 
