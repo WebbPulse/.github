@@ -2562,7 +2562,7 @@ and `test/` directories, so findings come from product code.
 | `codeql-queries` | `""` | CodeQL query suite, for example `security-extended`; empty runs the default suite |
 | `semgrep-configs` | `p/ci p/python p/typescript p/golang p/terraform p/github-actions` | Semgrep registry rulesets or config paths |
 | `semgrep-fail-on` | `none` | `none`, `error` or `warning` |
-| `semgrep-exclude-rules` | the five rules below | Semgrep rule IDs to skip, separated by whitespace, each passed as `--exclude-rule`; empty runs every rule. Since 3.105.0 |
+| `semgrep-exclude-rules` | the five rules below | Semgrep rule IDs to skip, separated by whitespace, each passed as `--exclude-rule`; empty runs every rule. Since 3.106.0 |
 | `tooling-ref` | `""` | Ref of this repository whose `tools/semgrep` runs; empty uses `job.workflow_sha` |
 
 ### Excluded Semgrep rules
@@ -3810,7 +3810,7 @@ it to `.github/dependabot.yml`, delete the entries for ecosystems the repository
 use, and point each `directory` at the right place (`directories:` with a glob such as
 `/actions/*` covers several). Keep the rest as it is:
 
-- **Cooldown on every entry.** `default-days: 7` (since 3.105.0, PLAT-557; it was 5), plus `semver-major-days: 14` where
+- **Cooldown on every entry.** `default-days: 7` (since 3.106.0, PLAT-557; it was 5), plus `semver-major-days: 14` where
   the ecosystem supports semver cooldowns (uv, pip, npm, gomod). docker, docker-compose,
   terraform and github-actions support only `default-days`, per GitHub's cooldown
   reference. A version is not proposed until it has been public for that long, so
