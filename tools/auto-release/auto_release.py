@@ -11,13 +11,17 @@ auto-release.yml, which hands it to release-branch.yml, with a pull request body
 lists the promoted commit, the pull requests and tickets it carries and the commits left
 behind.
 
+A repository whose config sets `frozen` is skipped by every stage: no release is cut,
+superseded or merged.
+
 The merger (`--stage merge`) runs for each repository whose config sets `auto_merge` to
 `true` (live) or `"dry-run"` (judged and reported, never written). It honours a
 `release-freeze` status someone set to failure on the staging head or the release head,
 then puts its own pending `release-freeze` status on the staging head and judges the open
-release pull request's gates: both checks green on the head, the head still a last known
-good staging commit, a CLEAN merge state, a production plan with no destroy or replace
-unless a pull request in the batch carries `allow-destroy`, and no workflow changes. It
+release pull request's gates: `all-checks-passed` and, for a product with a staging
+workspace, `e2e (staging)` green on the head, the head still a last known good staging
+commit, a CLEAN merge state, a production plan that did not error and destroys or replaces
+nothing outside the repository's `plan_allowlist`, and no workflow changes. It
 merges as a merge commit when every gate holds. After a merge it asserts that `main` gained
 nothing but the merge commit, and hands the rule suite check to the owning orchestrator,
 since the release App holds no Administration permission. A failing gate is commented on
@@ -30,6 +34,7 @@ matrix without calling the API.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
@@ -53,7 +58,6 @@ PLANE_APP = "webbpulse-terraform"
 PLANE_CHECK = "webbpulse-terraform"
 FREEZE_CONTEXT = "release-freeze"
 FROZEN_STATES = frozenset({"failure", "error"})
-ALLOW_DESTROY_LABEL = "allow-destroy"
 GATE_MARKER = "<!-- auto-release-gates -->"
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISSUE_PATTERN = re.compile(r"^([A-Z][A-Z0-9]*)-[1-9][0-9]*$")
@@ -61,6 +65,10 @@ WORKSPACE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 TICKET_PATTERN = re.compile(r"\b([A-Z][A-Z0-9]+-[1-9][0-9]*)\b")
 PULL_PATTERN = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
 DESTROY_PATTERN = re.compile(r"\b([0-9]+) to destroy\b")
+NO_CHANGES_PATTERN = re.compile(r"\bTerraform plan: no changes\.")
+RESOURCE_REMOVAL_PATTERN = re.compile(
+    r"^\s*#\s+(\S+)\s+(?:will be destroyed|must be replaced)\b", re.MULTILINE
+)
 MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
@@ -392,6 +400,8 @@ class Target(TypedDict):
         production_workspace: The plane workspace whose plan gates the merge, if any.
         frozen: Whether the repository is skipped by the planner and the merger, so no
             release is cut, superseded or merged while its staging is frozen.
+        plan_allowlist: Resource address patterns, in fnmatch syntax, that the
+            production plan may destroy or replace without holding the merge.
     """
 
     repository: str
@@ -401,6 +411,7 @@ class Target(TypedDict):
     staging_workspace: str | None
     production_workspace: str | None
     frozen: bool
+    plan_allowlist: tuple[str, ...]
 
 
 class MatrixEntry(TypedDict):
@@ -626,7 +637,30 @@ def _target(entry: object, path: Path) -> Target:
         staging_workspace=_workspace(fields, "staging_workspace", repository, path),
         production_workspace=_workspace(fields, "production_workspace", repository, path),
         frozen=_frozen(fields.get("frozen", False), repository, path),
+        plan_allowlist=_plan_allowlist(fields.get("plan_allowlist", []), repository, path),
     )
+
+
+def _plan_allowlist(value: object, repository: str, path: Path) -> tuple[str, ...]:
+    """Validate the plan_allowlist field.
+
+    Args:
+        value: The decoded field; absent is an empty list.
+        repository: The entry's repository, for error messages.
+        path: The config file, for error messages.
+
+    Returns:
+        The resource address patterns.
+
+    Raises:
+        ConfigError: When the field is not a list of non-empty strings.
+    """
+    if isinstance(value, list):
+        patterns = cast("list[object]", value)
+        if all(isinstance(pattern, str) and pattern.strip() for pattern in patterns):
+            return tuple(str(pattern) for pattern in patterns)
+    message = f"{path}: {repository} plan_allowlist must be a list of address patterns."
+    raise ConfigError(message)
 
 
 def _frozen(value: object, repository: str, path: Path) -> bool:
@@ -1312,25 +1346,29 @@ def summary(decisions: list[Decision], mode: Mode) -> str:
     return "\n".join(lines) + "\n"
 
 
-def checks_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
-    """Require both release checks green on the pull request head.
+def checks_gate(api: GitHub, target: Target, head_sha: str) -> Gate:
+    """Require the release checks green on the pull request head.
+
+    A product with no staging workspace, such as Omnissiah, has no staging deploy to
+    test end to end, so it gates on `all-checks-passed` alone.
 
     Args:
         api: The GitHub client.
-        repository: The repository as owner/name.
+        target: The repository.
         head_sha: The pull request head.
 
     Returns:
         The gate.
     """
-    states = {
-        ALL_CHECKS: all_checks_state(api, repository, head_sha),
-        E2E_CHECK: check_state(api, repository, head_sha, E2E_CHECK),
-    }
+    repository = target["repository"]
+    states = {ALL_CHECKS: all_checks_state(api, repository, head_sha)}
+    if target["staging_workspace"] is not None:
+        states[E2E_CHECK] = check_state(api, repository, head_sha, E2E_CHECK)
     failing = [f"`{name}` is {state}" for name, state in states.items() if state != "success"]
     if failing:
         return Gate("checks", passed=False, detail=f"{'; '.join(failing)} on the head.")
-    return Gate("checks", passed=True, detail=f"`{ALL_CHECKS}` and `{E2E_CHECK}` passed.")
+    names = " and ".join(f"`{name}`" for name in states)
+    return Gate("checks", passed=True, detail=f"{names} passed.")
 
 
 MERGE_STATE_HOLDS = {
@@ -1444,23 +1482,6 @@ def release_freeze_gate(api: GitHub, repository: str, shas: dict[str, str]) -> G
     return Gate("release-freeze", passed=True, detail="No release freeze is set.")
 
 
-def batch_pulls(api: GitHub, repository: str, head_sha: str) -> list[int]:
-    """List the pull requests a release carries, from its squash-merge subjects.
-
-    Args:
-        api: The GitHub client.
-        repository: The repository as owner/name.
-        head_sha: The release head.
-
-    Returns:
-        The pull request numbers.
-    """
-    compare = _as_dict(
-        api.get(f"repos/{repository}/compare/{PRODUCTION_BRANCH}...{head_sha}"), "compare"
-    )
-    commits = _as_list(compare.get("commits", []), "compare commits")
-    return pull_numbers([_subject(commit) for commit in commits])
-
 
 def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
     """Refuse a release that changes a workflow, since the release App holds no Workflows.
@@ -1507,41 +1528,27 @@ def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
     return Gate(name, passed=True, detail="It changes no workflow.")
 
 
-def _labels(api: GitHub, repository: str, number: int) -> set[str]:
-    """Read one pull request's label names.
-
-    Args:
-        api: The GitHub client.
-        repository: The repository as owner/name.
-        number: The pull request number.
-
-    Returns:
-        The label names.
-    """
-    labels = _as_list(api.get(f"repos/{repository}/issues/{number}/labels?per_page=100"), "labels")
-    return {str(label.get("name")) for label in labels}
-
 
 def production_plan_gate(
-    api: GitHub, repository: str, head_sha: str, workspace: str | None
+    api: GitHub, target: Target, head_sha: str
 ) -> Gate:
-    """Require the PLAT-365 production plan to pass with no unlabelled destroy or replace.
+    """Require the PLAT-365 production plan to pass with no destroy or replace outside the allowlist.
 
     The plane's `webbpulse-terraform` check on the head must have passed. When the
-    production workspace planned on the head, its plan must destroy nothing, which also
-    rules out a replace since Terraform counts one as a destroy and an add, unless a pull
-    request in the batch carries the `allow-destroy` label.
+    production workspace planned on the head, its plan must not have errored, and every
+    resource it destroys or replaces must match the repository's `plan_allowlist`.
 
     Args:
         api: The GitHub client.
-        repository: The repository as owner/name.
+        target: The repository.
         head_sha: The release head.
-        workspace: The production workspace, or None when the product has none.
 
     Returns:
         The gate.
     """
     name = "production-plan"
+    repository = target["repository"]
+    workspace = target["production_workspace"]
     aggregate = run_state(newest_run(api, repository, head_sha, PLANE_CHECK, PLANE_APP))
     if aggregate != "success":
         return Gate(
@@ -1558,58 +1565,104 @@ def production_plan_gate(
             passed=True,
             detail=f"`{PLANE_CHECK}` passed and `{workspace}` did not plan on the head.",
         )
-    return _workspace_plan_gate(api, repository, head_sha, workspace, run)
-
-
-def _workspace_plan_gate(
-    api: GitHub, repository: str, head_sha: str, workspace: str, run: dict[str, object]
-) -> Gate:
-    """Judge the production workspace's plan on the release head.
-
-    Args:
-        api: The GitHub client.
-        repository: The repository as owner/name.
-        head_sha: The release head.
-        workspace: The production workspace.
-        run: Its `webbpulse-terraform/<workspace>` check run on the head.
-
-    Returns:
-        The gate: passed when the plan succeeded and destroys nothing, or a pull request
-        in the batch carries `allow-destroy`.
-    """
-    name = "production-plan"
     state = run_state(run)
     if state != "success":
         return Gate(name, passed=False, detail=f"The `{workspace}` plan is {state}.")
-    text = str(_nested(run, "output", "summary") or "")
-    match = DESTROY_PATTERN.search(text)
-    if match is None:
+    reading = read_plan(
+        str(_nested(run, "output", "summary") or ""), str(_nested(run, "output", "text") or "")
+    )
+    return plan_reading_gate(reading, workspace, target["plan_allowlist"])
+
+
+@dataclass(frozen=True)
+class PlanReading:
+    """What a production plan check run says it removes.
+
+    Attributes:
+        destroys: The plan's destroy count, which includes replacements; None when the
+            summary states neither a count nor "no changes".
+        addresses: The resource addresses the run's text names as destroyed or replaced.
+        summary: The summary the reading came from, for hold messages.
+    """
+
+    destroys: int | None
+    addresses: tuple[str, ...]
+    summary: str
+
+
+def read_plan(summary: str, text: str) -> PlanReading:
+    """Read a plan check run's destroy count and the addresses it removes.
+
+    Args:
+        summary: The check run's output summary, such as
+            `Terraform plan: 1 to add, 0 to change, 0 to destroy.`
+        text: The check run's output text, which may list `# <address> will be destroyed`
+            or `# <address> must be replaced` lines.
+
+    Returns:
+        The reading.
+    """
+    match = DESTROY_PATTERN.search(summary)
+    if match is not None:
+        destroys: int | None = int(match.group(1))
+    elif NO_CHANGES_PATTERN.search(summary):
+        destroys = 0
+    else:
+        destroys = None
+    addresses = tuple(dict.fromkeys(RESOURCE_REMOVAL_PATTERN.findall(text)))
+    return PlanReading(destroys, addresses, summary)
+
+
+def plan_reading_gate(reading: PlanReading, workspace: str, allowlist: tuple[str, ...]) -> Gate:
+    """Judge a read plan against the repository's allowlist.
+
+    A destroy passes only when the run names every removed address and each one matches
+    an allowlist pattern; a count the text does not account for is held, so nothing is
+    merged on a plan that was not read in full.
+
+    Args:
+        reading: The plan reading.
+        workspace: The production workspace, for messages.
+        allowlist: The repository's plan_allowlist patterns.
+
+    Returns:
+        The gate.
+    """
+    name = "production-plan"
+    if reading.destroys is None:
         return Gate(
             name,
             passed=False,
-            detail=f"The `{workspace}` plan summary names no destroy count: {text[:120]!r}.",
+            detail=f"The `{workspace}` plan summary names no destroy count: "
+            f"{reading.summary[:120]!r}.",
         )
-    destroys = int(match.group(1))
-    if destroys == 0:
+    if reading.destroys == 0:
         return Gate(name, passed=True, detail=f"The `{workspace}` plan destroys nothing.")
-    allowed = [
-        number
-        for number in batch_pulls(api, repository, head_sha)
-        if ALLOW_DESTROY_LABEL in _labels(api, repository, number)
-    ]
-    if allowed:
-        names = ", ".join(f"#{number}" for number in allowed)
+    if len(reading.addresses) != reading.destroys:
         return Gate(
             name,
-            passed=True,
-            detail=f"The `{workspace}` plan destroys or replaces {destroys}; "
-            f"{names} carries `{ALLOW_DESTROY_LABEL}`.",
+            passed=False,
+            detail=f"The `{workspace}` plan destroys or replaces {reading.destroys}, but its "
+            f"check run names {len(reading.addresses)} addresses, so the allowlist cannot "
+            "be applied.",
+        )
+    outside = [
+        address
+        for address in reading.addresses
+        if not any(fnmatch.fnmatchcase(address, pattern) for pattern in allowlist)
+    ]
+    if outside:
+        return Gate(
+            name,
+            passed=False,
+            detail=f"The `{workspace}` plan destroys or replaces {', '.join(outside)}, "
+            "outside the plan_allowlist.",
         )
     return Gate(
         name,
-        passed=False,
-        detail=f"The `{workspace}` plan destroys or replaces {destroys} and no pull request "
-        f"in the batch carries `{ALLOW_DESTROY_LABEL}`.",
+        passed=True,
+        detail=f"The `{workspace}` plan destroys or replaces only allowlisted "
+        f"{', '.join(reading.addresses)}.",
     )
 
 
@@ -1837,10 +1890,10 @@ def merge_repository(
     try:
         gates = [
             freeze,
-            checks_gate(api, repository, head_sha),
+            checks_gate(api, target, head_sha),
             known_good_gate(api, target, head_sha, applies or PlaneCheckRuns(api)),
             merge_state_gate(pull),
-            production_plan_gate(api, repository, head_sha, target["production_workspace"]),
+            production_plan_gate(api, target, head_sha),
             workflow_changes_gate(api, repository, head_sha),
         ]
         if not all(gate.passed for gate in gates):
