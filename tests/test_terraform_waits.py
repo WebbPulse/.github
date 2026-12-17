@@ -54,7 +54,7 @@ if response is None:
 body = json.dumps(response)
 if "--jq" in arguments:
     query = arguments[arguments.index("--jq") + 1]
-    result = subprocess.run(["jq", "-c", query], input=body, capture_output=True, text=True, check=True)
+    result = subprocess.run(["jq", "-r", "-c", query], input=body, capture_output=True, text=True, check=True)
     body = result.stdout
 sys.stdout.write(body)
 """
@@ -330,3 +330,123 @@ def test_readme_gates_production_on_the_pull_request_plan() -> None:
     for text in (readme, WORKFLOWS_README.read_text(encoding="utf-8")):
         assert "confirm or discard" not in text
         assert "confirms it" not in text
+
+
+PARENTS = ["a" * 40, "b" * 40]
+HISTORY = f"repos/{REPOSITORY}/commits?sha={SHA}&"
+EMPTY = listing()
+
+
+def parent_checks(prefix: str, runs: dict[str, object]) -> tuple[str, list[object]]:
+    """Serve one ancestor commit's plane aggregate check run listing.
+
+    Args:
+        prefix: The ancestor commit sha.
+        runs: The listing served for it.
+
+    Returns:
+        The fixture entry.
+    """
+    return (f"repos/{REPOSITORY}/commits/{prefix}/check-runs?check_name={PLANE}&", [runs])
+
+
+def run_unwired_wait(
+    tmp_path: Path,
+    fixture: list[tuple[str, list[object]]],
+    workspaces: str = WORKSPACE,
+) -> Wait:
+    """Run e2e.yml's Terraform wait where the plane has not reported on the deployed commit.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: Extra fixture entries, matched before the empty aggregate on the deployed commit.
+        workspaces: The terraform-workspaces input.
+
+    Returns:
+        The finished wait.
+    """
+    step = find_step("e2e.yml", "e2e", "Wait for the Terraform runs on the deployed commit")
+    return run_wait(
+        tmp_path,
+        step,
+        [*fixture, (AGGREGATE, [EMPTY])],
+        {
+            "TARGET_SHA": SHA,
+            "WORKSPACES": workspaces,
+            "SETTLE_SECONDS": "0",
+            "TIMEOUT_MINUTES": "45",
+        },
+    )
+
+
+def test_e2e_fails_at_once_when_the_plane_never_reported_on_the_repo(tmp_path: Path) -> None:
+    """A repo with no workspace on the plane fails with the reason instead of waiting out the timeout."""
+    wait = run_unwired_wait(
+        tmp_path,
+        [
+            (HISTORY, [[{"sha": SHA}, *({"sha": parent} for parent in PARENTS)]]),
+            *(parent_checks(parent, EMPTY) for parent in PARENTS),
+        ],
+    )
+    assert wait.process.returncode == 1, wait.log
+    assert f"::error::No control-plane workspace is wired for {REPOSITORY} ({WORKSPACE})" in wait.log
+    assert "WebbPulse-Platform" in wait.log
+    assert "Waited" not in wait.log
+    assert len([call for call in wait.calls if call.startswith(HISTORY)]) == 1
+    assert len([call for call in wait.calls if call.startswith(AGGREGATE)]) == 1
+
+
+def test_e2e_keeps_waiting_when_an_earlier_commit_carries_the_plane_check(tmp_path: Path) -> None:
+    """A wired repo whose plane is slow on this commit keeps today's timeout, which names the workspace."""
+    wait = run_unwired_wait(
+        tmp_path,
+        [
+            (HISTORY, [[{"sha": SHA}, *({"sha": parent} for parent in PARENTS)]]),
+            parent_checks(PARENTS[0], EMPTY),
+            parent_checks(PARENTS[1], APPLIED),
+        ],
+    )
+    assert wait.process.returncode == 1, wait.log
+    assert f"::error::Waited 45 minutes for the Terraform runs of {WORKSPACE} on {SHA}" in wait.log
+    assert "No control-plane workspace" not in wait.log
+    assert len([call for call in wait.calls if call.startswith(HISTORY)]) == 1
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param([[{"sha": SHA}]], id="first-commit"),
+        pytest.param([], id="history-unreadable"),
+    ],
+)
+def test_e2e_does_not_call_a_repo_unwired_without_history_to_judge(tmp_path: Path, history: list[object]) -> None:
+    """With no earlier commit to read, the wait falls back to the timeout rather than guessing."""
+    fixture: list[tuple[str, list[object]]] = [(HISTORY, history)] if history else []
+    wait = run_unwired_wait(tmp_path, fixture)
+    assert wait.process.returncode == 1, wait.log
+    assert "Waited 45 minutes" in wait.log
+    assert "No control-plane workspace" not in wait.log
+
+
+def test_e2e_does_not_call_a_repo_unwired_when_an_ancestor_check_read_is_refused(tmp_path: Path) -> None:
+    """An ancestor whose check runs cannot be read leaves the repo undecided, so the wait times out."""
+    wait = run_unwired_wait(tmp_path, [(HISTORY, [[{"sha": SHA}, {"sha": PARENTS[0]}]])])
+    assert wait.process.returncode == 1, wait.log
+    assert "Waited 45 minutes" in wait.log
+    assert "No control-plane workspace" not in wait.log
+
+
+def test_e2e_skips_the_wait_with_a_notice_when_the_caller_declares_none(tmp_path: Path) -> None:
+    """terraform-workspaces: none starts the suite without reading the plane and says why."""
+    wait = run_unwired_wait(tmp_path, [], workspaces=" none ")
+    assert wait.process.returncode == 0, wait.log
+    assert "::notice::terraform-workspaces is none" in wait.log
+    assert REPOSITORY in wait.log
+    assert wait.calls == []
+
+
+def test_e2e_documents_the_unwired_fast_fail() -> None:
+    """The workflows README explains the fast fail and the none opt-out."""
+    flowed = " ".join(WORKFLOWS_README.read_text(encoding="utf-8").split())
+    assert "the repo has no workspace on the plane, and the job fails at once" in flowed
+    assert "`none` declares no workspace yet and skips it with a notice." in flowed

@@ -1757,7 +1757,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `codeartifact-domain` | string | `""` | Empty skips the CodeArtifact auth step. |
 | `codeartifact-index` | string | `codeartifact` | |
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
-| `terraform-workspaces` | string | `""` | Comma separated plane workspace names whose runs on the deployed commit must finish first. Empty skips the wait. See [Waiting on Terraform runs](#waiting-on-terraform-runs). |
+| `terraform-workspaces` | string | `""` | Comma separated plane workspace names whose runs on the deployed commit must finish first. Empty skips the wait. `none` declares no workspace yet and skips it with a notice. See [Waiting on Terraform runs](#waiting-on-terraform-runs). |
 | `terraform-settle-seconds` | number | `60` | Seconds after the newest of those runs finished before the suite starts. |
 | `terraform-timeout-minutes` | number | `20` | Minutes the wait may take before it fails the job. |
 
@@ -1976,6 +1976,11 @@ those check runs on the deployed commit with the job's own `github.token`, which
 `checks: write` the caller already grants covers, so nothing long lived is minted or stored.
 
 - Until the aggregate exists the plane has not picked the push up yet, so the step waits.
+  If it is still missing after 30 seconds and none of the 10 commits before this one carries
+  it either, the repo has no workspace on the plane, and the job fails at once with an error
+  naming the repo and the workspaces instead of waiting out the timeout. Wire the workspace
+  in WebbPulse-Platform, or pass `terraform-workspaces: none` until it exists, which skips
+  the wait with a notice saying so.
 - For each named workspace it takes the newest check run of that name from the plane's App,
   so only the newest one counts.
 - A workspace with no check run on the commit did not run for it and is skipped.
@@ -1996,7 +2001,7 @@ those check runs on the deployed commit with the job's own `github.token`, which
   the newest finished run, which is usually less than the full window by the time the deploy
   is done.
 - The check runs are polled every 20 seconds. If something is still active after
-  `terraform-timeout-minutes`, the job fails with an error naming the workspace and the run
+  `terraform-timeout-minutes`, the job fails with an error naming the workspaces and the run
   state it was waiting on, and the published `e2e (<environment>)` check says the suite
   never started.
 
