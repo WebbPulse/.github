@@ -1624,3 +1624,191 @@ def test_dependabot_cooldown_is_at_least_seven_days(path: Path) -> None:
     assert updates
     for update in updates:
         assert update["cooldown"]["default-days"] >= 7, update["package-ecosystem"]
+
+
+def e2e_suite_steps() -> list[dict[str, object]]:
+    """Return the steps of e2e.yml's suite job in order.
+
+    Returns:
+        Each step mapping of the e2e job.
+    """
+    return load_steps(workflow_jobs("e2e.yml")["e2e"])
+
+
+def e2e_suite_step(name: str) -> dict[str, object]:
+    """Return one step of e2e.yml's suite job by its name.
+
+    Args:
+        name: The step's name.
+
+    Returns:
+        The step mapping.
+    """
+    matches = [step for step in e2e_suite_steps() if step.get("name") == name]
+    assert len(matches) == 1, f"e2e.yml has no single step named {name!r}"
+    return matches[0]
+
+
+def e2e_step_index(name: str) -> int:
+    """Return the position of a named step in e2e.yml's suite job.
+
+    Args:
+        name: The step's name.
+
+    Returns:
+        The step's zero-based index.
+    """
+    names = [step.get("name") for step in e2e_suite_steps()]
+    assert name in names, f"e2e.yml has no step named {name!r}"
+    return names.index(name)
+
+
+def run_e2e_step(
+    tmp_path: Path, name: str, values: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], str]:
+    """Run one of e2e.yml's suite job run scripts under bash.
+
+    Args:
+        tmp_path: A scratch directory for the GITHUB_ENV file and the working directory.
+        name: The step's name.
+        values: The step's environment on top of the runner's.
+
+    Returns:
+        The completed process and what the script wrote to GITHUB_ENV.
+    """
+    script = e2e_suite_step(name)["run"]
+    assert isinstance(script, str)
+    github_env = tmp_path / "github_env"
+    github_env.write_text("", encoding="utf-8")
+    environment = {**os.environ, **values, "GITHUB_ENV": str(github_env)}
+    result = subprocess.run(  # noqa: S603
+        ["/bin/bash", "-e", "-c", script],
+        env=environment,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, github_env.read_text(encoding="utf-8")
+
+
+E2E_RESOLVED = {
+    "E2E_API_BASE_URL": "https://api.staging.example.com",
+    "E2E_WEB_BASE_URL": "https://staging.example.com",
+    "ROLE_TO_ASSUME": "arn:aws:iam::111111111111:role/e2e",
+    "E2E_USER_EMAIL": "e2e@example.com",
+    "E2E_ENVIRONMENT": "staging",
+    "E2E_READ_ONLY": "false",
+}
+PRE_SUITE_EXPORT = 'echo "::add-mask::rotated"; echo "E2E_USER_PASSWORD=rotated" >> "$GITHUB_ENV"'
+
+
+def test_e2e_pre_suite_command_defaults_to_empty() -> None:
+    """Existing callers pass no pre-suite-command, so the hook is off unless asked for."""
+    triggers = parse((WORKFLOWS / "e2e.yml").read_text(encoding="utf-8"))[True]
+    assert isinstance(triggers, dict)
+    spec = triggers["workflow_call"]["inputs"]["pre-suite-command"]
+    assert spec["type"] == "string"
+    assert spec["required"] is False
+    assert spec["default"] == ""
+
+
+def test_e2e_pre_suite_runs_in_the_suite_job_between_install_and_pytest() -> None:
+    """The hook runs after the role and install, then its result is checked, then pytest."""
+    pre_suite = e2e_step_index("Run the pre-suite command")
+    assert e2e_step_index("Configure AWS credentials") < pre_suite
+    assert e2e_step_index("Install the e2e dependency group") < pre_suite
+    assert e2e_step_index("Activate the project environment") < pre_suite
+    assert pre_suite < e2e_step_index("Check the pre-suite command resolved the e2e user")
+    assert e2e_step_index("Check the pre-suite command resolved the e2e user") < e2e_step_index("Run the suite")
+
+
+def test_e2e_pre_suite_command_reaches_the_shell_only_through_env() -> None:
+    """The caller's command is never interpolated into run:, only read from the step env."""
+    step = e2e_suite_step("Run the pre-suite command")
+    assert "${{" not in str(step["run"])
+    assert step["env"] == {"PRE_SUITE_COMMAND": "${{ inputs.pre-suite-command }}"}
+    assert "inputs.pre-suite-command != ''" in str(step["if"])
+    assert "inputs.pre-suite-command != ''" in str(
+        e2e_suite_step("Check the pre-suite command resolved the e2e user")["if"]
+    )
+
+
+def test_e2e_suite_job_permissions_are_unchanged() -> None:
+    """The hook adds no permission to the suite job."""
+    assert workflow_jobs("e2e.yml")["e2e"]["permissions"] == {
+        "contents": "read",
+        "actions": "read",
+        "id-token": "write",
+        "checks": "write",
+    }
+
+
+def test_e2e_pre_suite_command_exports_into_the_suite_environment(tmp_path: Path) -> None:
+    """A command writing to GITHUB_ENV runs in working-directory and hands the value on."""
+    result, exported = run_e2e_step(
+        tmp_path, "Run the pre-suite command", {"PRE_SUITE_COMMAND": PRE_SUITE_EXPORT + '; pwd > where'}
+    )
+    assert result.returncode == 0, result.stderr
+    assert "::add-mask::rotated" in result.stdout
+    assert exported == "E2E_USER_PASSWORD=rotated\n"
+    assert (tmp_path / "where").read_text(encoding="utf-8").strip() == str(tmp_path.resolve())
+
+
+def test_e2e_required_values_still_demand_the_password_without_a_hook(tmp_path: Path) -> None:
+    """With no pre-suite-command, an empty password fails before anything runs, as before."""
+    values = {**E2E_RESOLVED, "E2E_USER_PASSWORD": "", "PRE_SUITE_COMMAND": ""}
+    result, _ = run_e2e_step(tmp_path, "Check every required value resolved", values)
+    assert result.returncode != 0
+    assert "::error::" in result.stdout
+    assert "E2E_USER_PASSWORD" in result.stdout
+
+
+def test_e2e_required_values_defer_the_password_to_the_hook(tmp_path: Path) -> None:
+    """With a pre-suite-command, an empty password is not a failure on entry."""
+    values = {**E2E_RESOLVED, "E2E_USER_PASSWORD": "", "PRE_SUITE_COMMAND": PRE_SUITE_EXPORT}
+    result, _ = run_e2e_step(tmp_path, "Check every required value resolved", values)
+    assert result.returncode == 0, result.stdout
+    assert "::error::" not in result.stdout
+
+
+def test_e2e_required_values_still_demand_the_email_with_a_hook(tmp_path: Path) -> None:
+    """The hook relaxes only the password; every other required value is still checked."""
+    values = {
+        **E2E_RESOLVED,
+        "E2E_USER_EMAIL": "",
+        "E2E_USER_PASSWORD": "",
+        "PRE_SUITE_COMMAND": PRE_SUITE_EXPORT,
+    }
+    result, _ = run_e2e_step(tmp_path, "Check every required value resolved", values)
+    assert result.returncode != 0
+    assert "environment: E2E_USER_EMAIL. Set them" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("values", "passes"),
+    [
+        ({"E2E_USER_PASSWORD": "rotated"}, True),
+        ({"E2E_USER_PASSWORD": ""}, False),
+        ({"E2E_USER_PASSWORD": "", "E2E_READ_ONLY": "true"}, True),
+    ],
+    ids=["exported", "still-empty", "read-only"],
+)
+def test_e2e_password_is_checked_after_the_hook(
+    tmp_path: Path, values: dict[str, str], *, passes: bool
+) -> None:
+    """A full run whose hook left the password empty fails before pytest starts."""
+    result, _ = run_e2e_step(
+        tmp_path, "Check the pre-suite command resolved the e2e user", {**E2E_RESOLVED, **values}
+    )
+    assert (result.returncode == 0) is passes, result.stdout
+    assert ("::error::" in result.stdout) is not passes
+
+
+def test_e2e_check_run_names_a_failed_pre_suite_command() -> None:
+    """The published check says the hook failed rather than leaving only a missing report."""
+    step = e2e_suite_step("Publish the check run")
+    environment = step["env"]
+    assert isinstance(environment, dict)
+    assert environment["PRE_SUITE_OUTCOME"] == "${{ steps.pre-suite.outcome }}"
+    assert "PRE_SUITE_OUTCOME" in str(step["with"])
