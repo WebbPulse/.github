@@ -3973,7 +3973,9 @@ reasons. At most two repositories release at a time.
 ### Merging
 
 Since 3.79.0 (PLAT-505). A repository opts in with `"auto_merge": true` in `repos.json`;
-the default is `false`, and only WebbPulse-Portfolio opts in today. For its open
+the default is `false`. Since 3.95.0 (PLAT-504) no repository opts in: WebbPulse-Portfolio
+is the pilot (PLAT-506) and opts back in once the PLAT lead approves its first live merge.
+For an opted-in repository's open
 `release/*` pull request, the `merge` job:
 
 1. Sets a pending `release-freeze` commit status on the `staging` head, so nobody merges

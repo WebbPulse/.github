@@ -725,8 +725,8 @@ def test_auto_merge_and_workspaces_are_optional_and_off_by_default(tmp_path: Pat
     assert loaded["production_workspace"] is None
 
 
-def test_the_shipped_config_covers_the_ten_products_and_opts_in_only_portfolio() -> None:
-    """Each product has a tracking issue; only WebbPulse-Portfolio is merged automatically."""
+def test_the_shipped_config_covers_the_ten_products_and_merges_none() -> None:
+    """Each product has a tracking issue; none is merged live until its pilot is approved."""
     targets = planner.load_targets(TOOL / "repos.json")
     assert sorted(entry["repository"].split("/")[1] for entry in targets) == sorted(
         [
@@ -743,9 +743,7 @@ def test_the_shipped_config_covers_the_ten_products_and_opts_in_only_portfolio()
         ]
     )
     assert all(entry["repository"].startswith("WebbPulse/") for entry in targets)
-    assert [entry["repository"] for entry in targets if entry["auto_merge"]] == [
-        "WebbPulse/WebbPulse-Portfolio"
-    ]
+    assert [entry["repository"] for entry in targets if entry["auto_merge"]] == []
 
 
 def test_repositories_are_selected_by_name_or_full_name() -> None:
