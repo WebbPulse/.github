@@ -200,6 +200,23 @@ on:
         type: string
         required: false
         default: "@webbpulse"
+      skip-unchanged:
+        description: >-
+          Skip the install, build and upload when the destination already holds this exact
+          build: the same fingerprint-paths trees, the same resolved build environment and the
+          same build inputs. A changed build-env-from-vars variable therefore rebuilds on the
+          next run, so a caller can deploy on every push, on a schedule or on a dispatch.
+        type: boolean
+        required: false
+        default: false
+      fingerprint-paths:
+        description: >-
+          Newline separated paths, from the repository root, whose committed trees the
+          skip-unchanged fingerprint covers. Empty covers working-directory and
+          cache-dependency-path. Ignored when skip-unchanged is false.
+        type: string
+        required: false
+        default: ""
     secrets:
       role-to-assume:
         description: >-
@@ -415,8 +432,8 @@ jobs:
               ;;
           esac
 
-      - name: Configure AWS credentials via OIDC for CodeArtifact
-        if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain != ''
+      - name: Configure AWS credentials via OIDC before the install
+        if: steps.resolve.outputs.enabled == 'true' && (inputs.codeartifact-domain != '' || inputs.skip-unchanged)
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.role-to-assume || steps.resolve.outputs.role-arn }}
@@ -438,8 +455,107 @@ jobs:
             --repository "$CODEARTIFACT_REPOSITORY" \
             --namespace "$CODEARTIFACT_NAMESPACE"
 
-      - name: Install dependencies
+      - name: Decide whether this build is already deployed
+        id: fingerprint
         if: steps.resolve.outputs.enabled == 'true'
+        env:
+          SKIP_UNCHANGED: ${{ inputs.skip-unchanged }}
+          FINGERPRINT_PATHS: ${{ inputs.fingerprint-paths }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          CACHE_DEPENDENCY_PATH: ${{ inputs.cache-dependency-path }}
+          BUILD_ENV_JSON: ${{ steps.resolve.outputs.build-env-json }}
+          S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
+          S3_PREFIX: ${{ inputs.s3-prefix }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+          BUILD_COMMAND: ${{ inputs.build-command }}
+          OUTPUT_DIR: ${{ inputs.build-output-directory }}
+          IMMUTABLE_GLOBS: ${{ inputs.immutable-asset-globs }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import uuid
+
+
+          def write_outputs(deploy: bool, marker_key: str) -> None:
+              """Publish the decision and the marker key as step outputs."""
+              outputs = {"deploy": "true" if deploy else "false", "marker-key": marker_key}
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                  for name, value in outputs.items():
+                      delimiter = f"ghadelim_{uuid.uuid4().hex}"
+                      handle.write(f"{name}<<{delimiter}\n{value}\n{delimiter}\n")
+
+
+          def tree(path: str) -> str:
+              """Return the committed object id of a path, or stop the step when it is missing."""
+              normalized = path.strip().removeprefix("./").strip("/")
+              normalized = "" if normalized == "." else normalized
+              result = subprocess.run(
+                  ["git", "rev-parse", "--verify", "--quiet", f"HEAD:{normalized}"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  print(f"::error::fingerprint path {path} is not in the checked out commit.")
+                  sys.exit(1)
+              return result.stdout.strip()
+
+
+          if os.environ["SKIP_UNCHANGED"] != "true":
+              write_outputs(True, "")
+              sys.exit(0)
+
+          paths = [line.strip() for line in os.environ["FINGERPRINT_PATHS"].splitlines() if line.strip()]
+          if not paths:
+              paths = [os.environ["WORKING_DIRECTORY"]]
+              if os.environ["CACHE_DEPENDENCY_PATH"]:
+                  paths.append(os.environ["CACHE_DEPENDENCY_PATH"])
+          document = {
+              "trees": {path: tree(path) for path in paths},
+              "build-env": json.loads(os.environ["BUILD_ENV_JSON"] or "{}"),
+              "inputs": {
+                  name: os.environ[name]
+                  for name in ("NODE_VERSION", "PACKAGE_MANAGER", "INSTALL_COMMAND", "BUILD_COMMAND", "OUTPUT_DIR", "IMMUTABLE_GLOBS")
+              },
+          }
+          digest = hashlib.sha256(json.dumps(document, sort_keys=True).encode("utf-8")).hexdigest()
+          prefix = os.environ["S3_PREFIX"].strip("/")
+          marker_directory = f"{prefix}/.spa-deploy/" if prefix else ".spa-deploy/"
+          marker_key = marker_directory + digest
+
+          listing = subprocess.run(
+              [
+                  "aws", "s3api", "list-objects-v2",
+                  "--bucket", os.environ["S3_BUCKET"],
+                  "--prefix", marker_directory,
+                  "--query", "Contents[].Key",
+                  "--output", "json",
+              ],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if listing.returncode != 0:
+              print(f"::warning::Could not list s3://{os.environ['S3_BUCKET']}/{marker_directory}, so the build is deployed.")
+              write_outputs(True, marker_key)
+              sys.exit(0)
+          keys = json.loads(listing.stdout or "null") or []
+          if marker_key in keys:
+              print(f"Fingerprint {digest} is already deployed, so nothing is built or uploaded.")
+              write_outputs(False, marker_key)
+          else:
+              print(f"Fingerprint {digest} is not deployed yet, so the build is deployed.")
+              write_outputs(True, marker_key)
+          PY
+
+      - name: Install dependencies
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           NPM_CONFIG_AUDIT: "false"
@@ -457,7 +573,7 @@ jobs:
           fi
 
       - name: Apply the build environment
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         env:
           BUILD_ENV_JSON: ${{ steps.resolve.outputs.build-env-json }}
         run: |
@@ -475,14 +591,14 @@ jobs:
           PY
 
       - name: Build
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           BUILD_COMMAND: ${{ inputs.build-command }}
         run: eval "$BUILD_COMMAND"
 
       - name: Drop the bundle-budget manifest from the build output
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           OUTPUT_DIR: ${{ inputs.build-output-directory }}
@@ -495,14 +611,14 @@ jobs:
           fi
 
       - name: Configure AWS credentials via OIDC
-        if: steps.resolve.outputs.enabled == 'true' && inputs.codeartifact-domain == ''
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true' && inputs.codeartifact-domain == '' && !inputs.skip-unchanged
         uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.role-to-assume || steps.resolve.outputs.role-arn }}
           aws-region: ${{ inputs.aws-region }}
 
       - name: Sync the hashed assets
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
@@ -528,7 +644,7 @@ jobs:
             --cache-control "public, max-age=31536000, immutable"
 
       - name: Sync the entry files
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
@@ -554,7 +670,7 @@ jobs:
             --cache-control "no-cache, no-store, must-revalidate"
 
       - name: Upload the apple-app-site-association file as JSON
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
@@ -579,7 +695,7 @@ jobs:
             --cache-control "no-cache, no-store, must-revalidate"
 
       - name: Prune objects from earlier builds
-        if: steps.resolve.outputs.enabled == 'true'
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
@@ -606,7 +722,7 @@ jobs:
             "${EXCLUDES[@]}"
 
       - name: Invalidate CloudFront
-        if: steps.resolve.outputs.enabled == 'true' && steps.resolve.outputs.cloudfront-distribution-id != '' && inputs.invalidate-cloudfront
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true' && steps.resolve.outputs.cloudfront-distribution-id != '' && inputs.invalidate-cloudfront
         env:
           DISTRIBUTION_ID: ${{ steps.resolve.outputs.cloudfront-distribution-id }}
           INVALIDATION_PATHS: ${{ inputs.invalidation-paths }}
@@ -625,3 +741,17 @@ jobs:
             --distribution-id "$DISTRIBUTION_ID" \
             --id "$INVALIDATION_ID"
           echo "Invalidation $INVALIDATION_ID completed."
+
+      - name: Record the deployed fingerprint
+        if: steps.resolve.outputs.enabled == 'true' && steps.fingerprint.outputs.deploy == 'true' && inputs.skip-unchanged
+        env:
+          S3_BUCKET: ${{ steps.resolve.outputs.s3-bucket }}
+          MARKER_KEY: ${{ steps.fingerprint.outputs.marker-key }}
+        run: |
+          set -euo pipefail
+          aws s3api put-object \
+            --bucket "$S3_BUCKET" \
+            --key "$MARKER_KEY" \
+            --cache-control "no-cache, no-store, must-revalidate" \
+            --output text >/dev/null
+          echo "Recorded s3://${S3_BUCKET}/${MARKER_KEY}."

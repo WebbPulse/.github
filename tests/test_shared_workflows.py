@@ -1812,3 +1812,206 @@ def test_e2e_check_run_names_a_failed_pre_suite_command() -> None:
     assert isinstance(environment, dict)
     assert environment["PRE_SUITE_OUTCOME"] == "${{ steps.pre-suite.outcome }}"
     assert "PRE_SUITE_OUTCOME" in str(step["with"])
+
+
+SPA_FINGERPRINT_STEP = "Decide whether this build is already deployed"
+SPA_RECORD_STEP = "Record the deployed fingerprint"
+SPA_FINGERPRINT_ENV = {
+    "SKIP_UNCHANGED": "true",
+    "FINGERPRINT_PATHS": "",
+    "WORKING_DIRECTORY": "frontend",
+    "CACHE_DEPENDENCY_PATH": "",
+    "BUILD_ENV_JSON": '{"VITE_API_BASE_URL": "https://api.staging.example.dev"}',
+    "S3_BUCKET": "site",
+    "S3_PREFIX": "",
+    "NODE_VERSION": "22",
+    "PACKAGE_MANAGER": "npm",
+    "INSTALL_COMMAND": "",
+    "BUILD_COMMAND": "npm run build",
+    "OUTPUT_DIR": "dist",
+    "IMMUTABLE_GLOBS": "assets/*",
+}
+
+
+def spa_deploy_steps() -> list[dict[str, object]]:
+    """Return spa-deploy.yml's deploy job steps in order.
+
+    Returns:
+        The step mappings.
+    """
+    return load_steps(workflow_jobs("spa-deploy.yml")["deploy"])
+
+
+def spa_caller_repository(tmp_path: Path) -> Path:
+    """Create a committed repository holding a frontend and a shared package.
+
+    Args:
+        tmp_path: The directory to create the repository under.
+
+    Returns:
+        The repository root.
+    """
+    repository = tmp_path / "repo"
+    for relative in ("frontend/src/main.ts", "packages/ui/index.ts", "package-lock.json"):
+        target = repository / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"{relative}\n", encoding="utf-8")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    subprocess.run(["git", "-C", str(repository), "add", "-A"], check=True)
+    subprocess.run([*git, "-C", str(repository), "commit", "-q", "-m", "init"], check=True)
+    return repository
+
+
+def run_spa_fingerprint(
+    tmp_path: Path, repository: Path, deployed: list[str] | None = None, **env: str
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str], list[str]]:
+    """Run spa-deploy's fingerprint step against a stub aws listing deployed markers.
+
+    Args:
+        tmp_path: A scratch directory for the stub aws, its record and the outputs file.
+        repository: The checked out caller repository the step runs in.
+        deployed: Marker keys the stub lists in the bucket. None makes the listing fail.
+        **env: Step environment values to set over SPA_FINGERPRINT_ENV.
+
+    Returns:
+        The completed process, the step outputs, and every aws call's arguments.
+    """
+    record = tmp_path / "aws-calls"
+    listing = tmp_path / "aws-listing"
+    if deployed is None:
+        body = "exit 254\n"
+    else:
+        listing.write_text(json.dumps(deployed or None), encoding="utf-8")
+        body = f'cat "{listing}"\n'
+    stub = tmp_path / "aws"
+    stub.write_text(f'#!/bin/bash\necho "$*" >> "{record}"\n{body}', encoding="utf-8")
+    stub.chmod(0o755)
+    output_file = tmp_path / "github-output"
+    output_file.write_text("", encoding="utf-8")
+    result = run_step_script(
+        tmp_path,
+        "spa-deploy.yml",
+        "deploy",
+        SPA_FINGERPRINT_STEP,
+        {**SPA_FINGERPRINT_ENV, **env, "GITHUB_OUTPUT": str(output_file)},
+        cwd=repository,
+    )
+    outputs: dict[str, str] = {}
+    lines = output_file.read_text(encoding="utf-8").splitlines()
+    for index, line in enumerate(lines):
+        if "<<ghadelim_" in line:
+            name = line.split("<<", 1)[0]
+            outputs[name] = lines[index + 1]
+    calls = record.read_text(encoding="utf-8").splitlines() if record.exists() else []
+    return result, outputs, calls
+
+
+def test_spa_deploy_skip_unchanged_inputs_default_off() -> None:
+    """skip-unchanged and fingerprint-paths exist and leave existing callers deploying every run."""
+    inputs = parse((WORKFLOWS / "spa-deploy.yml").read_text(encoding="utf-8"))[True]["workflow_call"]["inputs"]
+    assert inputs["skip-unchanged"]["type"] == "boolean"
+    assert inputs["skip-unchanged"]["default"] is False
+    assert inputs["fingerprint-paths"]["default"] == ""
+    assert not inputs["skip-unchanged"]["required"]
+    assert not inputs["fingerprint-paths"]["required"]
+
+
+def test_spa_fingerprint_off_deploys_without_calling_aws(tmp_path: Path) -> None:
+    """With skip-unchanged off the step always deploys and never touches the bucket."""
+    result, outputs, calls = run_spa_fingerprint(tmp_path, spa_caller_repository(tmp_path), [], SKIP_UNCHANGED="false")
+    assert result.returncode == 0, result.stderr
+    assert outputs == {"deploy": "true", "marker-key": ""}
+    assert calls == []
+
+
+def test_spa_fingerprint_deploys_a_build_the_bucket_lacks(tmp_path: Path) -> None:
+    """A fingerprint missing from the bucket deploys, with its marker under the prefix."""
+    result, outputs, calls = run_spa_fingerprint(tmp_path, spa_caller_repository(tmp_path), [], S3_PREFIX="/status/")
+    assert result.returncode == 0, result.stderr
+    assert outputs["deploy"] == "true"
+    directory, _, digest = outputs["marker-key"].rpartition("/")
+    assert directory == "status/.spa-deploy"
+    assert len(digest) == 64
+    assert calls == [
+        "s3api list-objects-v2 --bucket site --prefix status/.spa-deploy/ --query Contents[].Key --output json"
+    ]
+
+
+def test_spa_fingerprint_skips_a_build_already_deployed(tmp_path: Path) -> None:
+    """The same commit and build environment as the recorded marker deploys nothing."""
+    repository = spa_caller_repository(tmp_path)
+    _, first, _ = run_spa_fingerprint(tmp_path, repository, [])
+    result, outputs, _ = run_spa_fingerprint(tmp_path, repository, [".spa-deploy/stale", first["marker-key"]])
+    assert result.returncode == 0, result.stderr
+    assert outputs == {"deploy": "false", "marker-key": first["marker-key"]}
+
+
+def test_spa_fingerprint_rebuilds_when_a_build_variable_changes(tmp_path: Path) -> None:
+    """A changed environment variable value, with no commit, yields a new marker and a deploy."""
+    repository = spa_caller_repository(tmp_path)
+    _, before, _ = run_spa_fingerprint(tmp_path, repository, [])
+    result, after, _ = run_spa_fingerprint(
+        tmp_path,
+        repository,
+        [before["marker-key"]],
+        BUILD_ENV_JSON='{"VITE_API_BASE_URL": "https://api.staging.example.com"}',
+    )
+    assert result.returncode == 0, result.stderr
+    assert after["deploy"] == "true"
+    assert after["marker-key"] != before["marker-key"]
+
+
+def test_spa_fingerprint_covers_only_the_named_paths(tmp_path: Path) -> None:
+    """A commit outside fingerprint-paths keeps the marker; one inside a named path changes it."""
+    repository = spa_caller_repository(tmp_path)
+    paths = {"FINGERPRINT_PATHS": "frontend\n./packages/ui/\n"}
+    _, before, _ = run_spa_fingerprint(tmp_path, repository, [], **paths)
+    (repository / "README.md").write_text("docs\n", encoding="utf-8")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", str(repository)]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "docs"], check=True)
+    _, unrelated, _ = run_spa_fingerprint(tmp_path, repository, [], **paths)
+    assert unrelated["marker-key"] == before["marker-key"]
+    (repository / "packages/ui/index.ts").write_text("changed\n", encoding="utf-8")
+    subprocess.run([*git, "commit", "-q", "-am", "ui"], check=True)
+    _, related, _ = run_spa_fingerprint(tmp_path, repository, [], **paths)
+    assert related["marker-key"] != before["marker-key"]
+
+
+def test_spa_fingerprint_deploys_when_the_bucket_cannot_be_listed(tmp_path: Path) -> None:
+    """A failed listing never skips a deploy; it warns and deploys."""
+    result, outputs, _ = run_spa_fingerprint(tmp_path, spa_caller_repository(tmp_path), None)
+    assert result.returncode == 0, result.stderr
+    assert outputs["deploy"] == "true"
+    assert "::warning::" in result.stdout
+
+
+def test_spa_fingerprint_fails_on_a_path_missing_from_the_commit(tmp_path: Path) -> None:
+    """A fingerprint path that is not committed fails the step and names it."""
+    result, _, _ = run_spa_fingerprint(tmp_path, spa_caller_repository(tmp_path), [], FINGERPRINT_PATHS="nope")
+    assert result.returncode != 0
+    assert "fingerprint path nope" in result.stdout
+
+
+def test_spa_deploy_steps_after_the_fingerprint_run_only_on_a_deploy() -> None:
+    """Every step after the fingerprint decision is gated on it, and the marker is written last."""
+    steps = spa_deploy_steps()
+    names = [step.get("name") for step in steps]
+    start = names.index(SPA_FINGERPRINT_STEP)
+    assert names.index("Log in to CodeArtifact for npm") < start < names.index("Install dependencies")
+    for step in steps[start + 1 :]:
+        assert "steps.fingerprint.outputs.deploy == 'true'" in str(step.get("if")), step.get("name")
+    assert names[-1] == SPA_RECORD_STEP
+    assert str(steps[-1]["if"]).endswith("&& inputs.skip-unchanged")
+
+
+def test_spa_deploy_assumes_the_role_before_the_fingerprint_check_only_when_asked() -> None:
+    """skip-unchanged moves the role assumption ahead of the check; without it the order is unchanged."""
+    steps = {str(step.get("name")): str(step.get("if")) for step in spa_deploy_steps()}
+    assert steps["Configure AWS credentials via OIDC before the install"].endswith(
+        "(inputs.codeartifact-domain != '' || inputs.skip-unchanged)"
+    )
+    assert steps["Configure AWS credentials via OIDC"].endswith(
+        "inputs.codeartifact-domain == '' && !inputs.skip-unchanged"
+    )
