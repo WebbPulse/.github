@@ -56,6 +56,26 @@ on:
         type: string
         required: false
         default: "auto"
+      pytest-shards:
+        description: >-
+          Optional JSON object of test group names to shard counts, such as
+          `{"integrations": 3, "shared": 2}`. A group is a domain name or `shared`. Each
+          listed group runs as that many `Tests (<group> <k>/<n>)` jobs, its test files split
+          so the shards' recorded durations are about equal. Counts run from 1 to 32 and are
+          capped at the group's file count. Empty, the default, runs one job per group with
+          the job names every existing caller already has.
+        type: string
+        required: false
+        default: ""
+      pytest-durations-file:
+        description: >-
+          Per-file test durations in seconds, a JSON object relative to working-directory,
+          that pytest-shards balances by. pytest-split's per-test format is also read. A
+          missing file, or a file it does not list, weighs the mean of the listed files.
+          Refresh it from the `pytest-durations` artifact the `Test durations` job uploads.
+        type: string
+        required: false
+        default: ".test_durations"
       coverage-source:
         description: "Package or directory measured by coverage."
         type: string
@@ -200,6 +220,8 @@ jobs:
     outputs:
       domains: ${{ steps.domains.outputs.domains }}
       has-domains: ${{ steps.domains.outputs.has-domains }}
+      domain-shards: ${{ steps.shards.outputs.domain-shards || steps.domains.outputs.domain-shards }}
+      shared-shards: ${{ steps.shards.outputs.shared-shards || steps.domains.outputs.shared-shards }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -297,7 +319,11 @@ jobs:
           print(json.dumps(domains))
           PY
           )
-          echo "domains=$DOMAINS" >> "$GITHUB_OUTPUT"
+          {
+            echo "domains=$DOMAINS"
+            echo "domain-shards=$(printf '%s' "$DOMAINS" | jq -c 'map({domain: ., shard: 1, shards: 1, label: ., title: .})')"
+            echo 'shared-shards=[{"domain":"shared","shard":1,"shards":1,"label":"shared","title":"shared"}]'
+          } >> "$GITHUB_OUTPUT"
           if [ "$DOMAINS" = "[]" ]; then
             echo "has-domains=false" >> "$GITHUB_OUTPUT"
             if [ -n "${DOMAINS_FILTER:-}" ]; then
@@ -309,6 +335,61 @@ jobs:
             echo "has-domains=true" >> "$GITHUB_OUTPUT"
             echo "Domains: $DOMAINS"
           fi
+
+      - name: Resolve the tooling ref
+        if: inputs.pytest-shards != ''
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pytest shard tool
+        if: inputs.pytest-shards != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-shard-tooling
+          sparse-checkout: tools/pytest-shards
+          persist-credentials: false
+
+      - name: Move the pytest shard tool out of the workspace
+        if: inputs.pytest-shards != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
+          rm -rf .python-ci-shard-tooling
+
+      - id: shards
+        name: Plan the pytest shards
+        if: inputs.pytest-shards != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          DOMAINS: ${{ steps.domains.outputs.domains }}
+          PYTEST_SHARDS: ${{ inputs.pytest-shards }}
+          PYTEST_WORKERS: ${{ inputs.pytest-workers }}
+          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
+        run: |
+          set -euo pipefail
+          case "${PYTEST_WORKERS:-}" in
+            auto | logical) WORKERS=$(nproc) ;;
+            '' ) WORKERS=1 ;;
+            *[!0-9]* ) WORKERS=1 ;;
+            * ) WORKERS=$PYTEST_WORKERS ;;
+          esac
+          if [ ! -f "$DURATIONS_FILE" ]; then
+            echo "::notice::$DURATIONS_FILE does not exist, so every test file weighs the same. Commit the pytest-durations artifact to balance the shards by time."
+          fi
+          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" plan \
+            --shards "$PYTEST_SHARDS" --domains "$DOMAINS" --workers "$WORKERS" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     name: Lint
@@ -636,7 +717,7 @@ jobs:
           done <<< "$SECURITY_COMMANDS"
 
   domain-tests:
-    name: Tests (${{ matrix.domain }})
+    name: Tests (${{ matrix.title }})
     needs: discover
     if: needs.discover.outputs.has-domains == 'true'
     runs-on: ${{ inputs.runs-on }}
@@ -647,7 +728,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        domain: ${{ fromJson(needs.discover.outputs.domains) }}
+        include: ${{ fromJson(needs.discover.outputs.domain-shards) }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -750,11 +831,47 @@ jobs:
           print("Applied test environment keys: " + ", ".join(sorted(values)))
           PY
 
+      - name: Resolve the tooling ref
+        if: inputs.pytest-shards != ''
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pytest shard tool
+        if: inputs.pytest-shards != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-shard-tooling
+          sparse-checkout: tools/pytest-shards
+          persist-credentials: false
+
+      - name: Move the pytest shard tool out of the workspace
+        if: inputs.pytest-shards != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
+          rm -rf .python-ci-shard-tooling
+
       - name: Pytest for this domain
         env:
-          COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', matrix.domain) || '' }}
+          COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', matrix.label) || '' }}
           COV_BRANCH: ${{ inputs.coverage_min_branches != '' && '--cov-branch' || '' }}
           DOMAIN: ${{ matrix.domain }}
+          LABEL: ${{ matrix.label }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
+          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
           COVERAGE_SOURCE: ${{ inputs.coverage-source }}
           PYTEST_ARGS: ${{ inputs.pytest-args }}
@@ -778,6 +895,11 @@ jobs:
           print(shlex.quote(f"{domains_root}/{os.environ['DOMAIN']}"))
           PY
           )
+          if [ "$SHARDS" -gt 1 ]; then
+            PATHS=$(python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" select \
+              --group "$DOMAIN" --shard "$SHARD" --shards "$SHARDS")
+            echo "Shard $SHARD of $SHARDS."
+          fi
           echo "Running: $PATHS"
           if [ -n "${PYTEST_WORKERS:-}" ] && ! python -c 'import xdist' 2>/dev/null; then
             echo "::warning::pytest-xdist is not installed, so tests run single process. Add it to this project's dev dependencies to use pytest-workers."
@@ -786,25 +908,46 @@ jobs:
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
             --cov=$COVERAGE_SOURCE ${COV_BRANCH:-} \
             --cov-report=term-missing \
-            --cov-report=xml:coverage-$DOMAIN.xml \
-            --junitxml=pytest-$DOMAIN.xml \
+            --cov-report=xml:coverage-$LABEL.xml \
+            --junitxml=pytest-$LABEL.xml \
             --no-cov-on-fail \
             $PATHS $PYTEST_ARGS"
+
+      - name: Record the test durations
+        if: always() && inputs.pytest-shards != ''
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "pytest-$LABEL.xml" ]; then
+            echo "pytest wrote no JUnit report, so there are no durations to record."
+            exit 0
+          fi
+          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" record --output "durations-$LABEL.json" "pytest-$LABEL.xml"
+
+      - name: Upload the test durations
+        if: always() && inputs.pytest-shards != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: durations-${{ matrix.label }}
+          path: ${{ inputs.working-directory }}/durations-${{ matrix.label }}.json
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload the coverage report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-${{ matrix.domain }}
+          name: coverage-${{ matrix.label }}
           path: |
-            ${{ inputs.working-directory }}/coverage-${{ matrix.domain }}.xml
-            ${{ inputs.working-directory }}/pytest-${{ matrix.domain }}.xml
-            ${{ inputs.working-directory }}/coverage-${{ matrix.domain }}.data
+            ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.xml
+            ${{ inputs.working-directory }}/pytest-${{ matrix.label }}.xml
+            ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.data
           retention-days: 7
           if-no-files-found: ignore
 
   shared-tests:
-    name: Tests (shared)
+    name: Tests (${{ matrix.title }})
     needs: discover
     if: inputs.run-shared
     runs-on: ${{ inputs.runs-on }}
@@ -812,6 +955,10 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.discover.outputs.shared-shards) }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -914,10 +1061,46 @@ jobs:
           print("Applied test environment keys: " + ", ".join(sorted(values)))
           PY
 
+      - name: Resolve the tooling ref
+        if: inputs.pytest-shards != ''
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pytest shard tool
+        if: inputs.pytest-shards != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-shard-tooling
+          sparse-checkout: tools/pytest-shards
+          persist-credentials: false
+
+      - name: Move the pytest shard tool out of the workspace
+        if: inputs.pytest-shards != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
+          rm -rf .python-ci-shard-tooling
+
       - name: Pytest for everything outside the domain directories
         env:
-          COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', 'shared') || '' }}
+          COVERAGE_FILE: ${{ (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') && format('coverage-{0}.data', matrix.label) || '' }}
           COV_BRANCH: ${{ inputs.coverage_min_branches != '' && '--cov-branch' || '' }}
+          LABEL: ${{ matrix.label }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
+          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
           COVERAGE_SOURCE: ${{ inputs.coverage-source }}
           PYTEST_ARGS: ${{ inputs.pytest-args }}
@@ -943,6 +1126,11 @@ jobs:
           print(" ".join(shlex.quote(a) for a in args))
           PY
           )
+          if [ "$SHARDS" -gt 1 ]; then
+            PATHS=$(python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" select \
+              --group "shared" --shard "$SHARD" --shards "$SHARDS")
+            echo "Shard $SHARD of $SHARDS."
+          fi
           echo "Running: $PATHS"
           if [ -n "${PYTEST_WORKERS:-}" ] && ! python -c 'import xdist' 2>/dev/null; then
             echo "::warning::pytest-xdist is not installed, so tests run single process. Add it to this project's dev dependencies to use pytest-workers."
@@ -951,25 +1139,49 @@ jobs:
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
             --cov=$COVERAGE_SOURCE ${COV_BRANCH:-} \
             --cov-report=term-missing \
-            --cov-report=xml:coverage-shared.xml \
-            --junitxml=pytest-shared.xml \
+            --cov-report=xml:coverage-$LABEL.xml \
+            --junitxml=pytest-$LABEL.xml \
             --no-cov-on-fail \
             $PATHS $PYTEST_ARGS"
 
+      - name: Record the test durations
+        if: always() && inputs.pytest-shards != ''
+        env:
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "pytest-$LABEL.xml" ]; then
+            echo "pytest wrote no JUnit report, so there are no durations to record."
+            exit 0
+          fi
+          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" record --output "durations-$LABEL.json" "pytest-$LABEL.xml"
+
+      - name: Upload the test durations
+        if: always() && inputs.pytest-shards != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: durations-${{ matrix.label }}
+          path: ${{ inputs.working-directory }}/durations-${{ matrix.label }}.json
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Coverage summary
         if: always()
+        env:
+          LABEL: ${{ matrix.label }}
         run: |
-          if [ ! -f coverage-shared.xml ]; then
+          if [ ! -f "coverage-$LABEL.xml" ]; then
             echo "No coverage report produced." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
           import xml.etree.ElementTree as ET
 
-          root = ET.parse("coverage-shared.xml").getroot()
+          root = ET.parse(f"coverage-{os.environ['LABEL']}.xml").getroot()
           line_rate = float(root.get("line_rate", 0)) * 100
           branch_rate = float(root.get("branch_rate", 0)) * 100
-          print("## Python coverage (shared job)")
+          print(f"## Python coverage ({os.environ['LABEL']} job)")
           print()
           print("Domain jobs upload their own reports as artifacts. This figure covers the")
           print("tests outside the domain directories, so it is a floor rather than the suite total.")
@@ -984,13 +1196,110 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: coverage-shared
+          name: coverage-${{ matrix.label }}
           path: |
-            ${{ inputs.working-directory }}/coverage-shared.xml
-            ${{ inputs.working-directory }}/pytest-shared.xml
-            ${{ inputs.working-directory }}/coverage-shared.data
+            ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.xml
+            ${{ inputs.working-directory }}/pytest-${{ matrix.label }}.xml
+            ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.data
           retention-days: 7
           if-no-files-found: ignore
+
+  test-durations:
+    name: Test durations
+    needs: [domain-tests, shared-tests]
+    if: always() && inputs.pytest-shards != '' && !cancelled()
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve the tooling ref
+        if: inputs.pytest-shards != ''
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the pytest shard tool
+        if: inputs.pytest-shards != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-shard-tooling
+          sparse-checkout: tools/pytest-shards
+          persist-credentials: false
+
+      - name: Move the pytest shard tool out of the workspace
+        if: inputs.pytest-shards != ''
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
+          rm -rf .python-ci-shard-tooling
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Download the recorded durations
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: durations-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/durations
+
+      - name: Merge the durations into the durations file
+        env:
+          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          recorded=("$RUNNER_TEMP"/durations/durations-*.json)
+          mkdir -p "$RUNNER_TEMP/pytest-durations"
+          output="$RUNNER_TEMP/pytest-durations/$(basename "$DURATIONS_FILE")"
+          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" merge \
+            --output "$output" ${recorded[@]+"${recorded[@]}"}
+          python3 - "$output" "${#recorded[@]}" "$DURATIONS_FILE" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import sys
+
+          durations = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("## Pytest durations")
+          print()
+          print(f"Merged {sys.argv[2]} shard record(s) over `{sys.argv[3]}`. Commit the `pytest-durations` artifact")
+          print("to that path to rebalance the shards. The slowest files:")
+          print()
+          print("| File | Seconds |")
+          print("| --- | --- |")
+          for name, seconds in sorted(durations.items(), key=lambda item: -item[1])[:15]:
+              print(f"| `{name}` | {seconds:.1f} |")
+          PY
+
+      - name: Upload the merged durations
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-durations
+          path: ${{ runner.temp }}/pytest-durations/
+          retention-days: 30
+          include-hidden-files: true
+          if-no-files-found: error
 
   coverage-gate:
     name: Coverage gate
