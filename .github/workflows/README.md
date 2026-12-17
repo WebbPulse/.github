@@ -360,6 +360,13 @@ the throttle profile below. Each product sets its own. Keys the gate does not re
 ignored. A `runs` that is not a positive integer, a threshold that is not, or a page that is
 not an object fails the step even while warn-only.
 
+Every caller either has the file or says why not. A missing or unreadable file, or an empty
+`page-budget-config`, prints an `::error` annotation and a job-summary line saying the gate did
+not run; with `require-page-budget: true` it fails the job. A caller with no pages to load,
+such as an API-only suite, passes `page-budget-opt-out-reason` instead, and the step skips the
+gate with a notice quoting it. `require-page-budget` defaults to `false` until every product
+caller has a budget file or an opt-out, then flips to `true` (PLAT-701).
+
 When the file exists the workflow exports `PERF_RESULTS_PATH` (kept if the caller already
 sets it) and `PERF_RUNS` before the suite. The suite helper, `webbpulse.e2e.page_budget` in
 webbpulse-python (PLAT-595, PLAT-624), measures each page `runs` times and appends one JSON
@@ -1852,8 +1859,10 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `python-version` | string | `3.13` | |
 | `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
 | `browser` | string | `chromium` | Playwright browser the suite drives. |
-| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`: timing thresholds, report-only counts and `runs`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
-| `enforce-page-budget` | boolean | `false` | True fails on a page whose median ready, LCP or INP time is over its threshold, or a timed page left unmeasured or short of `runs`. Request and depth counts never fail. False warns. Since 3.98.0; timing only since 3.103.0 (PLAT-623). |
+| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`: timing thresholds, report-only counts and `runs`. The step logs the absolute path it resolved. Since 3.115.0 (PLAT-701) a missing or unreadable file, or an empty value, is an `::error` annotation and a job-summary line unless `page-budget-opt-out-reason` is set, and fails the job with `require-page-budget: true`. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
+| `enforce-page-budget` | boolean | `false` | True fails on a page whose median ready, LCP or INP time is over its threshold, or a timed page left unmeasured or short of `runs`. Request and depth counts never fail. False warns, and since 3.115.0 (PLAT-701) prints a warning that the budget file is warn-only. Since 3.98.0; timing only since 3.103.0 (PLAT-623). |
+| `page-budget-opt-out-reason` | string | `""` | Why this caller runs no page-load budget, such as an API-only suite. Set, the budget is skipped with a `::notice` and a job-summary line quoting the reason; a budget file that exists anyway fails the step. Since 3.115.0 (PLAT-701). |
+| `require-page-budget` | boolean | `false` | True fails the job when the budget file is missing or unreadable, or `page-budget-config` is empty, and no `page-budget-opt-out-reason` is set. False reports the same error annotation without failing. The default flips to `true` once every caller has a budget file or an opt-out (PLAT-701). Since 3.115.0. |
 | `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `timeout-minutes` | number | `90` | Minutes the suite job may run before GitHub cancels it, so a hung run never blocks the next one queued in the concurrency group. |
 | `headless` | boolean | `true` | Run the browser headless. |
@@ -2414,8 +2423,10 @@ commit nobody is looking at.
 | `floci-port` | number | `4566` | Host port on 127.0.0.1. `FLOCI_BASE_URL` is set to match, so presigned URLs point at it. |
 | `floci-services` | string | `{}` | JSON object of `FLOCI_SERVICES_*` variables passed to the container, for example `{"FLOCI_SERVICES_SQS_ENABLED": "false"}`. Other keys are refused. |
 | `browser` | string | `chromium` | |
-| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`: timing thresholds, report-only counts and `runs`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
-| `enforce-page-budget` | boolean | `false` | True fails on a page whose median ready, LCP or INP time is over its threshold, or a timed page left unmeasured or short of `runs`. Request and depth counts never fail. False warns. Since 3.98.0; timing only since 3.103.0 (PLAT-623). |
+| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`: timing thresholds, report-only counts and `runs`. The step logs the absolute path it resolved. Since 3.115.0 (PLAT-701) a missing or unreadable file, or an empty value, is an `::error` annotation and a job-summary line unless `page-budget-opt-out-reason` is set, and fails the job with `require-page-budget: true`. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
+| `enforce-page-budget` | boolean | `false` | True fails on a page whose median ready, LCP or INP time is over its threshold, or a timed page left unmeasured or short of `runs`. Request and depth counts never fail. False warns, and since 3.115.0 (PLAT-701) prints a warning that the budget file is warn-only. Since 3.98.0; timing only since 3.103.0 (PLAT-623). |
+| `page-budget-opt-out-reason` | string | `""` | Why this caller runs no page-load budget, such as an API-only suite. Set, the budget is skipped with a `::notice` and a job-summary line quoting the reason; a budget file that exists anyway fails the step. Since 3.115.0 (PLAT-701). |
+| `require-page-budget` | boolean | `false` | True fails the job when the budget file is missing or unreadable, or `page-budget-config` is empty, and no `page-budget-opt-out-reason` is set. False reports the same error annotation without failing. The default flips to `true` once every caller has a budget file or an opt-out (PLAT-701). Since 3.115.0. |
 | `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `headless` | boolean | `true` | |
 | `read-only` | boolean | `false` | True sets `E2E_READ_ONLY=true`, so the plugin skips every signed-in and mutating test and needs no `E2E_USER_EMAIL` or `E2E_USER_PASSWORD`. For products with no sign-in. Since 3.44.0. |

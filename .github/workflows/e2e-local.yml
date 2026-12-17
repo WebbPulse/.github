@@ -189,10 +189,27 @@ on:
           "max_requests": <int>, "max_depth": <int>}}}, every page key optional but at least one.
           When it exists, the medians of the suite's runs, appended as JSON lines to
           PERF_RESULTS_PATH, are checked against it. Only the timings are gated; request and
-          depth ceilings are reported only. No file skips the check.
+          depth ceilings are reported only. A missing or unreadable file, or an empty value, is an
+          error unless page-budget-opt-out-reason is set; see require-page-budget.
         type: string
         required: false
         default: "page-budget.json"
+      page-budget-opt-out-reason:
+        description: >-
+          Why this caller runs no page-load budget, such as an API-only suite. Set, the budget is
+          skipped with a notice that quotes it, and a budget file that exists anyway is an error.
+          Empty, the default, requires the budget file.
+        type: string
+        required: false
+        default: ""
+      require-page-budget:
+        description: >-
+          Fail the job when the page-load budget file is missing or unreadable and no
+          page-budget-opt-out-reason is set. False, the default until every caller has a budget
+          or an opt-out, reports the same error annotation without failing.
+        type: boolean
+        required: false
+        default: false
       enforce-page-budget:
         description: >-
           Fail on a page whose median ready, LCP or INP time is over its threshold, or a timing
@@ -701,12 +718,48 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         env:
           PAGE_BUDGET_CONFIG: ${{ inputs.page-budget-config }}
+          PAGE_BUDGET_OPT_OUT_REASON: ${{ inputs.page-budget-opt-out-reason }}
+          REQUIRE_PAGE_BUDGET: ${{ inputs.require-page-budget }}
+          ENFORCE: ${{ inputs.enforce-page-budget }}
         run: |
           set -euo pipefail
-          if [ -z "$PAGE_BUDGET_CONFIG" ] || [ ! -f "$PAGE_BUDGET_CONFIG" ]; then
+          config="${PAGE_BUDGET_CONFIG:-}"
+          reason=$(printf '%s' "${PAGE_BUDGET_OPT_OUT_REASON:-}" | tr -s '[:space:]' ' ' | sed -e 's/^ //' -e 's/ $//')
+          case "$config" in
+            "") resolved="" ;;
+            /*) resolved="$config" ;;
+            *) resolved="$PWD/$config" ;;
+          esac
+          echo "Page-load budget file: '${resolved:-none}' (page-budget-config '$config' in $PWD)."
+          if [ -n "$reason" ]; then
+            if [ -n "$config" ] && [ -e "$config" ]; then
+              echo "::error::Page-load budget: page-budget-opt-out-reason is set, but a budget file exists at '$resolved'. Remove the file or the opt-out."
+              exit 1
+            fi
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "No page budget file at '$PAGE_BUDGET_CONFIG', so the page-load budget is skipped."
+            echo "::notice::Page-load budget opted out: $reason"
+            printf '\n### Page-load budget (opted out)\n\n%s\n' "$reason" >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          problem=""
+          if [ -z "$config" ]; then
+            problem="page-budget-config is empty and page-budget-opt-out-reason gives no reason, so the page-load budget did not run"
+          elif [ ! -f "$config" ] || [ ! -r "$config" ]; then
+            problem="no readable budget file at '$resolved', so the page-load budget did not run"
+          fi
+          if [ -n "$problem" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            hint="Add the budget file, or pass page-budget-opt-out-reason saying why this caller has no page-load budget."
+            echo "::error::Page-load budget: $problem. $hint"
+            printf '\n### Page-load budget (did not run)\n\n%s. %s\n' "$problem" "$hint" >> "$GITHUB_STEP_SUMMARY"
+            if [ "${REQUIRE_PAGE_BUDGET:-false}" = "true" ]; then
+              exit 1
+            fi
+            echo "::warning::Page-load budget: require-page-budget is false, so a missing budget does not fail the job yet. It will once require-page-budget defaults to true (PLAT-701)."
+            exit 0
+          fi
+          if [ "${ENFORCE:-false}" != "true" ]; then
+            echo "::warning::Page-load budget: '$resolved' is warn-only, so a timing breach does not fail the job. Set enforce-page-budget: true to gate on it."
           fi
           echo "PERF_RESULTS_PATH=${PERF_RESULTS_PATH:-$RUNNER_TEMP/page-budget-results.jsonl}" >> "$GITHUB_ENV"
           runs=$(jq -r 'if (.runs | type) == "number" then .runs else 5 end' "$PAGE_BUDGET_CONFIG" 2>/dev/null || echo 5)
