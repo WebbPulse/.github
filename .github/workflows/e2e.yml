@@ -134,7 +134,7 @@ on:
           Staging seed profile, a module:object reference such as e2e.seed:PROFILE. When set,
           the suite job runs python -m webbpulse.seed --profile <ref> in working-directory
           under the staging role, after the e2e group is installed and before the suite, and
-          appends the seed report to the job summary. The CLI needs webbpulse 0.189.0 or
+          appends the seed report to the job summary. The CLI needs webbpulse 0.186.0 or
           later with the dynamodb extra in that environment, and the profile's module must
           import there. It never runs for any environment other than staging. Empty skips it.
         type: string
@@ -1207,7 +1207,7 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         env:
           SEED_PROFILE: ${{ inputs.seed-profile }}
-          SEED_MIN_WEBBPULSE: "0.189.0"
+          SEED_MIN_WEBBPULSE: "0.186.0"
         run: |
           set -euo pipefail
           if [ "${E2E_ENVIRONMENT:-}" != "staging" ]; then

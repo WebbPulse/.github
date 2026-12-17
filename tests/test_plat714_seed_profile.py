@@ -259,7 +259,7 @@ def test_a_missing_seed_module_fails_before_seeding(tmp_path: Path) -> None:
     outcome = run_seed(tmp_path, import_status=1)
     assert outcome.returncode == 1
     assert outcome.calls == ""
-    assert "webbpulse[dynamodb]>=0.189.0" in outcome.output
+    assert "webbpulse[dynamodb]>=0.186.0" in outcome.output
 
 
 @pytest.mark.parametrize(

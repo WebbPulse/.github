@@ -2021,7 +2021,7 @@ appended to the job summary.
 
 The seed reuses the environment `install-command` built and installs nothing of its own, so a
 seed whose manifest already matches finishes in seconds. That environment needs
-`webbpulse[dynamodb]` 0.189.0 or later, and the profile's module must import from it: with the
+`webbpulse[dynamodb]` 0.186.0 or later, and the profile's module must import from it: with the
 template's `uv sync --locked --group e2e` the project itself is installed, while
 `--only-group e2e` imports the profile from `working-directory` with only the e2e group's
 dependencies. A missing `webbpulse.seed` fails the step before anything is written.
