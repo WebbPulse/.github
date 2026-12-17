@@ -300,6 +300,24 @@ on:
         type: string
         required: false
         default: "ghcr.io/zaproxy/zaproxy:stable@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"
+      staging-branch:
+        description: >-
+          Branch whose e2e (staging) check a hotfix pull request into production-branch is
+          judged against. A pull request whose head is this branch is a release and the hotfix
+          job does not run for it.
+        type: string
+        required: false
+        default: "staging"
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/hotfix-e2e the hotfix job checks out and runs.
+          Empty, the default, uses the commit this workflow was called at (job.workflow_sha),
+          so a caller that pins uses: by SHA runs the script from that same SHA. Set it only
+          to override that commit. On WebbPulse/.github itself the commit under test is used
+          instead.
+        type: string
+        required: false
+        default: ""
     secrets:
       role-to-assume:
         description: >-
@@ -324,6 +342,7 @@ permissions:
 jobs:
   gate:
     name: gate
+    if: github.event_name != 'pull_request'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 40
     permissions:
@@ -1739,3 +1758,68 @@ jobs:
               },
             });
             core.summary.addRaw(verdict).write();
+
+  hotfix:
+    name: hotfix
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.base.ref == inputs.production-branch
+      && github.event.pull_request.head.ref != inputs.staging-branch
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the hotfix tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .hotfix-e2e-tooling
+          sparse-checkout: tools/hotfix-e2e
+          persist-credentials: false
+
+      - name: Check out the pull request head with every branch's trees
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: .hotfix-e2e-repo
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Publish e2e (staging) when the change already passed on staging
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          STAGING_BRANCH: ${{ inputs.staging-branch }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 .hotfix-e2e-tooling/tools/hotfix-e2e/hotfix_e2e.py \
+            --repo-dir .hotfix-e2e-repo \
+            --repository "$REPOSITORY" \
+            --head-sha "$HEAD_SHA" \
+            --head-ref "$HEAD_REF" \
+            --base-ref "$BASE_REF" \
+            --staging-branch "$STAGING_BRANCH" \
+            --details-url "$DETAILS_URL"
