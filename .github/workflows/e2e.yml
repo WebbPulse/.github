@@ -239,7 +239,10 @@ on:
           commit must finish before the suite starts, for example "CarModPicker-staging". The
           wait reads the `webbpulse-terraform/<workspace>` check runs the plane publishes on
           the commit, so it needs no plane credential. A run that errored or was cancelled
-          fails the check without running the suite. Empty skips the wait.
+          fails the check without running the suite. Empty skips the wait. "none" declares
+          that the repo has no control-plane workspace yet, so the suite starts without the
+          wait and the log says why. A named workspace the plane has never reported on fails
+          the job within a minute instead of waiting out the timeout.
         type: string
         required: false
         default: ""
@@ -797,6 +800,8 @@ jobs:
           TIMEOUT_MINUTES: ${{ inputs.terraform-timeout-minutes }}
           PLANE_CHECK: webbpulse-terraform
           POLL_SECONDS: "20"
+          PROBE_COMMITS: "10"
+          UNWIRED_GRACE_SECONDS: "30"
         run: |
           set -euo pipefail
 
@@ -812,6 +817,10 @@ jobs:
             echo "terraform-workspaces names no workspace, so there is nothing to wait for."
             exit 0
           fi
+          if [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = "none" ]; then
+            echo "::notice::terraform-workspaces is none: the caller declares that ${REPOSITORY} has no control-plane workspace for this environment yet, so the suite starts without waiting on the plane."
+            exit 0
+          fi
 
           newest_check() {
             local ENCODED
@@ -820,9 +829,35 @@ jobs:
               --jq "[.check_runs[] | select(.app.slug == \"${PLANE_CHECK}\")] | sort_by(.started_at, .id) | last // empty | {status, conclusion, completed_at, title: (.output.title // \"\")}"
           }
 
+          plane_history() {
+            local PARENTS PARENT FOUND
+            if ! PARENTS=$(gh api "repos/${REPOSITORY}/commits?sha=${TARGET_SHA}&per_page=$(( PROBE_COMMITS + 1 ))" --jq '.[1:][].sha'); then
+              echo unknown
+              return
+            fi
+            if [ -z "$PARENTS" ]; then
+              echo unknown
+              return
+            fi
+            for PARENT in $PARENTS; do
+              if ! FOUND=$(gh api "repos/${REPOSITORY}/commits/${PARENT}/check-runs?check_name=${PLANE_CHECK}&filter=all&per_page=100" \
+                --jq "[.check_runs[] | select(.app.slug == \"${PLANE_CHECK}\")] | length"); then
+                echo unknown
+                return
+              fi
+              if [ "$FOUND" != "0" ]; then
+                echo seen
+                return
+              fi
+            done
+            echo unseen
+          }
+
           echo "Waiting for runs on ${NAMES[*]} at ${TARGET_SHA}, for up to ${TIMEOUT_MINUTES} minutes."
-          DEADLINE=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
+          STARTED=$(date +%s)
+          DEADLINE=$(( STARTED + TIMEOUT_MINUTES * 60 ))
           LAST_WAITING=""
+          PLANE_HISTORY=""
 
           while :; do
             WAITING=""
@@ -833,6 +868,13 @@ jobs:
             if ! AGGREGATE=$(newest_check "$PLANE_CHECK"); then
               WAITING="the GitHub API, which refused the ${PLANE_CHECK} check run read"
             elif [ -z "$AGGREGATE" ]; then
+              if [ -z "$PLANE_HISTORY" ]; then
+                PLANE_HISTORY=$(plane_history)
+              fi
+              if [ "$PLANE_HISTORY" = "unseen" ] && [ $(( $(date +%s) - STARTED )) -ge "$UNWIRED_GRACE_SECONDS" ]; then
+                echo "::error::No control-plane workspace is wired for ${REPOSITORY} (${NAMES[*]}): the plane has not reported on ${TARGET_SHA} or on any of the ${PROBE_COMMITS} commits before it. WebbPulse-Platform declares the workspaces; wire one there, or pass terraform-workspaces: none until it exists. The suite did not start."
+                exit 1
+              fi
               WAITING="the plane to report on this commit: there is no ${PLANE_CHECK} check run on it yet"
             else
               for NAME in "${NAMES[@]}"; do
@@ -871,7 +913,7 @@ jobs:
             fi
 
             if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::Waited ${TIMEOUT_MINUTES} minutes for the Terraform runs on ${TARGET_SHA} and was still waiting on ${WAITING}. The suite did not start. Finish or discard that run, then re-run this job."
+              echo "::error::Waited ${TIMEOUT_MINUTES} minutes for the Terraform runs of ${NAMES[*]} on ${TARGET_SHA} and was still waiting on ${WAITING}. The suite did not start. Finish or discard that run, then re-run this job."
               exit 1
             fi
 
