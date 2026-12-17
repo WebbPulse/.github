@@ -196,6 +196,7 @@ def run_of(
     run_id: int = 1,
     app: str = "github-actions",
     summary: str = "",
+    text: str = "",
 ) -> dict[str, object]:
     """Build one check run.
 
@@ -205,6 +206,7 @@ def run_of(
         run_id: The run id, the tie breaker.
         app: The publishing app's slug.
         summary: The output summary.
+        text: The output text.
 
     Returns:
         The check run mapping.
@@ -215,7 +217,7 @@ def run_of(
         "conclusion": conclusion,
         "started_at": started,
         "app": {"slug": app},
-        "output": {"title": "", "summary": summary},
+        "output": {"title": "", "summary": summary, "text": text},
     }
 
 
@@ -328,6 +330,7 @@ def target(
     staging_workspace: str | None = STAGING_WORKSPACE,
     production_workspace: str | None = PRODUCTION_WORKSPACE,
     frozen: bool = False,
+    plan_allowlist: list[str] | None = None,
 ) -> dict[str, object]:
     """Build one configured repository.
 
@@ -338,6 +341,7 @@ def target(
         staging_workspace: The plane workspace a good commit's apply runs in.
         production_workspace: The plane workspace whose plan gates the merge.
         frozen: Whether the planner and the merger skip it.
+        plan_allowlist: Address patterns the production plan may destroy or replace.
 
     Returns:
         The target mapping.
@@ -350,6 +354,7 @@ def target(
         "staging_workspace": staging_workspace,
         "production_workspace": production_workspace,
         "frozen": frozen,
+        "plan_allowlist": tuple(plan_allowlist or ()),
     }
 
 
@@ -724,6 +729,8 @@ def write_config(tmp_path: Path, entries: list[object]) -> Path:
         ([target() | {"auto_merge": "yes"}], 'auto_merge must be true, false or "dry-run"'),
         ([target(staging_workspace="bad name")], "must be a workspace name"),
         ([target() | {"frozen": "yes"}], "frozen must be true or false"),
+        ([target() | {"plan_allowlist": "aws_s3_bucket.*"}], "plan_allowlist must be a list"),
+        ([target() | {"plan_allowlist": [""]}], "plan_allowlist must be a list"),
     ],
 )
 def test_a_malformed_config_is_refused(tmp_path: Path, entries: list[object], message: str) -> None:
@@ -743,8 +750,8 @@ def test_auto_merge_and_workspaces_are_optional_and_off_by_default(tmp_path: Pat
     assert loaded["production_workspace"] is None
 
 
-def test_the_shipped_config_covers_the_ten_products_and_merges_none() -> None:
-    """Each product has a tracking issue; only the Portfolio pilot is judged, as a dry run.
+def test_the_shipped_config_merges_every_unfrozen_product_live() -> None:
+    """Each product has a tracking issue and auto-merges live, with an empty plan allowlist.
 
     Repositories whose staging is frozen are skipped until the freeze lifts (PLAT-504).
     """
@@ -771,10 +778,8 @@ def test_the_shipped_config_covers_the_ten_products_and_merges_none() -> None:
         ]
     )
     assert all(entry["repository"].startswith("WebbPulse/") for entry in targets)
-    assert [entry["repository"] for entry in targets if entry["auto_merge"] == "live"] == []
-    assert [entry["repository"] for entry in targets if entry["auto_merge"] == "dry-run"] == [
-        "WebbPulse/WebbPulse-Portfolio"
-    ]
+    assert all(entry["auto_merge"] == "live" for entry in targets)
+    assert all(entry["plan_allowlist"] == () for entry in targets)
 
 
 def test_repositories_are_selected_by_name_or_full_name() -> None:
@@ -938,6 +943,8 @@ def merge_bodies(
     state: str = "clean",
     head_runs: dict[str, object] | None = None,
     plan_summary: str | None = "Terraform plan: 1 to add, 2 to change, 0 to destroy.",
+    plan_text: str = "",
+    plan_conclusion: str = "success",
     files: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     """Build the API bodies the merger reads for one open release.
@@ -946,6 +953,8 @@ def merge_bodies(
         state: The pull request's mergeable_state.
         head_runs: Check runs on the release head; default both checks and the plane green.
         plan_summary: The production workspace plan summary; None for no workspace run.
+        plan_text: The production workspace plan check run's output text.
+        plan_conclusion: The production workspace plan check run's conclusion.
         files: The files the release changes; default one application file.
 
     Returns:
@@ -977,7 +986,7 @@ def merge_bodies(
         bodies |= runs(
             NEW,
             f"webbpulse-terraform/{PRODUCTION_WORKSPACE}",
-            run_of("success", app="webbpulse-terraform", summary=plan_summary),
+            run_of(plan_conclusion, app="webbpulse-terraform", summary=plan_summary, text=plan_text),
         )
     return bodies
 
@@ -987,6 +996,7 @@ def merge(
     mode: str = "live",
     merger: FakeMerger | None = None,
     auto_merge: str = "live",
+    entry: dict[str, object] | None = None,
 ) -> Any:  # noqa: ANN401
     """Run the merger for the opted-in example repository.
 
@@ -995,13 +1005,14 @@ def merge(
         mode: The run's mode.
         merger: The fake merger; default one bound to api.
         auto_merge: The repository's loaded auto_merge setting.
+        entry: The target; default target().
 
     Returns:
         The merge report.
     """
     return planner.merge_repository(
         api,
-        target() | {"auto_merge": auto_merge},
+        (entry or target()) | {"auto_merge": auto_merge},
         mode,
         merger or FakeMerger(api),
     )
@@ -1130,33 +1141,78 @@ def test_an_earlier_gate_comment_is_edited_not_repeated() -> None:
     ]
 
 
-def test_a_production_destroy_holds_the_release_without_the_label() -> None:
-    """A plan that destroys or replaces anything needs an allow-destroy pull request."""
-    api = FakeGitHub(
-        merge_bodies(plan_summary="Terraform plan: 1 to add, 0 to change, 1 to destroy.")
-        | {f"repos/{REPO}/issues/{number}/labels?per_page=100": [] for number in (11, 12, 13)}
-    )
+DESTROY_TWO = "Terraform plan: 0 to add, 0 to change, 2 to destroy."
+TWO_REMOVALS = (
+    "  # aws_s3_bucket.logs will be destroyed\n"
+    "  # aws_lambda_function.api must be replaced\n"
+)
 
-    report = merge(api)
+
+def test_a_production_destroy_outside_the_allowlist_holds_the_release() -> None:
+    """A plan that destroys or replaces a resource no allowlist pattern covers is held."""
+    api = FakeGitHub(merge_bodies(plan_summary=DESTROY_TWO, plan_text=TWO_REMOVALS))
+
+    report = merge(api, entry=target(plan_allowlist=["aws_s3_bucket.*"]))
 
     assert report.outcome == "held"
     (gate,) = [gate for gate in report.gates if not gate.passed]
     assert gate.name == "production-plan"
-    assert "destroys or replaces 1" in gate.detail
+    assert "aws_lambda_function.api, outside the plan_allowlist" in gate.detail
 
 
-def test_an_allow_destroy_label_in_the_batch_lets_a_destroy_through() -> None:
-    """One labelled pull request in the release batch accepts the destroy."""
-    labels = {f"repos/{REPO}/issues/{number}/labels?per_page=100": [] for number in (11, 13)}
-    labels[f"repos/{REPO}/issues/12/labels?per_page=100"] = [{"name": "allow-destroy"}]
-    api = FakeGitHub(
-        merge_bodies(plan_summary="Terraform plan: 0 to add, 0 to change, 2 to destroy.") | labels
+def test_a_production_destroy_inside_the_allowlist_merges() -> None:
+    """Every removed address matching the allowlist lets the release through."""
+    api = FakeGitHub(merge_bodies(plan_summary=DESTROY_TWO, plan_text=TWO_REMOVALS))
+
+    report = merge(
+        api, entry=target(plan_allowlist=["aws_s3_bucket.*", "aws_lambda_function.api"])
     )
+
+    assert report.outcome == "merged", report.detail
+    assert "only allowlisted" in gate_named(report, "production-plan").detail
+
+
+def test_a_destroy_the_check_run_does_not_name_is_held_even_with_an_allowlist() -> None:
+    """A count with no addresses cannot be matched, so the plan was not read in full."""
+    api = FakeGitHub(merge_bodies(plan_summary=DESTROY_TWO))
+
+    report = merge(api, entry=target(plan_allowlist=["*"]))
+
+    assert report.outcome == "held"
+    assert "names 0 addresses" in gate_named(report, "production-plan").detail
+
+
+def test_an_errored_production_plan_holds_the_release() -> None:
+    """A plan that failed proves nothing about what the merge would apply."""
+    api = FakeGitHub(merge_bodies(plan_conclusion="failure"))
+
+    report = merge(api)
+
+    assert report.outcome == "held"
+    assert "plan is failure" in gate_named(report, "production-plan").detail
+
+
+@pytest.mark.parametrize(
+    "summary",
+    ["Terraform plan: no changes.", "Terraform plan: 3 to add, 1 to change, 0 to destroy."],
+)
+def test_a_clean_production_plan_merges(summary: str) -> None:
+    """No changes, or changes that destroy nothing, pass the plan gate."""
+    api = FakeGitHub(merge_bodies(plan_summary=summary))
 
     report = merge(api)
 
     assert report.outcome == "merged", report.detail
-    assert "#12 carries `allow-destroy`" in gate_named(report, "production-plan").detail
+    assert "destroys nothing" in gate_named(report, "production-plan").detail
+
+
+def test_the_plan_reader_counts_removals_and_names_their_addresses() -> None:
+    """The reader takes the destroy count from the summary and addresses from the text."""
+    reading = planner.read_plan(DESTROY_TWO, TWO_REMOVALS + "  # aws_iam_role.x will be created\n")
+
+    assert reading.destroys == 2
+    assert reading.addresses == ("aws_s3_bucket.logs", "aws_lambda_function.api")
+    assert planner.read_plan("Planned and finished", "").destroys is None
 
 
 def test_a_missing_production_plan_check_holds_the_release() -> None:
@@ -1454,6 +1510,47 @@ def test_the_merge_stage_skips_a_frozen_repository(
     assert merger.merges == []
     assert api.calls == []
     assert f"{REPO}: frozen." in capsys.readouterr().out
+
+
+def test_a_red_e2e_holds_a_product_with_a_staging_workspace() -> None:
+    """A product deployed to staging needs `e2e (staging)` green on the release head."""
+    head = (
+        runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "e2e (staging)", run_of("failure"))
+        | {
+            key: value
+            for key, value in green(NEW).items()
+            if "all-checks-passed" not in key and "e2e" not in key
+        }
+    )
+    api = FakeGitHub(merge_bodies(head_runs=head))
+
+    report = merge(api)
+
+    assert report.outcome == "held"
+    assert "`e2e (staging)` is failure" in gate_named(report, "checks").detail
+
+
+def test_a_product_without_staging_gates_on_ci_alone() -> None:
+    """With no staging workspace there is no staging e2e, so `all-checks-passed` decides."""
+    api = FakeGitHub(merge_bodies())
+
+    passed = planner.checks_gate(api, target(staging_workspace=None), NEW)
+
+    assert passed.passed, passed.detail
+    assert passed.detail == "`all-checks-passed` passed."
+    assert not any("e2e" in call for call in api.calls)
+
+
+def test_a_red_ci_check_holds_a_product_without_staging() -> None:
+    """`all-checks-passed` still gates a product with no staging workspace."""
+    head = runs(NEW, "all-checks-passed", run_of("failure"))
+    api = FakeGitHub(merge_bodies(head_runs=head))
+
+    held = planner.checks_gate(api, target(staging_workspace=None), NEW)
+
+    assert not held.passed
+    assert "`all-checks-passed` is failure" in held.detail
 
 
 def test_no_open_release_branch_means_nothing_to_merge() -> None:
