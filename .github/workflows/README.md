@@ -75,8 +75,8 @@ from the project environment without a `uv run` prefix.
 | `Security` | `security-commands` non empty | |
 | `Tests (<domain>)` | one per discovered domain, after `domains-filter` | `fail-fast: false`, so a two-domain break needs one run, not two. |
 | `Tests (shared)` | `run-shared` is true | Everything outside the domain directories. Whole suite when there are none. |
-| `Tests (<group> <k>/<n>)` | a group listed in `pytest-shards` | Replaces that group's single job with `n` duration-balanced shards. Since 3.117.0. |
-| `Test durations` | `pytest-shards` is set | Merges each shard's recorded per-file durations over the committed file and uploads them as the `pytest-durations` artifact, with the slowest files in the job summary. Not a need of `all-checks-passed`. Since 3.117.0. |
+| `Tests (<group> <k>/<n>)` | a group listed in `pytest-shards` | Replaces that group's single job with `n` duration-balanced shards. Since 3.118.0. |
+| `Test durations` | `pytest-shards` is set | Merges each shard's recorded per-file durations over the committed file and uploads them as the `pytest-durations` artifact, with the slowest files in the job summary. Not a need of `all-checks-passed`. Since 3.118.0. |
 | `Coverage gate` | `coverage_min_lines` or `coverage_min_branches` non empty, and no shard failed | Combines every shard's coverage.py data, writes a job summary table of the line and branch totals, and fails below a threshold. Gated only when the whole suite ran: with `domains-filter` set or `run-shared` false it reports without failing. |
 | `Property tests` | `property_tests` is true | Runs the tests marked `property` with the `tools/property-tests` pytest plugin and `--hypothesis-seed` set to the seed in the log and job summary. Since 3.61.0. |
 | `all-checks-passed` | always | The context to require. Runs [`actions/all-needs-passed`](#actionsall-needs-passed) on every job above: a failed or cancelled job fails it, and a skipped one passes unless `required-when-changed` says its area changed. Since 3.68.0 (PLAT-392). See [Merging: auto-merge on green](#merging-auto-merge-on-green). |
@@ -222,8 +222,8 @@ some groups still yields a complete file, since unrun groups keep their committe
 | `security-commands` | string | `""` | Security scans, one per line. Empty skips the job. |
 | `pytest-args` | string | `""` | Appended to every pytest run. **Not for paths.** |
 | `pytest-workers` | string | `auto` | Value for xdist `-n`. Empty omits `-n` for a suite that is not xdist safe. |
-| `pytest-shards` | string | `""` | JSON object of group names (a domain, or `shared`) to shard counts from 1 to 32, such as `{"integrations": 3, "shared": 2}`. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps one job per group. Since 3.117.0 (PLAT-706). |
-| `pytest-durations-file` | string | `.test_durations` | Per-file seconds the shards balance by, relative to `working-directory`. Since 3.117.0 (PLAT-706). |
+| `pytest-shards` | string | `""` | JSON object of group names (a domain, or `shared`) to shard counts from 1 to 32, such as `{"integrations": 3, "shared": 2}`. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps one job per group. Since 3.118.0 (PLAT-706). |
+| `pytest-durations-file` | string | `.test_durations` | Per-file seconds the shards balance by, relative to `working-directory`. Since 3.118.0 (PLAT-706). |
 | `coverage-source` | string | `app` | Package measured by coverage. |
 | `coverage_min_lines` | string | `""` | Minimum combined line coverage, 0 to 100. At or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
 | `coverage_min_branches` | string | `""` | Minimum combined branch coverage, 0 to 100. Setting it adds `--cov-branch` to every shard. Empty turns the gate off. Since 3.60.0. |
