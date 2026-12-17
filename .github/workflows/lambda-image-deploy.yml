@@ -103,6 +103,7 @@ jobs:
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
           import os
+          import re
           import sys
           from typing import NoReturn
 
@@ -123,6 +124,11 @@ jobs:
                   "No deploy target: the role-to-assume secret is empty. Set the deploy role "
                   f"variable, AWS_DEPLOY_ROLE_ARN by convention, on {where} environment."
               )
+          role = (os.environ.get("ROLE_TO_ASSUME") or "").strip()
+          if role == "unpublished":
+              fail(f"The role-to-assume secret is unpublished on {where} environment: apply the workspace, then re-run Platform.")
+          if not re.fullmatch(r"arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+", role):
+              fail(f"The role-to-assume secret on {where} environment is not an IAM role ARN (arn:aws:iam::<account>:role/<name>).")
 
           if raw_map:
               try:

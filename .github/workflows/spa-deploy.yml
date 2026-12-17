@@ -236,8 +236,9 @@ jobs:
           IS_PRODUCTION: ${{ github.ref_name == inputs.production-branch }}
           S3_BUCKET_INPUT: ${{ inputs.s3-bucket }}
           DISTRIBUTION_INPUT: ${{ inputs.cloudfront-distribution-id }}
-          HAS_ROLE_SECRET: ${{ secrets.role-to-assume != '' }}
-          HAS_DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner != '' }}
+          ROLE_SECRET: ${{ secrets.role-to-assume }}
+          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
           BUCKET_VARIABLE: ${{ inputs.bucket-variable }}
           DISTRIBUTION_VARIABLE: ${{ inputs.distribution-variable }}
           ROLE_ARN_VARIABLE: ${{ inputs.role-arn-variable }}
@@ -251,9 +252,12 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import re
           import sys
           import uuid
 
+          PLACEHOLDER = "unpublished"
+          ROLE_ARN = re.compile(r"arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+")
           variables = json.loads(os.environ["VARS_JSON"] or "{}")
           environment = os.environ["ENVIRONMENT"] or "the repository"
 
@@ -272,18 +276,28 @@ jobs:
 
           explicit_target = os.environ["S3_BUCKET_INPUT"] != ""
           bucket_variable = os.environ["BUCKET_VARIABLE"]
+          distribution_variable = os.environ["DISTRIBUTION_VARIABLE"]
           if explicit_target:
               bucket = os.environ["S3_BUCKET_INPUT"]
+              bucket_source = "s3-bucket"
               distribution = os.environ["DISTRIBUTION_INPUT"]
+              distribution_source = "cloudfront-distribution-id"
           else:
               bucket = read(bucket_variable)
-              distribution = os.environ["DISTRIBUTION_INPUT"] or read(os.environ["DISTRIBUTION_VARIABLE"])
+              bucket_source = f"vars.{bucket_variable}"
+              distribution = os.environ["DISTRIBUTION_INPUT"] or read(distribution_variable)
+              distribution_source = "cloudfront-distribution-id" if os.environ["DISTRIBUTION_INPUT"] else f"vars.{distribution_variable}"
 
-          has_role_secret = os.environ["HAS_ROLE_SECRET"] == "true"
+          role_secret = os.environ["ROLE_SECRET"]
+          has_role_secret = role_secret != ""
           role_variable = os.environ["ROLE_ARN_VARIABLE"]
           role_arn = "" if has_role_secret else read(role_variable)
-          has_owner_secret = os.environ["HAS_DOMAIN_OWNER_SECRET"] == "true"
-          domain_owner = "" if has_owner_secret else read(os.environ["DOMAIN_OWNER_VARIABLE"])
+          role_source = "the role-to-assume secret" if has_role_secret else f"vars.{role_variable}"
+          owner_secret = os.environ["DOMAIN_OWNER_SECRET"]
+          has_owner_secret = owner_secret != ""
+          owner_variable = os.environ["DOMAIN_OWNER_VARIABLE"]
+          domain_owner = "" if has_owner_secret else read(owner_variable)
+          owner_source = "the codeartifact-domain-owner secret" if has_owner_secret else f"vars.{owner_variable}"
 
           enabled = True
           staging_variable = os.environ["STAGING_ENABLED_VARIABLE"]
@@ -296,6 +310,16 @@ jobs:
               problems.append(f"vars.{bucket_variable} is not set on {environment}, and s3-bucket is empty.")
           if enabled and not has_role_secret and not role_arn:
               problems.append(f"vars.{role_variable} is not set on {environment}, and the role-to-assume secret is empty.")
+          if enabled:
+              published = [(bucket_source, bucket), (distribution_source, distribution), (role_source, role_secret or role_arn)]
+              if os.environ["CODEARTIFACT_DOMAIN"]:
+                  published.append((owner_source, owner_secret or domain_owner))
+              for source, value in published:
+                  if value == PLACEHOLDER:
+                      problems.append(f"{source} is unpublished on {environment}: apply the workspace, then re-run Platform.")
+              role_value = role_secret or role_arn
+              if role_value and role_value != PLACEHOLDER and not ROLE_ARN.fullmatch(role_value):
+                  problems.append(f"{role_source} on {environment} is not an IAM role ARN (arn:aws:iam::<account>:role/<name>).")
           if problems and os.environ["SKIP_UNCONFIGURED"] == "true":
               for problem in problems:
                   print(f"::warning::{problem} Nothing is deployed.")

@@ -656,7 +656,7 @@ class UploadPlanTests(unittest.TestCase):
             "bucket": "artifacts",
             "bucket_variable": "LAMBDA_ARTIFACT_BUCKET",
             "environment": "staging",
-            "role": "arn:aws:iam::1:role/deploy",
+            "role": "arn:aws:iam::111111111111:role/deploy",
             "role_variable": "AWS_DEPLOY_ROLE_ARN",
             "codeartifact_domain": "webbpulse",
         }
@@ -700,6 +700,34 @@ class UploadPlanTests(unittest.TestCase):
         """It fails when an upload is planned and no role is set."""
         with self.assertRaisesRegex(subject.BuildError, "role-to-assume"):
             self.plan(role="", codeartifact_domain="")
+
+    def test_an_unpublished_bucket_fails_naming_the_variable(self):
+        """It fails, naming the bucket variable, when the bucket still holds Platform's placeholder."""
+        with self.assertRaisesRegex(subject.BuildError, "vars.LAMBDA_ARTIFACT_BUCKET is unpublished on staging: apply the workspace"):
+            self.plan(bucket="unpublished")
+
+    def test_an_unpublished_bucket_is_ignored_when_nothing_uploads(self):
+        """It does not check the bucket when upload is false."""
+        self.assertTrue(self.plan(upload=False, bucket="unpublished").skipped)
+
+    def test_an_unpublished_role_fails_naming_the_variable(self):
+        """It fails, naming the role variable, when the role still holds Platform's placeholder."""
+        with self.assertRaisesRegex(subject.BuildError, "vars.AWS_DEPLOY_ROLE_ARN is unpublished on staging: apply the workspace"):
+            self.plan(role="unpublished")
+
+    def test_an_unpublished_role_is_ignored_when_no_credentials_are_needed(self):
+        """It does not check the role for a skipped upload from public PyPI."""
+        self.assertFalse(self.plan(bucket="", role="unpublished", codeartifact_domain="").needs_aws)
+
+    def test_a_role_that_is_not_an_arn_fails(self):
+        """It fails when the role the job assumes is not an IAM role ARN."""
+        for role in ("deploy", "arn:aws:iam::1:role/deploy", "arn:aws:s3:::bucket"):
+            with self.subTest(role=role), self.assertRaisesRegex(subject.BuildError, "not an IAM role ARN"):
+                self.plan(role=role)
+
+    def test_a_partitioned_role_arn_with_a_path_passes(self):
+        """It accepts a role ARN in another partition with a path."""
+        self.assertFalse(self.plan(role="arn:aws-us-gov:iam::111111111111:role/ci/deploy").skipped)
 
     def test_the_command_writes_step_outputs(self):
         """It writes skipped and an empty bucket to GITHUB_OUTPUT and exits zero."""

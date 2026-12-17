@@ -304,6 +304,10 @@ jobs:
             echo "::error::codeartifact-domain is set, but codeartifact-domain-owner is empty and vars.${OWNER_VARIABLE} is not set on the ${ENVIRONMENT} environment."
             exit 1
           fi
+          if [ -n "$CODEARTIFACT_DOMAIN" ] && [ "$OWNER" = "unpublished" ]; then
+            echo "::error::codeartifact-domain-owner or vars.${OWNER_VARIABLE} is unpublished on ${ENVIRONMENT}: apply the workspace, then re-run Platform."
+            exit 1
+          fi
 
           PREFIX="${KEY_PREFIX%/}"
           {

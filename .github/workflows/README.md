@@ -24,6 +24,25 @@ GitHub's [security hardening guidance](https://docs.github.com/en/actions/securi
 Each workflow sets the least privilege `permissions:` it needs, and deploy workflows
 carry a `concurrency` group so two runs never overlap on one target.
 
+### Unpublished deploy values
+
+Platform sets a deploy variable to the placeholder `unpublished` until the product's
+workspace has applied and published the real value. `spa-deploy.yml`,
+`lambda-api-deploy.yml`, `lambda-domains-deploy.yml`, `lambda-image-deploy.yml` and
+`python-lambda-zip.yml` check every value a run actually uses (the role, the bucket, the distribution, the
+deploy targets, the smoke URL, the canary and, when `codeartifact-domain` is set,
+the domain owner) before any AWS call, whether it came from a variable, an input or
+a secret. A placeholder fails the run with
+`<VAR> is unpublished on <environment>: apply the workspace, then re-run Platform.`
+The role must also look like an IAM role ARN
+(`arn:<partition>:iam::<12 digit account>:role/<name>`), so a bad value fails with
+the variable's name instead of configure-aws-credentials' "Source Account ID is
+needed" error. Values a run does not use, such as everything on a staging run gated
+off by its staging variable, are not checked. A caller that opted into skipping an
+unconfigured target (`skip-unconfigured` on `spa-deploy.yml`, `allow-unprovisioned`
+on `lambda-api-deploy.yml`) skips with a warning instead of failing. A secret that
+holds the placeholder is masked in the log, so its message reads `***` for the word.
+
 ---
 
 ## `python-ci.yml`
@@ -1554,7 +1573,7 @@ and the role is assumed after the build, exactly as before.
 | `role-arn-variable` | string | `AWS_DEPLOY_ROLE_ARN` | Read when the `role-to-assume` secret is empty. |
 | `codeartifact-domain-owner-variable` | string | `CODEARTIFACT_DOMAIN_OWNER` | Read when the `codeartifact-domain-owner` secret is empty. |
 | `staging-enabled-variable` | string | `""` | Variable that must be `'true'` before a non production branch deploys. Empty leaves staging ungated. |
-| `skip-unconfigured` | boolean | `false` | Warn and deploy nothing, instead of failing, when the bucket or the role resolves empty. |
+| `skip-unconfigured` | boolean | `false` | Warn and deploy nothing, instead of failing, when the bucket or the role resolves empty, or a value it uses is `unpublished`. |
 | `concurrency-group` | string | `""` | Defaults to workflow plus ref. |
 | `runs-on` | string | `ubuntu-latest` | |
 | `codeartifact-domain` | string | `""` | Non empty enables the npm login before the install. |

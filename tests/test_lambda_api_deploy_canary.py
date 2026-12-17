@@ -158,6 +158,7 @@ def validate(tmp_path: Path, **env: str) -> subprocess.CompletedProcess[str]:
         "TARGETS_VARIABLE": "LAMBDA_DEPLOY_TARGETS",
         "TARGETS_FROM_VARIABLE": "",
         "SMOKE_URL_INPUT": "",
+        "SMOKE_URL_VARIABLE": "",
         "SMOKE_URL_FROM_VARIABLE": "",
         "SMOKE_INVOKE_FUNCTION": "",
         "SMOKE_INVOKE_PATH": "/health",
@@ -388,3 +389,58 @@ def test_a_failed_create_deployment_fails_the_job(tmp_path: Path) -> None:
     assert process.returncode == 1
     assert "CreateDeployment failed for the canary of app-production-api:live" in process.stdout
     assert ["deploy", "get-deployment"] not in [call[:2] for call in aws_calls(tmp_path)]
+
+
+def outputs_file(tmp_path: Path) -> list[str]:
+    """Read the raw lines the validation step wrote to GITHUB_OUTPUT.
+
+    Args:
+        tmp_path: The working directory.
+
+    Returns:
+        The output lines.
+    """
+    return (tmp_path / "output").read_text(encoding="utf-8").splitlines()
+
+
+@pytest.mark.parametrize(
+    ("overrides", "source"),
+    [
+        ({"ROLE_INPUT": "", "ROLE_FROM_VARIABLE": "unpublished"}, "vars.AWS_DEPLOY_ROLE_ARN"),
+        ({"ROLE_INPUT": "unpublished"}, "role-to-assume"),
+        ({"BUCKET": "unpublished"}, "s3-bucket"),
+        ({"TARGETS_INPUT": "", "TARGETS_FROM_VARIABLE": "unpublished"}, "vars.LAMBDA_DEPLOY_TARGETS"),
+        ({"SMOKE_URL_VARIABLE": "API_URL", "SMOKE_URL_FROM_VARIABLE": "unpublished"}, "vars.API_URL"),
+        ({"CANARY_VARIABLE": "LAMBDA_CANARY", "CANARY_FROM_VARIABLE": "unpublished"}, "vars.LAMBDA_CANARY"),
+    ],
+)
+def test_an_unpublished_value_fails_naming_it(tmp_path: Path, overrides: dict[str, str], source: str) -> None:
+    """A value Platform still holds as "unpublished" fails before any AWS call, naming where it came from."""
+    process = validate(tmp_path, **overrides)
+    assert process.returncode == 1
+    assert f"::error::{source} is unpublished on production: apply the workspace, then re-run Platform." in process.stdout
+    assert aws_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("role", ["deploy", "arn:aws:iam::1:role/deploy", "arn:aws:sts::123456789012:assumed-role/x"])
+def test_a_role_that_is_not_an_arn_fails(tmp_path: Path, role: str) -> None:
+    """A role that is not an IAM role ARN fails before configure-aws-credentials sees it."""
+    process = validate(tmp_path, ROLE_INPUT=role)
+    assert process.returncode == 1
+    assert "::error::role-to-assume on production is not an IAM role ARN" in process.stdout
+
+
+def test_a_role_arn_from_the_variable_passes(tmp_path: Path) -> None:
+    """The role variable's ARN is accepted and written out."""
+    role = "arn:aws:iam::123456789012:role/app-production-deploy"
+    process = validate(tmp_path, ROLE_INPUT="", ROLE_FROM_VARIABLE=role)
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert f"role={role}" in outputs_file(tmp_path)
+
+
+def test_unpublished_targets_skip_when_unprovisioned_is_allowed(tmp_path: Path) -> None:
+    """allow-unprovisioned skips unpublished targets as not provisioned yet, with a notice naming the variable."""
+    process = validate(tmp_path, ALLOW_UNPROVISIONED="true", TARGETS_INPUT="", TARGETS_FROM_VARIABLE="unpublished")
+    assert process.returncode == 0, process.stdout + process.stderr
+    assert "::notice::vars.LAMBDA_DEPLOY_TARGETS is unpublished on production" in process.stdout
+    assert "skipped=true" in outputs_file(tmp_path)

@@ -35,6 +35,8 @@ LAMBDA_TASK_ROOT = "/var/task"
 BYTECODE_HASH_SEED = "0"
 PYTHON_VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)(?:\.\d+)?$")
 VERSION_PROBE = "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')"
+UNPUBLISHED = "unpublished"
+ROLE_ARN_PATTERN = re.compile(r"^arn:aws(-[a-z]+)*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$")
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 
@@ -128,9 +130,14 @@ def plan_upload(
         The upload plan.
 
     Raises:
-        BuildError: require_bucket is set and no bucket is, or AWS credentials are needed and no
-            role is set.
+        BuildError: require_bucket is set and no bucket is, a bucket the upload needs or a role the
+            job needs still holds Platform's "unpublished" placeholder, or AWS credentials are
+            needed and the role is unset or not an IAM role ARN.
     """
+    if upload and bucket == UNPUBLISHED:
+        raise BuildError(
+            f"artifact-bucket or vars.{bucket_variable} is unpublished on {environment}: apply the workspace, then re-run Platform."
+        )
     if not upload:
         plan = UploadPlan(bucket="", skipped=True, reason="upload is false", needs_aws=bool(codeartifact_domain))
     elif not bucket:
@@ -146,6 +153,10 @@ def plan_upload(
         plan = UploadPlan(bucket=bucket, skipped=False, reason="", needs_aws=True)
     if plan.needs_aws and not role:
         raise BuildError(f"role-to-assume is empty and vars.{role_variable} is not set on the {environment} environment.")
+    if plan.needs_aws and role == UNPUBLISHED:
+        raise BuildError(f"role-to-assume or vars.{role_variable} is unpublished on {environment}: apply the workspace, then re-run Platform.")
+    if plan.needs_aws and not ROLE_ARN_PATTERN.fullmatch(role):
+        raise BuildError(f"role-to-assume or vars.{role_variable} on {environment} is not an IAM role ARN (arn:aws:iam::<account>:role/<name>).")
     return plan
 
 
