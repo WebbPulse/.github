@@ -180,6 +180,47 @@ either input, because they read the whole tree regardless of which domain moved.
 filtered run still reports the one context a branch ruleset waits on, and no ruleset edit is
 needed to adopt this.
 
+#### Folding the affected job into discover
+
+Since 3.127.0 (PLAT-709), `affected-domains: true` moves that `affected` job into this
+workflow's `Discover domains` job. Discover then clones with full history, checks out
+`actions/affected-domains` at `tooling-ref`, runs it with `base-from-event: "true"`, `head:
+${{ github.sha }}` and `mode: ci`, the inputs every product's `affected` job passed, and
+uses its `domains` as the filter and its `shared` to gate the `shared` shard. The caller's
+chain `changes` then `affected` then `discover` loses one job and one runner start:
+
+```yaml
+  backend:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    uses: WebbPulse/.github/.github/workflows/python-ci.yml@v3
+    with:
+      affected-domains: true
+      summary-job: false
+```
+
+Drop the `affected` job and its line in the caller's `required-when-changed`. Setting
+`domains-filter` as well fails the run, since there would be two filters. The coverage gate treats
+an `affected-domains` run as partial and reports advisory, exactly as it did for the
+`domains-filter` the caller's `affected` job used to pass.
+
+### One summary job per caller
+
+Every product's `ci.yml` ends in its own `all-checks-passed`, which needs the job that calls
+this workflow, and this workflow ended in a second `all-checks-passed` that showed up as
+`Backend / all-checks-passed`. The rulesets require only the bare `all-checks-passed`
+context, so the inner one was never a required check; it cost a runner start and a checkout
+at the end of the critical path on every run.
+
+Since 3.127.0 (PLAT-709), `summary-job: false` skips the inner job. Nothing is lost: a
+reusable workflow's call job fails when any of its jobs fails and is cancelled when one is
+cancelled, and the caller's [`actions/all-needs-passed`](#actionsall-needs-passed) fails on
+both. A skipped inner job is not a failure either way. The default stays `true` so a v3
+caller that does not gate on the call job keeps its gate. `required-when-changed` is
+enforced by the inner job, so setting it with `summary-job: false` fails the run in the
+first step of `Discover domains`; enforce it in the caller's gate instead, which every
+product already does. [`typescript-ci.yml`](#typescript-ciyml) takes the same input.
+
 ### Sharding a slow group
 
 A domain or the `shared` group whose job sets the PR's critical path can run as several jobs.
@@ -239,6 +280,8 @@ some groups still yields a complete file, since unrun groups keep their committe
 | `test-env-json` | string | `{}` | Env vars exported before pytest. Not for secrets: inputs appear in the log. |
 | `domains-filter` | string | `""` | JSON array intersected with the discovered domains. `[]` means no domain shards. Empty means no filtering. |
 | `run-shared` | boolean | `true` | False skips the `shared` shard. |
+| `affected-domains` | boolean | `false` | True has the `Discover domains` job run [`actions/affected-domains`](#actionsaffected-domains) itself and use its result as `domains-filter` and `run-shared`, so the caller needs no separate `affected` job. Leave `domains-filter` empty with it. See [Folding the affected job into discover](#folding-the-affected-job-into-discover). Since 3.127.0 (PLAT-709). |
+| `summary-job` | boolean | `true` | False skips this workflow's own `all-checks-passed` job. See [One summary job per caller](#one-summary-job-per-caller). Cannot be combined with `required-when-changed`. Since 3.127.0 (PLAT-709). |
 | `runs-on` | string | `ubuntu-latest` | Runner label. |
 | `codeartifact-domain` | string | `""` | Non empty enables the CodeArtifact auth step. |
 | `codeartifact-index` | string | `codeartifact` | Name of the `[[tool.uv.index]]` entry the token authenticates. |
@@ -354,6 +397,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
+| `summary-job` | boolean | `true` | False skips this workflow's own `all-checks-passed` job, for a caller whose own `all-checks-passed` needs the call job. See [One summary job per caller](#one-summary-job-per-caller). Since 3.127.0 (PLAT-709). |
 | `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`actions/typescript-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup) installs the project in every job, whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, whose `tools/test-shards` builds the sharded Vitest and Playwright commands, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |

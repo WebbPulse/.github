@@ -164,6 +164,26 @@ on:
         type: string
         required: false
         default: ""
+      summary-job:
+        description: >-
+          Whether this workflow runs its own all-checks-passed job. True, the default,
+          keeps the v3 behaviour. Set it false when the caller's own all-checks-passed
+          job needs this workflow's call job, as every product's does: the call job
+          already fails when any job here fails or is cancelled, so the inner summary
+          only adds a runner start to the critical path. required-when-changed needs the
+          inner job, so the two cannot be combined.
+        type: boolean
+        required: false
+        default: true
+      affected-domains:
+        description: >-
+          When true, the discover job works out the domains and the shared shard a change
+          affects with actions/affected-domains (base from the event, head github.sha,
+          mode ci) and uses them as domains-filter and run-shared. That folds the caller's
+          separate affected job into discover. Leave domains-filter empty when set.
+        type: boolean
+        required: false
+        default: false
       domains-filter:
         description: >-
           Optional JSON array of domain names. When non-empty the discovered domains are
@@ -223,10 +243,30 @@ jobs:
       has-domains: ${{ steps.domains.outputs.has-domains }}
       domain-shards: ${{ steps.shards.outputs.domain-shards || steps.domains.outputs.domain-shards }}
       shared-shards: ${{ steps.shards.outputs.shared-shards || steps.domains.outputs.shared-shards }}
+      run-shared: ${{ inputs.affected-domains && steps.affected.outputs.shared || 'true' }}
     steps:
+      - name: Check the input combinations
+        shell: bash
+        env:
+          SUMMARY_JOB: ${{ inputs.summary-job }}
+          REQUIRED_WHEN_CHANGED: ${{ inputs.required-when-changed }}
+          AFFECTED_DOMAINS: ${{ inputs.affected-domains }}
+          DOMAINS_FILTER: ${{ inputs.domains-filter }}
+        run: |
+          set -euo pipefail
+          if [ "$SUMMARY_JOB" != "true" ] && [ -n "${REQUIRED_WHEN_CHANGED//[[:space:]]/}" ]; then
+            echo "::error::required-when-changed is enforced by this workflow's own all-checks-passed job, so it cannot be set with summary-job false. Move it to the caller's all-checks-passed job."
+            exit 1
+          fi
+          if [ "$AFFECTED_DOMAINS" = "true" ] && [ -n "${DOMAINS_FILTER//[[:space:]]/}" ]; then
+            echo "::error::affected-domains works out domains-filter itself, so leave domains-filter empty."
+            exit 1
+          fi
+
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ inputs.affected-domains && '0' || '1' }}
           persist-credentials: false
 
       - name: Set up Python
@@ -234,11 +274,56 @@ jobs:
         with:
           python-version: ${{ inputs.python-version }}
 
+      - name: Resolve the tooling ref
+        if: inputs.pytest-shards != '' || inputs.affected-domains
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the discover tooling
+        if: inputs.pytest-shards != '' || inputs.affected-domains
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-shard-tooling
+          sparse-checkout: |
+            /tools/pytest-shards/
+            /actions/affected-domains/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Work out the affected domains
+        id: affected
+        if: inputs.affected-domains
+        uses: ./.python-ci-shard-tooling/actions/affected-domains
+        with:
+          working-directory: ${{ inputs.working-directory }}
+          base-from-event: "true"
+          head: ${{ github.sha }}
+          mode: ci
+
+      - name: Move the discover tooling out of the workspace
+        if: inputs.pytest-shards != '' || inputs.affected-domains
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
+          rm -rf .python-ci-shard-tooling
+
       - id: domains
         name: Discover the test domains
         working-directory: ${{ inputs.working-directory }}
         env:
-          DOMAINS_FILTER: ${{ inputs.domains-filter }}
+          DOMAINS_FILTER: ${{ inputs.affected-domains && steps.affected.outputs.domains || inputs.domains-filter }}
         run: |
           set -euo pipefail
           DOMAINS=$(python3 - <<'PY'
@@ -336,38 +421,6 @@ jobs:
             echo "has-domains=true" >> "$GITHUB_OUTPUT"
             echo "Domains: $DOMAINS"
           fi
-
-      - name: Resolve the tooling ref
-        if: inputs.pytest-shards != ''
-        id: tooling-ref
-        shell: bash
-        env:
-          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TOOLING_REF" ]; then
-            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
-            exit 1
-          fi
-          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the pytest shard tool
-        if: inputs.pytest-shards != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: WebbPulse/.github
-          ref: ${{ steps.tooling-ref.outputs.ref }}
-          path: .python-ci-shard-tooling
-          sparse-checkout: tools/pytest-shards
-          persist-credentials: false
-
-      - name: Move the pytest shard tool out of the workspace
-        if: inputs.pytest-shards != ''
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
-          rm -rf .python-ci-shard-tooling
 
       - id: shards
         name: Plan the pytest shards
@@ -777,7 +830,7 @@ jobs:
   shared-tests:
     name: Tests (${{ matrix.title }})
     needs: discover
-    if: inputs.run-shared
+    if: inputs.run-shared && needs.discover.outputs.run-shared == 'true'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
     permissions:
@@ -1135,7 +1188,7 @@ jobs:
       - name: Combine the shard coverage data
         id: combine
         env:
-          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared }}
+          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared || inputs.affected-domains }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -1159,7 +1212,7 @@ jobs:
         env:
           MIN_LINES: ${{ inputs.coverage_min_lines }}
           MIN_BRANCHES: ${{ inputs.coverage_min_branches }}
-          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared }}
+          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared || inputs.affected-domains }}
         run: |
           set -euo pipefail
           advisory=""
@@ -1301,7 +1354,7 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
     needs: [discover, lint, typecheck, security, domain-tests, shared-tests, coverage-gate, property-tests]
-    if: always()
+    if: always() && inputs.summary-job
     steps:
       - name: Resolve the tooling ref
         id: tooling-ref
