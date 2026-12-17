@@ -156,17 +156,20 @@ on:
         default: ""
       page-budget-config:
         description: >-
-          Page-load budget file, relative to working-directory: {"pages": {"<page>":
-          {"max_requests": <int>, "max_depth": <int>}}}. When it exists, the suite's per-page
-          measurements, appended as JSON lines to PERF_RESULTS_PATH, are checked against it.
-          No file, the default for every repository today, skips the check.
+          Page-load budget file, relative to working-directory: {"runs": <int, default 5>,
+          "pages": {"<page>": {"max_ready_ms": <int>, "max_lcp_ms": <int>, "max_inp_ms": <int>,
+          "max_requests": <int>, "max_depth": <int>}}}, every page key optional but at least one.
+          When it exists, the medians of the suite's runs, appended as JSON lines to
+          PERF_RESULTS_PATH, are checked against it. Only the timings are gated; request and
+          depth ceilings are reported only. No file skips the check.
         type: string
         required: false
         default: "page-budget.json"
       enforce-page-budget:
         description: >-
-          Fail on a page over its request or depth ceiling, or a budgeted page the suite did
-          not measure. False, the default, reports them as warnings only.
+          Fail on a page whose median ready, LCP or INP time is over its threshold, or a timing
+          the suite did not measure in every run. Request and depth counts never fail. False,
+          the default, reports timing breaches as warnings only.
         type: boolean
         required: false
         default: false
@@ -1102,6 +1105,8 @@ jobs:
             exit 0
           fi
           echo "PERF_RESULTS_PATH=${PERF_RESULTS_PATH:-$RUNNER_TEMP/page-budget-results.jsonl}" >> "$GITHUB_ENV"
+          runs=$(jq -r 'if (.runs | type) == "number" then .runs else 5 end' "$PAGE_BUDGET_CONFIG" 2>/dev/null || echo 5)
+          echo "PERF_RUNS=$runs" >> "$GITHUB_ENV"
           echo "enabled=true" >> "$GITHUB_OUTPUT"
 
       - name: Run the suite
@@ -1130,12 +1135,42 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import statistics
           import sys
+          from dataclasses import dataclass, field
           from pathlib import Path
           from typing import NoReturn
 
-          CEILINGS = ("max_requests", "max_depth")
-          MEASURES = {"max_requests": "request_count", "max_depth": "waterfall_depth"}
+          TIMINGS = {"max_ready_ms": "ready_ms", "max_lcp_ms": "lcp_ms", "max_inp_ms": "inp_ms"}
+          COUNTS = {"max_requests": "request_count", "max_depth": "waterfall_depth"}
+          LABELS = {"ready_ms": "ready", "lcp_ms": "LCP", "inp_ms": "INP", "request_count": "request count", "waterfall_depth": "waterfall depth"}
+          DEFAULT_RUNS = 5
+
+
+          @dataclass(frozen=True)
+          class Budget:
+              """The validated page budget file.
+
+              Attributes:
+                  runs: How many runs of each page the medians are taken over.
+                  pages: Each page's thresholds by name, keyed by threshold name.
+              """
+
+              runs: int
+              pages: dict[str, dict[str, int]]
+
+
+          @dataclass
+          class Readings:
+              """Every reading the suite recorded for one page.
+
+              Attributes:
+                  values: Each metric's readings, null readings left out.
+                  networks: The network profiles the page was measured under.
+              """
+
+              values: dict[str, list[float]] = field(default_factory=lambda: {name: [] for name in LABELS})
+              networks: set[str] = field(default_factory=set)
 
 
           def fail_config(message: str) -> NoReturn:
@@ -1148,103 +1183,289 @@ jobs:
               sys.exit(2)
 
 
-          def load_budgets(path: Path) -> dict[str, dict[str, int]]:
-              """Read and validate the per-page ceilings.
+          def positive_int(value: object) -> bool:
+              """Tell whether a JSON value is a positive integer.
+
+              Args:
+                  value: The value to check.
+
+              Returns:
+                  True for an int above zero that is not a bool.
+              """
+              return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+          def load_budget(path: Path) -> Budget:
+              """Read and validate the per-page thresholds.
 
               Args:
                   path: The page budget file.
 
               Returns:
-                  Each page's ceilings by name.
+                  The run count and each page's thresholds.
               """
               try:
                   document = json.loads(path.read_text(encoding="utf-8"))
               except (OSError, ValueError) as error:
                   fail_config(f"{path} is not valid JSON: {error}")
-              if not isinstance(document, dict) or set(document) != {"pages"}:
-                  fail_config(f'{path} must be an object with one key, "pages".')
+              if not isinstance(document, dict) or "pages" not in document:
+                  fail_config(f'{path} must be an object with "pages" and optionally "runs".')
+              runs = document.get("runs", DEFAULT_RUNS)
+              if not positive_int(runs):
+                  fail_config(f'{path} "runs" must be a positive integer.')
               pages = document["pages"]
               if not isinstance(pages, dict) or not pages:
                   fail_config(f'{path} "pages" must be a non-empty object of page names.')
-              for page, ceilings in pages.items():
-                  if not isinstance(ceilings, dict) or set(ceilings) != set(CEILINGS):
-                      fail_config(f'{path} page "{page}" must set exactly max_requests and max_depth.')
-                  for key in CEILINGS:
-                      value = ceilings[key]
-                      if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+              known: dict[str, dict[str, int]] = {}
+              for page, thresholds in pages.items():
+                  if not isinstance(thresholds, dict):
+                      fail_config(f'{path} page "{page}" must be an object of thresholds.')
+                  known[page] = {}
+                  for key in (*TIMINGS, *COUNTS):
+                      if key not in thresholds:
+                          continue
+                      if not positive_int(thresholds[key]):
                           fail_config(f'{path} page "{page}" {key} must be a positive integer.')
-              return pages
+                      known[page][key] = thresholds[key]
+              return Budget(runs, known)
 
 
-          def load_results(path: Path) -> dict[str, dict[str, int]]:
-              """Read the suite's measurements, keeping the worst reading of each page.
+          def timing(report: dict[str, object], name: str, where: str) -> float | None:
+              """Read one timing from a results line.
 
               Args:
-                  path: The JSON lines file the suite appended one report per navigation to.
+                  report: The parsed results line.
+                  name: The timing's field name.
+                  where: The file and line, for the error message.
 
               Returns:
-                  Each measured page's request count and waterfall depth by name.
+                  The timing in milliseconds, or None when it was not measured.
               """
-              worst: dict[str, dict[str, int]] = {}
+              value = report.get(name)
+              if value is None:
+                  return None
+              if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                  fail_config(f"{where} {name} must be a non-negative number or null.")
+              return float(value)
+
+
+          def parse_line(line: str, where: str) -> tuple[str, dict[str, float | None], str | None]:
+              """Validate one results line, ignoring fields the gate does not read.
+
+              Args:
+                  line: The JSON text of the line.
+                  where: The file and line, for error messages.
+
+              Returns:
+                  The page's name, each metric's value or None when it was not measured, and the
+                  network profile the run used.
+              """
+              try:
+                  report = json.loads(line)
+              except ValueError as error:
+                  fail_config(f"{where} is not JSON: {error}")
+              page = report.get("page") if isinstance(report, dict) else None
+              if not isinstance(page, str):
+                  fail_config(f"{where} has no page name.")
+              run = report.get("run")
+              if run is not None and (isinstance(run, bool) or not isinstance(run, int)):
+                  fail_config(f"{where} run must be an integer.")
+              network = report.get("network")
+              if network is not None and not isinstance(network, str):
+                  fail_config(f"{where} network must be a string.")
+              metrics: dict[str, float | None] = {name: timing(report, name, where) for name in TIMINGS.values()}
+              for count in COUNTS.values():
+                  value = report.get(count)
+                  if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                      fail_config(f"{where} {count} must be a non-negative integer.")
+                  metrics[count] = float(value)
+              return page, metrics, network
+
+
+          def load_results(path: Path) -> dict[str, Readings]:
+              """Read the suite's measurements, one JSON line per page per run.
+
+              Args:
+                  path: The JSON lines file the suite appended to.
+
+              Returns:
+                  Each measured page's readings by name.
+              """
+              pages: dict[str, Readings] = {}
               if not path.is_file():
-                  return worst
+                  return pages
               for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
                   if not line.strip():
                       continue
-                  try:
-                      report = json.loads(line)
-                  except ValueError as error:
-                      fail_config(f"{path} line {number} is not JSON: {error}")
-                  page = report.get("page") if isinstance(report, dict) else None
-                  if not isinstance(page, str):
-                      fail_config(f"{path} line {number} has no page name.")
-                  current = worst.setdefault(page, {"request_count": 0, "waterfall_depth": 0})
-                  for field in ("request_count", "waterfall_depth"):
-                      value = report.get(field)
-                      if isinstance(value, bool) or not isinstance(value, int):
-                          fail_config(f"{path} line {number} {field} must be an integer.")
-                      current[field] = max(current[field], value)
-              return worst
+                  page, metrics, network = parse_line(line, f"{path} line {number}")
+                  readings = pages.setdefault(page, Readings())
+                  for name, value in metrics.items():
+                      if value is not None:
+                          readings.values[name].append(value)
+                  if network:
+                      readings.networks.add(network)
+              return pages
+
+
+          def show(value: float | None) -> str:
+              """Format a median or threshold for the summary table.
+
+              Args:
+                  value: The number, or None when there is none.
+
+              Returns:
+                  The number without a needless decimal, or a dash.
+              """
+              if value is None:
+                  return "-"
+              return str(int(value)) if float(value).is_integer() else f"{value:.1f}"
+
+
+          def median(values: list[float]) -> float | None:
+              """Take the median of a metric's readings.
+
+              Args:
+                  values: The readings.
+
+              Returns:
+                  The median, or None when there are no readings.
+              """
+              return statistics.median(values) if values else None
+
+
+          def check_page(page: str, thresholds: dict[str, int], readings: Readings | None, runs: int) -> tuple[list[str], list[str], str]:
+              """Hold one page's timing medians to its thresholds and report the rest.
+
+              A timing with no sample in any run, such as INP today, is reported as not measured and
+              does not fail.
+
+              Args:
+                  page: The page's name.
+                  thresholds: The page's thresholds by name.
+                  readings: The page's readings, or None when the suite never measured it.
+                  runs: How many runs the page must have been measured in.
+
+              Returns:
+                  The timing problems, which fail an enforced gate; the notes, which never do; and the
+                  page's result for the summary table.
+              """
+              problems: list[str] = []
+              gated = {key: metric for key, metric in TIMINGS.items() if key in thresholds}
+              if readings is None:
+                  if gated:
+                      problems.append(f"{page} was not measured")
+                  return problems, [], "not measured"
+              notes = count_notes(page, thresholds, readings)
+              measured_runs = len(readings.values["request_count"])
+              if gated and measured_runs < runs:
+                  problems.append(f"{page} was measured in {measured_runs} of {runs} runs")
+              unmeasured: list[str] = []
+              for key, metric in gated.items():
+                  value = median(readings.values[metric])
+                  if value is None:
+                      unmeasured.append(LABELS[metric])
+                      notes.append(f"{page} {LABELS[metric]} was not measured in any run, so its threshold was not checked")
+                  elif value > thresholds[key]:
+                      problems.append(f"{page} median {LABELS[metric]} {show(value)} ms is over its threshold of {thresholds[key]} ms")
+              if problems:
+                  return problems, notes, "over"
+              if not gated:
+                  return problems, notes, "report only"
+              if len(unmeasured) == len(gated):
+                  return problems, notes, "not measured"
+              return problems, notes, "within" + "".join(f", {label} not measured" for label in unmeasured)
+
+
+          def count_notes(page: str, thresholds: dict[str, int], readings: Readings) -> list[str]:
+              """Report the count medians over their ceilings, which never fail the gate.
+
+              Args:
+                  page: The page's name.
+                  thresholds: The page's thresholds by name.
+                  readings: The page's readings.
+
+              Returns:
+                  One note per count over its ceiling.
+              """
+              notes: list[str] = []
+              for key, metric in COUNTS.items():
+                  value = median(readings.values[metric])
+                  if key in thresholds and value is not None and value > thresholds[key]:
+                      notes.append(f"{page} median {LABELS[metric]} {show(value)} is over its reported ceiling of {thresholds[key]}")
+              return notes
+
+
+          def row(page: str, thresholds: dict[str, int], readings: Readings | None, result: str) -> str:
+              """Build one page's summary table row.
+
+              Args:
+                  page: The page's name.
+                  thresholds: The page's thresholds, empty for a page with no budget.
+                  readings: The page's readings, or None when it was not measured.
+                  result: The page's result.
+
+              Returns:
+                  The markdown table row.
+              """
+              limits = {metric: thresholds.get(key) for key, metric in (TIMINGS | COUNTS).items()}
+              cells = [page]
+              if readings is None:
+                  cells += ["0", "-"]
+              else:
+                  cells += [str(len(readings.values["request_count"])), ", ".join(sorted(readings.networks)) or "-"]
+              for metric in LABELS:
+                  value = None if readings is None else median(readings.values[metric])
+                  cells.append(f"{show(value)} / {show(limits[metric])}")
+              cells.append(result)
+              return "| " + " | ".join(cells) + " |"
 
 
           def main() -> None:
-              """Compare the suite's measurements with the budget and exit 0, 1 or 2."""
+              """Compare the suite's medians with the budget and exit 0, 1 or 2."""
               enforce = os.environ["ENFORCE"] == "true"
-              budgets = load_budgets(Path(os.environ["PAGE_BUDGET_CONFIG"]))
+              budget = load_budget(Path(os.environ["PAGE_BUDGET_CONFIG"]))
               results = load_results(Path(os.environ["PERF_RESULTS_PATH"]))
               problems: list[str] = []
-              rows = ["| Page | Requests | Ceiling | Depth | Ceiling | Result |", "|---|---|---|---|---|---|"]
-              for page, ceilings in budgets.items():
-                  measured = results.get(page)
-                  if measured is None:
-                      problems.append(f"{page} was not measured")
-                      rows.append(f"| {page} | - | {ceilings['max_requests']} | - | {ceilings['max_depth']} | not measured |")
-                      continue
-                  over = [
-                      f"{page} {MEASURES[key].replace('_', ' ')} {measured[MEASURES[key]]} is over its ceiling of {ceilings[key]}"
-                      for key in CEILINGS
-                      if measured[MEASURES[key]] > ceilings[key]
-                  ]
-                  problems.extend(over)
-                  rows.append(
-                      f"| {page} | {measured['request_count']} | {ceilings['max_requests']} "
-                      f"| {measured['waterfall_depth']} | {ceilings['max_depth']} | {'over' if over else 'within'} |"
-                  )
-              for page in sorted(set(results) - set(budgets)):
-                  rows.append(f"| {page} | {results[page]['request_count']} | - | {results[page]['waterfall_depth']} | - | no budget |")
+              notes: list[str] = []
+              rows = [
+                  "| Page | Runs | Network | Ready ms | LCP ms | INP ms | Requests (report only) | Depth (report only) | Result |",
+                  "|---|---|---|---|---|---|---|---|---|",
+              ]
+              for page, thresholds in budget.pages.items():
+                  page_problems, page_notes, result = check_page(page, thresholds, results.get(page), budget.runs)
+                  problems += page_problems
+                  notes += page_notes
+                  rows.append(row(page, thresholds, results.get(page), result))
+              rows += [row(page, {}, results[page], "no budget") for page in sorted(set(results) - set(budget.pages))]
               mode = "enforced" if enforce else "warn-only"
               summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+              legend = (
+                  f"Medians of {budget.runs} runs, shown as median / threshold. Ready, LCP and INP are gated; "
+                  "requests and depth are reported only and never fail the check."
+              )
               if summary:
                   with Path(summary).open("a", encoding="utf-8") as handle:
-                      handle.write(f"\n### Page-load budget ({mode})\n\n" + "\n".join(rows) + "\n")
+                      handle.write(f"\n### Page-load budget ({mode})\n\n{legend}\n\n" + "\n".join(rows) + "\n")
               print("\n".join(rows))
+              unthrottled = sorted(
+                  page
+                  for page, thresholds in budget.pages.items()
+                  if page in results and "none" in results[page].networks and set(thresholds) & set(TIMINGS)
+              )
+              if enforce and unthrottled:
+                  print(
+                      f"::warning::Page-load budget: timing is enforced, but {', '.join(unthrottled)} ran with network none. "
+                      "Gate on the slow4g profile so the medians reflect what users experience."
+                  )
+              for note in notes:
+                  print(f"::notice::Page-load budget (not enforced): {note}.")
               level = "error" if enforce else "warning"
               for problem in problems:
                   print(f"::{level}::Page-load budget: {problem}.")
               if problems and enforce:
                   sys.exit(1)
               if problems:
-                  print("::notice::The page-load budget is warn-only. Set enforce-page-budget: true to fail on a breach.")
+                  print("::notice::The page-load budget is warn-only. Set enforce-page-budget: true to fail on a timing breach.")
 
 
           main()
