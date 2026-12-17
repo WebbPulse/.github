@@ -67,6 +67,7 @@ HTTP_TOO_MANY_REQUESTS = 429
 WORKFLOWS_PREFIX = ".github/workflows/"
 COMPARE_FILE_LIMIT = 300
 MERGE_PARENTS = 2
+FROZEN_DETAIL = "Frozen in repos.json: no release is cut, superseded or merged."
 
 Outcome = Literal[
     "due",
@@ -74,9 +75,10 @@ Outcome = Literal[
     "release-open",
     "no-green-commit",
     "rate-limited",
+    "frozen",
     "error",
 ]
-MergeOutcome = Literal["no-release", "merged", "would-merge", "held", "error"]
+MergeOutcome = Literal["no-release", "merged", "would-merge", "held", "frozen", "error"]
 Mode = Literal["dry-run", "live"]
 AutoMerge = Literal["off", "dry-run", "live"]
 Stage = Literal["prepare", "plan", "merge"]
@@ -388,6 +390,8 @@ class Target(TypedDict):
         auto_merge: `off`, `dry-run` (judged and reported, never written) or `live`.
         staging_workspace: The plane workspace whose apply a good commit needs, if any.
         production_workspace: The plane workspace whose plan gates the merge, if any.
+        frozen: Whether the repository is skipped by the planner and the merger, so no
+            release is cut, superseded or merged while its staging is frozen.
     """
 
     repository: str
@@ -396,6 +400,7 @@ class Target(TypedDict):
     auto_merge: AutoMerge
     staging_workspace: str | None
     production_workspace: str | None
+    frozen: bool
 
 
 class MatrixEntry(TypedDict):
@@ -620,7 +625,28 @@ def _target(entry: object, path: Path) -> Target:
         auto_merge=_auto_merge(fields.get("auto_merge", False), repository, path),
         staging_workspace=_workspace(fields, "staging_workspace", repository, path),
         production_workspace=_workspace(fields, "production_workspace", repository, path),
+        frozen=_frozen(fields.get("frozen", False), repository, path),
     )
+
+
+def _frozen(value: object, repository: str, path: Path) -> bool:
+    """Validate the frozen field.
+
+    Args:
+        value: The decoded field; absent is False.
+        repository: The entry's repository, for error messages.
+        path: The config file, for error messages.
+
+    Returns:
+        The flag.
+
+    Raises:
+        ConfigError: When the field is not a boolean.
+    """
+    if isinstance(value, bool):
+        return value
+    message = f"{path}: {repository} frozen must be true or false."
+    raise ConfigError(message)
 
 
 def _auto_merge(value: object, repository: str, path: Path) -> AutoMerge:
@@ -1185,6 +1211,9 @@ def plan(
                 )
             )
             continue
+        if target["frozen"]:
+            decisions.append(Decision(target["repository"], "frozen", FROZEN_DETAIL))
+            continue
         try:
             decisions.append(plan_repository(api, target, now, settings, applies))
         except ApiError as error:
@@ -1246,7 +1275,7 @@ def merge_matrix(targets: list[Target], run_mode: Mode) -> list[MergeEntry]:
             mode=merge_mode(run_mode, target["auto_merge"]),
         )
         for target in targets
-        if target["auto_merge"] != "off"
+        if target["auto_merge"] != "off" and not target["frozen"]
     ]
 
 
@@ -1957,6 +1986,11 @@ def _merge(
         sys.stdout.write(f"::error::{args.repository} is not one opted-in repository.\n")
         return 1
     mode = merge_mode(cast("Mode", args.mode), targets[0]["auto_merge"])
+    if targets[0]["frozen"]:
+        report = MergeReport(targets[0]["repository"], "frozen", FROZEN_DETAIL)
+        sys.stdout.write(f"{report.repository}: frozen. {report.detail}\n")
+        _append(os.environ.get("GITHUB_STEP_SUMMARY"), merge_summary(report, mode))
+        return 0
     client = api or RestClient(os.environ.get("GH_TOKEN", ""))
     try:
         report = merge_repository(client, targets[0], mode, merger or GhMerger(), applies)
