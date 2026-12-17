@@ -451,7 +451,7 @@ def record(project: Path, reports: list[Path]) -> dict[str, float]:
     for report in reports:
         if not report.is_file():
             continue
-        tree = ET.parse(report)  # noqa: S314
+        tree = ET.parse(report)  # noqa: S314 # nosemgrep: python.lang.security.use-defused-xml-parse.use-defused-xml-parse
         for case in tree.getroot().iter("testcase"):
             file = module_file(project, case.get("classname", ""))
             if file is None:
