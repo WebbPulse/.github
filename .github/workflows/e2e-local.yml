@@ -186,8 +186,12 @@ on:
         description: >-
           Page-load budget file, relative to working-directory: {"runs": <int, default 5>,
           "pages": {"<page>": {"max_ready_ms": <int>, "max_lcp_ms": <int>, "max_inp_ms": <int>,
-          "max_requests": <int>, "max_depth": <int>}}}, every page key optional but at least one.
-          When it exists, the medians of the suite's runs, appended as JSON lines to
+          "max_requests": <int>, "max_depth": <int>}}}, "baseline": {"run_id": <int>,
+          "runner": <str>, "date": "YYYY-MM-DD", "pages": {"<page>": {"ready_ms": <number|null>,
+          "lcp_ms": <number|null>, "inp_ms": <number|null>}}}}, every page key optional but at
+          least one. "baseline" is optional and records the timing medians a GitHub Actions run
+          measured on the CI runner, which the thresholds were set from; every job summary prints
+          one to copy in. When it exists, the medians of the suite's runs, appended as JSON lines to
           PERF_RESULTS_PATH, are checked against it. Only the timings are gated; request and
           depth ceilings are reported only. A missing or unreadable file, or an empty value, is an
           error unless page-budget-opt-out-reason is set; see require-page-budget.
@@ -213,8 +217,10 @@ on:
       enforce-page-budget:
         description: >-
           Fail on a page whose median ready, LCP or INP time is over its threshold, or a timing
-          the suite did not measure in every run. Request and depth counts never fail. False,
-          the default, reports timing breaches as warnings only.
+          the suite did not measure in every run, once the budget file records a "baseline" from
+          the CI runner. Without one the gate is report-only even when this is true: it reports
+          breaches as warnings and the measured baseline to copy in (PLAT-726). Request and depth
+          counts never fail. False, the default, reports timing breaches as warnings only.
         type: boolean
         required: false
         default: false
@@ -795,6 +801,7 @@ jobs:
           import statistics
           import sys
           from dataclasses import dataclass, field
+          from datetime import date, datetime, timezone
           from pathlib import Path
           from typing import NoReturn
 
@@ -805,16 +812,35 @@ jobs:
 
 
           @dataclass(frozen=True)
+          class Baseline:
+              """The timings a CI run measured, which the thresholds were set from.
+
+              Attributes:
+                  run_id: The GitHub Actions run that measured them.
+                  runner: The runner image the run used, such as ubuntu24.
+                  date: The day of the run, as YYYY-MM-DD.
+                  pages: Each page's timing medians by name, None for a timing not measured.
+              """
+
+              run_id: int
+              runner: str
+              date: str
+              pages: dict[str, dict[str, float | None]]
+
+
+          @dataclass(frozen=True)
           class Budget:
               """The validated page budget file.
 
               Attributes:
                   runs: How many runs of each page the medians are taken over.
                   pages: Each page's thresholds by name, keyed by threshold name.
+                  baseline: The CI runner baseline, or None when the thresholds have none.
               """
 
               runs: int
               pages: dict[str, dict[str, int]]
+              baseline: Baseline | None
 
 
           @dataclass
@@ -884,7 +910,50 @@ jobs:
                       if not positive_int(thresholds[key]):
                           fail_config(f'{path} page "{page}" {key} must be a positive integer.')
                       known[page][key] = thresholds[key]
-              return Budget(runs, known)
+              return Budget(runs, known, load_baseline(path, document.get("baseline")))
+
+
+          def valid_date(text: str) -> bool:
+              """Tell whether a string is a calendar date written as YYYY-MM-DD.
+
+              Args:
+                  text: The string to check.
+
+              Returns:
+                  True for a real date in that exact form.
+              """
+              try:
+                  return date.fromisoformat(text).isoformat() == text
+              except ValueError:
+                  return False
+
+
+          def load_baseline(path: Path, value: object) -> Baseline | None:
+              """Validate the budget's CI runner baseline.
+
+              Args:
+                  path: The page budget file, for error messages.
+                  value: The "baseline" value, or None when the file has none.
+
+              Returns:
+                  The baseline, or None when the file records none.
+              """
+              if value is None:
+                  return None
+              shape = '"baseline" must be {"run_id": <int>, "runner": <str>, "date": "YYYY-MM-DD", "pages": {...}}'
+              if not isinstance(value, dict):
+                  fail_config(f"{path} {shape}.")
+              run_id, runner, day, pages = (value.get(key) for key in ("run_id", "runner", "date", "pages"))
+              if not positive_int(run_id) or not isinstance(runner, str) or not runner.strip() or not isinstance(pages, dict):
+                  fail_config(f"{path} {shape}.")
+              if not isinstance(day, str) or not valid_date(day):
+                  fail_config(f'{path} "baseline" "date" must be a YYYY-MM-DD date.')
+              medians: dict[str, dict[str, float | None]] = {}
+              for page, timings in pages.items():
+                  if not isinstance(timings, dict):
+                      fail_config(f'{path} "baseline" page "{page}" must be an object of timings.')
+                  medians[page] = {name: timing(timings, name, f'{path} "baseline" page "{page}"') for name in TIMINGS.values()}
+              return Baseline(run_id, runner, day, medians)
 
 
           def timing(report: dict[str, object], name: str, where: str) -> float | None:
@@ -1077,10 +1146,41 @@ jobs:
               return "| " + " | ".join(cells) + " |"
 
 
+          def measured_baseline(budget: Budget, results: dict[str, Readings]) -> str:
+              """Write this run's timing medians as a "baseline" a caller can copy into the budget file.
+
+              Args:
+                  budget: The budget, whose pages the baseline covers.
+                  results: The suite's readings by page.
+
+              Returns:
+                  The "baseline" member as indented JSON.
+              """
+              pages: dict[str, dict[str, float | None]] = {}
+              for page in budget.pages:
+                  if page not in results:
+                      continue
+                  medians = {metric: median(results[page].values[metric]) for metric in TIMINGS.values()}
+                  pages[page] = {metric: None if value is None else round(value) for metric, value in medians.items()}
+              run_id = os.environ.get("GITHUB_RUN_ID", "")
+              baseline = {
+                  "run_id": int(run_id) if run_id.isdigit() else None,
+                  "runner": os.environ.get("ImageOS") or os.environ.get("RUNNER_OS") or None,
+                  "date": datetime.now(timezone.utc).date().isoformat(),
+                  "pages": pages,
+              }
+              return '"baseline": ' + json.dumps(baseline, indent=2)
+
+
           def main() -> None:
-              """Compare the suite's medians with the budget and exit 0, 1 or 2."""
-              enforce = os.environ["ENFORCE"] == "true"
+              """Compare the suite's medians with the budget and exit 0, 1 or 2.
+
+              Timing breaches fail only when enforce-page-budget is true and the budget records a
+              baseline measured on the CI runner; otherwise the gate reports them as warnings.
+              """
+              requested = os.environ["ENFORCE"] == "true"
               budget = load_budget(Path(os.environ["PAGE_BUDGET_CONFIG"]))
+              enforce = requested and budget.baseline is not None
               results = load_results(Path(os.environ["PERF_RESULTS_PATH"]))
               problems: list[str] = []
               notes: list[str] = []
@@ -1094,16 +1194,32 @@ jobs:
                   notes += page_notes
                   rows.append(row(page, thresholds, results.get(page), result))
               rows += [row(page, {}, results[page], "no budget") for page in sorted(set(results) - set(budget.pages))]
-              mode = "enforced" if enforce else "warn-only"
+              mode = "enforced" if enforce else "report-only, no CI baseline" if requested else "warn-only"
               summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
               legend = (
                   f"Medians of {budget.runs} runs, shown as median / threshold. Ready, LCP and INP are gated; "
                   "requests and depth are reported only and never fail the check."
               )
+              if budget.baseline is None:
+                  legend += " The budget has no baseline measured on the CI runner, so no timing fails the check."
+              else:
+                  legend += f" CI baseline: run {budget.baseline.run_id} on {budget.baseline.runner}, {budget.baseline.date}."
+              snippet = measured_baseline(budget, results)
+              measured = (
+                  "\n\nThis run's timing medians, to copy into the budget file as its CI baseline:\n\n"
+                  f"```json\n{snippet}\n```\n"
+              )
               if summary:
                   with Path(summary).open("a", encoding="utf-8") as handle:
-                      handle.write(f"\n### Page-load budget ({mode})\n\n{legend}\n\n" + "\n".join(rows) + "\n")
+                      handle.write(f"\n### Page-load budget ({mode})\n\n{legend}\n\n" + "\n".join(rows) + "\n" + measured)
               print("\n".join(rows))
+              print(f"Measured baseline:\n{snippet}")
+              if requested and not enforce:
+                  print(
+                      f'::warning::Page-load budget: enforce-page-budget is true, but {os.environ["PAGE_BUDGET_CONFIG"]} has no "baseline" '
+                      "measured on the CI runner, so timing breaches are reported and do not fail the job. Copy the measured "
+                      'baseline from this job\'s summary into the file as "baseline" to enforce it (PLAT-726).'
+                  )
               unthrottled = sorted(
                   page
                   for page, thresholds in budget.pages.items()
@@ -1121,7 +1237,7 @@ jobs:
                   print(f"::{level}::Page-load budget: {problem}.")
               if problems and enforce:
                   sys.exit(1)
-              if problems:
+              if problems and not requested:
                   print("::notice::The page-load budget is warn-only. Set enforce-page-budget: true to fail on a timing breach.")
 
 
