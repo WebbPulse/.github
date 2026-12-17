@@ -200,7 +200,9 @@ chain `changes` then `affected` then `discover` loses one job and one runner sta
 ```
 
 Drop the `affected` job and its line in the caller's `required-when-changed`. Setting
-`domains-filter` as well fails the run, since there would be two filters.
+`domains-filter` as well fails the run, since there would be two filters. The coverage gate treats
+an `affected-domains` run as partial and reports advisory, exactly as it did for the
+`domains-filter` the caller's `affected` job used to pass.
 
 ### One summary job per caller
 

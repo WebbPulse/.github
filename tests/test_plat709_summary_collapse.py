@@ -205,3 +205,13 @@ def test_repo_ci_exercises_a_caller_without_the_inner_summary() -> None:
     jobs = typed_workflow("ci.yml")["jobs"]
     assert jobs["typescript-ci-shards"]["with"]["summary-job"] is False
     assert "typescript-ci-shards" in jobs["all-checks-passed"]["needs"]
+
+
+@pytest.mark.parametrize("step_name", ["Combine the shard coverage data", "Gate the combined coverage"])
+def test_coverage_gate_treats_an_affected_domains_run_as_partial(step_name: str) -> None:
+    """A run narrowed by affected-domains gates coverage as advisory, as a caller-side filter did."""
+    steps = typed_workflow("python-ci.yml")["jobs"]["coverage-gate"]["steps"]
+    step = next(entry for entry in steps if entry.get("name") == step_name)
+    assert step["env"]["PARTIAL_RUN"] == (
+        "${{ inputs.domains-filter != '' || !inputs.run-shared || inputs.affected-domains }}"
+    )

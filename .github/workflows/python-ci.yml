@@ -1188,7 +1188,7 @@ jobs:
       - name: Combine the shard coverage data
         id: combine
         env:
-          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared }}
+          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared || inputs.affected-domains }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -1212,7 +1212,7 @@ jobs:
         env:
           MIN_LINES: ${{ inputs.coverage_min_lines }}
           MIN_BRANCHES: ${{ inputs.coverage_min_branches }}
-          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared }}
+          PARTIAL_RUN: ${{ inputs.domains-filter != '' || !inputs.run-shared || inputs.affected-domains }}
         run: |
           set -euo pipefail
           advisory=""
