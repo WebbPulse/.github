@@ -3025,6 +3025,46 @@ it lists its areas.
 
 ---
 
+## `actions/verify-tag-on-main`
+
+A composite action that fails a library publish unless the commit being published is
+already on `main`. It replaces the "Fail unless the commit is an ancestor of main" step
+that the `publish.yml` of webbpulse-python and webbpulse-typescript each carried a copy
+of (PLAT-635). A release tag can be pushed on any commit, including one on a branch that
+never merged, and without this check that commit would publish to CodeArtifact.
+
+The calling job needs only `contents: read` and no checkout, because the action asks the
+compare API rather than reading local history:
+
+```yaml
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Fail unless the commit is an ancestor of main
+        uses: WebbPulse/.github/actions/verify-tag-on-main@v3
+```
+
+| Input | Default | Notes |
+| --- | --- | --- |
+| `sha` | `${{ github.sha }}` | The commit being published. On a tag push this is the tagged commit. |
+| `base` | `main` | The branch the commit must already be on. |
+| `token` | `${{ github.token }}` | Token the compare call authenticates with; it needs contents read. |
+| `repository` | `${{ github.repository }}` | The `owner/name` repository holding the commit and the base. |
+
+The step calls `gh api repos/<repository>/compare/<base>...<sha> --jq .status` and passes
+only when the status is `identical` (the commit is the tip of the base) or `behind` (the
+commit is an ancestor of it). `ahead` and `diverged` mean the commit is not on the base,
+and fail with an error annotation titled `Not on <base>` that names the sha and its
+status. A failed API call, such as a 404 for an unknown sha, fails with the same title
+rather than passing. A tag-triggered publish passes no inputs; pass `sha` only when the
+job publishes a commit other than the one the workflow runs on. Since 3.107.0 (PLAT-637).
+
+---
+
 ## `check-runs-gate.yml`
 
 Answers one question, **are the checks on this exact commit actually green**, in a way

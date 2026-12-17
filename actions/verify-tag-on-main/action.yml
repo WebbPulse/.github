@@ -1,0 +1,38 @@
+name: Verify tag on main
+description: >-
+  Fails a library publish unless the commit being published is already on the base
+  branch. It asks the compare API for base...sha and passes only when the status is
+  `identical` or `behind`, so a tag pushed on a branch commit that never merged cannot
+  publish. Any other status, or a failed API call, fails the step with a `Not on <base>`
+  error annotation. The calling job needs only `contents: read` and no checkout.
+
+inputs:
+  sha:
+    description: "The commit being published. Defaults to the commit the workflow runs on."
+    required: false
+    default: ${{ github.sha }}
+  base:
+    description: "The branch the commit must already be on."
+    required: false
+    default: "main"
+  token:
+    description: "Token the compare API call authenticates with. Needs contents read on the repository."
+    required: false
+    default: ${{ github.token }}
+  repository:
+    description: "The owner/name repository holding both the commit and the base branch."
+    required: false
+    default: ${{ github.repository }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fail unless the commit is an ancestor of the base branch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        VERIFY_SHA: ${{ inputs.sha }}
+        VERIFY_BASE: ${{ inputs.base }}
+        VERIFY_REPOSITORY: ${{ inputs.repository }}
+        VERIFY_SCRIPT: ${{ github.action_path }}/verify_tag_on_main.sh
+      run: bash "$VERIFY_SCRIPT"
