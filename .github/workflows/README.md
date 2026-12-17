@@ -292,6 +292,9 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `build-command` | string | `npm run build` | Empty skips the step. |
 | `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
 | `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `madge --circular --extensions ts,tsx`. madge 8.0.0 and its whole dependency tree are installed with `npm ci` from the hashed lockfile in [`tools/madge`](../../tools/madge/package-lock.json) of this repository at `tooling-ref`, outside the caller's tree. Empty skips the check. |
+| `bundle-budget-config` | string | `bundle-budget.json` | Bundle budget file under `working-directory`. When it exists, a step after the build runs `webbpulse-bundle-budget --config <file> --dist <bundle-budget-dist> --summary` from `@webbpulse/bundle-budget` (PLAT-604), found in `node_modules/.bin` of `working-directory` or any parent up to the workspace root. No file skips the step, so no existing caller changes. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
+| `bundle-budget-dist` | string | `dist` | Build output under `working-directory` holding the plugin's `.bundle-budget/manifest.json`. Since 3.98.0. |
+| `enforce-bundle-budget` | boolean | `false` | True fails the job on a breach (CLI exit 1). False reports it as a warning. Exit 2, a broken budget file or a missing manifest, and a missing CLI always fail. Since 3.98.0. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
@@ -308,6 +311,39 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | --- | --- | --- |
 | `role-to-assume` | no | Role that reads CodeArtifact. Same fallback as `python-ci.yml`. |
 | `codeartifact-domain-owner` | no | Account id owning the domain. Same fallback as `python-ci.yml`. |
+
+### Frontend budgets
+
+Two performance gates come with the shared CI, each off until a repository adds its budget
+file and warn-only until it sets the matching `enforce-` input (PLAT-606, STUP-1009).
+
+**Bundle size** (`typescript-ci.yml`). The caller adds `@webbpulse/bundle-budget` as a
+devDependency, `bundleBudgetPlugin()` to its Vite config, and `bundle-budget.json` next to
+`package.json`. The file's schema belongs to the package: `initial` (the entry chunk and its
+static imports, brotli), `perChunk`, `total` and optional per-route globs, with byte strings
+such as `"180 kB"`. The CLI writes its table to the job summary and exits 0 within budget,
+1 on a breach and 2 on a bad config or missing manifest.
+
+**Page load** (`e2e.yml` and `e2e-local.yml`). The caller adds `page-budget.json` to the e2e
+`working-directory`:
+
+```json
+{"pages": {"home": {"max_requests": 32, "max_depth": 7}, "board": {"max_requests": 31, "max_depth": 5}}}
+```
+
+Both ceilings are required positive integers, from the page's staging baseline (about +15
+percent on requests, +1 on depth). When the file exists the workflow exports
+`PERF_RESULTS_PATH` (kept if the caller already sets it) before the suite. The suite's page
+budget test appends one JSON line per navigation there, with at least `page`,
+`request_count` and `waterfall_depth`, as Standupless #1135 and `webbpulse.e2e.page_budget`
+(PLAT-595) do. After the suite, even a failed one, the workflow holds each page's worst
+reading to its ceilings and writes a table to the job summary. A budgeted page with no
+reading counts as a problem, so deleting its test cannot pass an enforced gate; a measured
+page with no budget is listed only. With `enforce-page-budget: true` a problem fails the
+job and so the `e2e` check; otherwise it is a warning. A malformed budget or results line
+always fails. Timings are never gated. In `e2e-local.yml` the gate's failure counts as a
+suite failure, so it blocks only with `fail-on-suite-failure: true`; local latency shifts
+depth, so most products enforce on `e2e.yml` only.
 
 ### Scope the npm login
 
@@ -1700,6 +1736,8 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `python-version` | string | `3.13` | |
 | `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
 | `browser` | string | `chromium` | Playwright browser the suite drives. |
+| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
+| `enforce-page-budget` | boolean | `false` | True fails on a page over a ceiling or a budgeted page left unmeasured. False warns. Since 3.98.0. |
 | `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `timeout-minutes` | number | `90` | Minutes the suite job may run before GitHub cancels it, so a hung run never blocks the next one queued in the concurrency group. |
 | `headless` | boolean | `true` | Run the browser headless. |
@@ -2201,6 +2239,8 @@ commit nobody is looking at.
 | `floci-port` | number | `4566` | Host port on 127.0.0.1. `FLOCI_BASE_URL` is set to match, so presigned URLs point at it. |
 | `floci-services` | string | `{}` | JSON object of `FLOCI_SERVICES_*` variables passed to the container, for example `{"FLOCI_SERVICES_SQS_ENABLED": "false"}`. Other keys are refused. |
 | `browser` | string | `chromium` | |
+| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
+| `enforce-page-budget` | boolean | `false` | True fails on a page over a ceiling or a budgeted page left unmeasured. False warns. Since 3.98.0. |
 | `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `headless` | boolean | `true` | |
 | `read-only` | boolean | `false` | True sets `E2E_READ_ONLY=true`, so the plugin skips every signed-in and mutating test and needs no `E2E_USER_EMAIL` or `E2E_USER_PASSWORD`. For products with no sign-in. Since 3.44.0. |

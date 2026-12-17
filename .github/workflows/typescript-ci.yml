@@ -124,6 +124,27 @@ on:
         type: string
         required: false
         default: "npm run build"
+      bundle-budget-config:
+        description: >-
+          Bundle budget file, relative to working-directory, read by the
+          webbpulse-bundle-budget CLI from @webbpulse/bundle-budget, which the caller installs
+          as a devDependency. When it exists, the build output is checked against it after the
+          build. No file, the default for every repository today, skips the check.
+        type: string
+        required: false
+        default: "bundle-budget.json"
+      bundle-budget-dist:
+        description: "Build output directory, relative to working-directory, that holds .bundle-budget/manifest.json."
+        type: string
+        required: false
+        default: "dist"
+      enforce-bundle-budget:
+        description: >-
+          Fail the job when the bundle is over its budget. False, the default, reports a breach
+          as a warning only. A broken budget file or a missing manifest always fails.
+        type: boolean
+        required: false
+        default: false
       run-playwright:
         description: "Run the Playwright end to end job."
         type: boolean
@@ -498,6 +519,49 @@ jobs:
         env:
           BUILD_COMMAND: ${{ inputs.build-command }}
         run: eval "$BUILD_COMMAND"
+
+      - name: Check the bundle budget
+        if: inputs.build-command != ''
+        env:
+          BUNDLE_BUDGET_CONFIG: ${{ inputs.bundle-budget-config }}
+          BUNDLE_BUDGET_DIST: ${{ inputs.bundle-budget-dist }}
+          ENFORCE: ${{ inputs.enforce-bundle-budget }}
+        run: |
+          set -uo pipefail
+          if [ -z "$BUNDLE_BUDGET_CONFIG" ] || [ ! -f "$BUNDLE_BUDGET_CONFIG" ]; then
+            echo "No bundle budget file at '$BUNDLE_BUDGET_CONFIG', so the bundle budget is skipped."
+            exit 0
+          fi
+          cli=""
+          dir=$PWD
+          while [ -z "$cli" ]; do
+            if [ -x "$dir/node_modules/.bin/webbpulse-bundle-budget" ]; then
+              cli="$dir/node_modules/.bin/webbpulse-bundle-budget"
+            elif [ "$dir" = "$GITHUB_WORKSPACE" ] || [ "$dir" = "/" ]; then
+              echo "::error::$BUNDLE_BUDGET_CONFIG exists, but webbpulse-bundle-budget is not installed. Add @webbpulse/bundle-budget as a devDependency."
+              exit 2
+            else
+              dir=$(dirname "$dir")
+            fi
+          done
+          status=0
+          "$cli" --config "$BUNDLE_BUDGET_CONFIG" --dist "$BUNDLE_BUDGET_DIST" --summary || status=$?
+          case "$status" in
+            0)
+              echo "The bundle is within its budget."
+              ;;
+            1)
+              if [ "$ENFORCE" = "true" ]; then
+                echo "::error::The bundle is over its budget in $BUNDLE_BUDGET_CONFIG. The job summary lists each breach."
+                exit 1
+              fi
+              echo "::warning::The bundle is over its budget in $BUNDLE_BUDGET_CONFIG. The job summary lists each breach. Set enforce-bundle-budget: true to fail on a breach."
+              ;;
+            *)
+              echo "::error::webbpulse-bundle-budget exited $status: the budget file is invalid, or the manifest is missing from $BUNDLE_BUDGET_DIST/.bundle-budget. Add bundleBudgetPlugin() from @webbpulse/bundle-budget to the Vite build."
+              exit "$status"
+              ;;
+          esac
 
   playwright:
     name: Playwright end to end tests
