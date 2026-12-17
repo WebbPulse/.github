@@ -1524,7 +1524,7 @@ Before any pass, the job deletes `.bundle-budget/` from `build-output-directory`
 is the size manifest `bundleBudgetPlugin()` from `@webbpulse/bundle-budget` writes into
 the build output for the CI bundle budget; it describes the build and is never served.
 Deleting it rather than filtering it lets the prune pass remove a copy an earlier deploy
-uploaded. Since 3.102.0 (PLAT-620).
+uploaded. Since 3.101.0 (PLAT-620).
 
 Three passes, in this order, so a deploy is never briefly broken:
 
