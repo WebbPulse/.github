@@ -6,7 +6,9 @@ commits `main` lacks, newest first, and promotes the newest one that is last kno
 product's staging workspace on it did not fail. Commits newer than that one are left
 behind with the reason each one is not good yet, and roll into a later night. When no
 unreleased commit is good, or the open release already pins the chosen commit, nothing
-happens. A due release is written as a JSON matrix to `GITHUB_OUTPUT` for
+happens. The workflow runs twice a day so a delayed or dropped schedule still releases;
+a repository whose release branch is dated today, open or merged, is left alone, so the
+second run never supersedes or repeats the first. A due release is written as a JSON matrix to `GITHUB_OUTPUT` for
 auto-release.yml, which hands it to release-branch.yml, with a pull request body that
 lists the promoted commit, the pull requests and tickets it carries and the commits left
 behind.
@@ -1019,6 +1021,43 @@ def _release_pulls(api: GitHub, repository: str) -> list[dict[str, object]]:
     return found
 
 
+def released_today(
+    api: GitHub, repository: str, pulls: list[dict[str, object]], now: datetime
+) -> int | None:
+    """Find a release pull request cut today, open or merged, so a rerun does not cut another.
+
+    The nightly runs twice in case GitHub delays or drops a scheduled run. Release
+    branches are named `release/<UTC date>-<short sha>`, so a branch dated today means
+    an earlier run already released this repository today.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        pulls: The open release pull requests into main.
+        now: The current time, aware.
+
+    Returns:
+        The number of today's release pull request, or None when there is none.
+    """
+    prefix = f"release/{now.astimezone(UTC).strftime('%Y-%m-%d')}-"
+    for pull in pulls:
+        if str(_nested(pull, "head", "ref")).startswith(prefix):
+            return _int(pull.get("number"))
+    closed = _as_list(
+        api.get(
+            f"repos/{repository}/pulls?state=closed&base={PRODUCTION_BRANCH}"
+            "&sort=updated&direction=desc&per_page=30"
+        ),
+        "pulls",
+    )
+    for pull in closed:
+        same_repository = _nested(pull, "head", "repo", "full_name") == repository
+        merged = pull.get("merged_at") is not None
+        if same_repository and merged and str(_nested(pull, "head", "ref")).startswith(prefix):
+            return _int(pull.get("number"))
+    return None
+
+
 def pull_numbers(subjects: list[str]) -> list[int]:
     """Read the squash-merged pull request numbers from commit subjects.
 
@@ -1157,6 +1196,13 @@ def plan_repository(
             repository,
             "release-open",
             f"A {STAGING_BRANCH} pull request into {PRODUCTION_BRANCH} (#{number}) is open.",
+        )
+    today = released_today(api, repository, pulls, now)
+    if today is not None:
+        return Decision(
+            repository,
+            "release-open",
+            f"Release #{today} was already cut today; a second run leaves it alone.",
         )
 
     listed = _as_list(
