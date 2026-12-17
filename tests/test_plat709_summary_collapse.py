@@ -65,7 +65,7 @@ def run_input_check(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     script = str(discover_step("Check the input combinations")["run"])
     return subprocess.run(  # noqa: S603
         ["/bin/bash", "-c", script],  # noqa: S607
-        env={"PATH": os.environ["PATH"], **env},
+        env={"PATH": os.environ["PATH"], "TEST_GROUPS": "domains", "PYTEST_SHARDS": "", "RUN_SHARED": "true", **env},
         capture_output=True,
         text=True,
         check=False,
