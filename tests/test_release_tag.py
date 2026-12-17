@@ -278,26 +278,35 @@ def test_a_missing_default_branch_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("message", "tag"),
+    ("message", "tag", "prerelease"),
     [
-        (RELEASE_SUBJECT, "v0.51.0"),
+        (RELEASE_SUBJECT, "v0.51.0", "false"),
         (
-            "PLAT-416: Report Standards preset findings relative to the repo root,"
-            " release 3.69.0 (#121)\n\nBody, release 9.9.9",
+            (
+                "PLAT-416: Report Standards preset findings relative to the repo root,"
+                " release 3.69.0 (#121)\n\nBody, release 9.9.9"
+            ),
             "v3.69.0",
+            "false",
         ),
-        ("PLAT-141: Add release-tag.yml, release 3.70.0", "v3.70.0"),
+        ("PLAT-141: Add release-tag.yml, release 3.70.0", "v3.70.0", "false"),
+        ("TF-300: Something, release 0.2.0-rc.8 (#50)", "v0.2.0-rc.8", "true"),
+        ("PLAT-519: Cut prereleases, release 1.2.0-rc.1", "v1.2.0-rc.1", "true"),
+        ("PLAT-519: Try it, release 2.0.0-beta (#7)", "v2.0.0-beta", "true"),
+        ("PLAT-519: Try it, release 2.0.0-0.3.7 (#7)", "v2.0.0-0.3.7", "true"),
+        ("PLAT-519: Try it, release 2.0.0-x-y.1 (#7)", "v2.0.0-x-y.1", "true"),
     ],
 )
 def test_a_release_subject_yields_its_tag(
-    tmp_path: Path, message: str, tag: str
+    tmp_path: Path, message: str, tag: str, prerelease: str
 ) -> None:
-    """The subject's trailing version, with or without the squash suffix, names the tag."""
+    """The subject's trailing version, prerelease part included, names the tag."""
     result = detect(tmp_path, {}, message)
 
     assert result.process.returncode == 0, result.log
     assert result.outputs["result"] == "release"
     assert result.outputs["tag"] == tag
+    assert result.outputs["prerelease"] == prerelease
     assert result.outputs["repository-name"] == "Example"
     assert result.requested() == [f"GET repos/{REPO}/git/ref/tags/{tag}"]
 
@@ -309,6 +318,11 @@ def test_a_release_subject_yields_its_tag(
         "PLAT-500: Prepare release 1.2.3 (#9)",
         "PLAT-500: Bump, release 1.2 (#9)",
         "PLAT-500: Bump, release 1.2.3 (#9) and more",
+        "PLAT-500: Bump, release 1.2.3- (#9)",
+        "PLAT-500: Bump, release 1.2.3-rc..1 (#9)",
+        "PLAT-500: Bump, release 1.2.3-rc. (#9)",
+        "PLAT-500: Bump, release 1.2.3-rc_1 (#9)",
+        "PLAT-500: Bump, release 1.2.3+build.5 (#9)",
         "PLAT-500: Fix a bug\n\nPLAT-457: Version packages, release 0.51.0 (#157)",
     ],
 )
@@ -430,18 +444,27 @@ def test_a_failed_ref_create_fails_the_step(tmp_path: Path) -> None:
     assert "result" not in result.outputs
 
 
-def major(tmp_path: Path, fixture: dict[str, object]) -> Result:
-    """Run the major tag step for v3.70.0.
+def major(
+    tmp_path: Path,
+    fixture: dict[str, object],
+    tag: str = "v3.70.0",
+    prerelease: str = "false",
+) -> Result:
+    """Run the major tag step.
 
     Args:
         tmp_path: A scratch directory.
         fixture: The API responses.
+        tag: The release tag.
+        prerelease: The detect job's prerelease output.
 
     Returns:
         The finished step.
     """
     base = {f"POST repos/{REPO}/git/tags": {"sha": NEW_OBJECT}}
-    return run_step(tmp_path, "tag", "major", base | fixture, TAG="v3.70.0")
+    return run_step(
+        tmp_path, "tag", "major", base | fixture, TAG=tag, PRERELEASE=prerelease
+    )
 
 
 def test_a_missing_major_tag_is_created(tmp_path: Path) -> None:
@@ -510,11 +533,52 @@ def test_a_major_tag_never_moves_backwards(tmp_path: Path, status: str) -> None:
     assert not any(key.startswith(("POST", "PATCH")) for key in result.requested())
 
 
+@pytest.mark.parametrize(
+    "fixture",
+    [
+        {},
+        {
+            f"GET repos/{REPO}/git/ref/tags/v3": ref("v3", "commit", OLDER),
+            f"GET repos/{REPO}/compare/{OLDER}...{SHA}": {"status": "ahead"},
+            f"POST repos/{REPO}/git/refs": {},
+            f"PATCH repos/{REPO}/git/refs/tags/v3": {},
+        },
+    ],
+)
+def test_a_prerelease_never_moves_the_major_tag(
+    tmp_path: Path, fixture: dict[str, object]
+) -> None:
+    """A prerelease leaves v3 alone, whether or not v3 exists, and writes nothing."""
+    result = major(tmp_path, fixture, tag="v3.106.0-rc.1", prerelease="true")
+
+    assert result.process.returncode == 0, result.log
+    assert result.outputs == {"moved": "false"}
+    assert "v3.106.0-rc.1 is a prerelease" in result.log
+    assert result.calls == []
+
+
+def release(
+    tmp_path: Path, fixture: dict[str, object], tag: str, prerelease: str
+) -> Result:
+    """Run the GitHub release step.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: The gh responses.
+        tag: The release tag.
+        prerelease: The detect job's prerelease output.
+
+    Returns:
+        The finished step.
+    """
+    return run_step(tmp_path, "tag", "release", fixture, TAG=tag, PRERELEASE=prerelease)
+
+
 def test_the_release_is_created_from_the_existing_tag(tmp_path: Path) -> None:
     """With no release yet, one is created for the verified tag with generated notes."""
     fixture = {"release create v0.51.0": ""}
 
-    result = run_step(tmp_path, "tag", "release", fixture, TAG="v0.51.0")
+    result = release(tmp_path, fixture, "v0.51.0", "false")
 
     assert result.process.returncode == 0, result.log
     assert result.outputs == {"created": "true"}
@@ -522,14 +586,32 @@ def test_the_release_is_created_from_the_existing_tag(tmp_path: Path) -> None:
     assert isinstance(arguments, list)
     assert "--verify-tag" in arguments
     assert "--generate-notes" in arguments
+    assert "--prerelease" not in arguments
+    assert "--latest=false" not in arguments
     assert arguments[arguments.index("--title") + 1] == "v0.51.0"
+
+
+def test_a_prerelease_release_is_marked_and_not_latest(tmp_path: Path) -> None:
+    """A prerelease tag gets a GitHub release marked prerelease and never the latest."""
+    fixture = {"release create v0.2.0-rc.8": ""}
+
+    result = release(tmp_path, fixture, "v0.2.0-rc.8", "true")
+
+    assert result.process.returncode == 0, result.log
+    assert result.outputs == {"created": "true"}
+    arguments = result.payload("release create v0.2.0-rc.8")
+    assert isinstance(arguments, list)
+    assert "--prerelease" in arguments
+    assert "--latest=false" in arguments
+    assert "--verify-tag" in arguments
+    assert arguments[arguments.index("--title") + 1] == "v0.2.0-rc.8"
 
 
 def test_an_existing_release_is_left_alone(tmp_path: Path) -> None:
     """A release that already exists is not created twice."""
     fixture = {"release view v0.51.0": {}}
 
-    result = run_step(tmp_path, "tag", "release", fixture, TAG="v0.51.0")
+    result = release(tmp_path, fixture, "v0.51.0", "false")
 
     assert result.process.returncode == 0, result.log
     assert result.outputs == {"created": "false"}
@@ -585,7 +667,22 @@ def test_the_interface_defaults() -> None:
         "RELEASE_TAG_APP_PRIVATE_KEY": call["secrets"]["RELEASE_TAG_APP_PRIVATE_KEY"]
     }
     assert call["secrets"]["RELEASE_TAG_APP_PRIVATE_KEY"]["required"] is False
-    assert set(call["outputs"]) == {"result", "tag"}
+    assert set(call["outputs"]) == {"result", "tag", "prerelease"}
+    assert (
+        call["outputs"]["prerelease"]["value"]
+        == "${{ jobs.detect.outputs.prerelease }}"
+    )
+
+
+def test_the_tagging_steps_read_the_prerelease_flag() -> None:
+    """The major tag and release steps both see whether the tag is a prerelease."""
+    assert workflow()["jobs"]["detect"]["outputs"]["prerelease"] == (
+        "${{ steps.detect.outputs.prerelease }}"
+    )
+    for step_id in ("major", "release"):
+        assert step("tag", step_id)["env"]["PRERELEASE"] == (
+            "${{ needs.detect.outputs.prerelease }}"
+        )
 
 
 def test_only_the_tagging_job_binds_the_environment() -> None:

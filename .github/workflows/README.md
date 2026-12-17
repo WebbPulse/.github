@@ -4004,8 +4004,9 @@ jobs:
 ## `release-tag.yml`
 
 Cuts a library's `vX.Y.Z` tag and GitHub release as the **WebbPulse Release** GitHub App.
-Since 3.71.0 (PLAT-141). A library calls it on every push to `main`; it does nothing unless
-the pushed commit is a release commit.
+Since 3.71.0 (PLAT-141); prerelease tags such as `v1.2.0-rc.1` since 3.106.0 (PLAT-519). A
+library calls it on every push to `main`; it does nothing unless the pushed commit is a
+release commit.
 
 ### Why an App cuts the tags
 
@@ -4023,9 +4024,12 @@ installation token triggers `push: tags` workflows, which is intended: a library
    branch; anything else fails.
 2. The commit subject decides whether it is a release. A release pull request's title ends
    in `, release X.Y.Z` and the squash merge appends ` (#N)`, so the subject must match
-   `, release (\d+\.\d+\.\d+)( \(#\d+\))?$`, for example
-   `PLAT-457: Version packages, release 0.51.0 (#157)`. Anything else is `not-a-release`
-   and the run ends green without reading the App key or minting a token.
+   `, release (\d+\.\d+\.\d+(-PRERELEASE)?)( \(#\d+\))?$`, for example
+   `PLAT-457: Version packages, release 0.51.0 (#157)`. `PRERELEASE` is a semver
+   prerelease part: dot-separated identifiers of letters, digits and hyphens, as in
+   `TF-300: Publish the provider, release 0.2.0-rc.8 (#50)`, which tags `v0.2.0-rc.8`.
+   Build metadata (`+build.5`) is not accepted. Anything else is `not-a-release` and the
+   run ends green without reading the App key or minting a token.
 3. If `vX.Y.Z` already exists and points (peeled) at the commit, the result is
    `already-tagged` and the run only finishes what is missing: the major tag and the
    GitHub release. If it points anywhere else, the run fails: a release tag never moves.
@@ -4034,9 +4038,12 @@ installation token triggers `push: tags` workflows, which is intended: a library
 5. With `major-tag: true` it also points `vMAJOR`, such as `v3`, at a new annotated tag
    object for the same commit, creating it or force-updating it. It only moves forward: a
    `vMAJOR` at a commit the release does not descend from is left alone with a warning, so
-   a rerun of an old release cannot drag it back.
+   a rerun of an old release cannot drag it back. A prerelease never moves `vMAJOR`, so
+   callers pinned to `@v3` only ever get a final release.
 6. With `create-release: true`, the default, it runs
-   `gh release create vX.Y.Z --verify-tag --generate-notes` unless a release exists.
+   `gh release create vX.Y.Z --verify-tag --generate-notes` unless a release exists. A
+   prerelease's GitHub release is created with `--prerelease --latest=false`, so it never
+   becomes the repository's latest release.
 
 The detection runs in its own job with only the default read token, outside any
 Environment, so an ordinary push to `main` records no deployment and never exposes the key.
@@ -4058,7 +4065,7 @@ with an error naming what is missing and where to set it.
 | --- | --- | --- | --- |
 | `environment` | string | `release-tag` | Environment holding the key. Its secrets reach the job only with `secrets: inherit`. |
 | `app-client-id` | string | `""` | Client id of the App. Empty reads `vars.RELEASE_TAG_APP_CLIENT_ID`. |
-| `major-tag` | boolean | `false` | Also move `vMAJOR` forward to the release commit. |
+| `major-tag` | boolean | `false` | Also move `vMAJOR` forward to the release commit. Never for a prerelease. |
 | `create-release` | boolean | `true` | Create a GitHub release with generated notes, unless one exists. |
 
 | Secret | Notes |
@@ -4068,7 +4075,8 @@ with an error naming what is missing and where to set it.
 | Output | Values |
 | --- | --- |
 | `result` | `tagged`, `already-tagged`, `not-a-release` |
-| `tag` | The `vX.Y.Z` tag, empty when the commit is not a release. |
+| `tag` | The `vX.Y.Z` or `vX.Y.Z-PRERELEASE` tag, empty when the commit is not a release. |
+| `prerelease` | `true` for a prerelease tag, `false` for `vX.Y.Z`, empty when the commit is not a release. |
 
 ### The caller
 
