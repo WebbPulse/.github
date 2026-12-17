@@ -1,0 +1,113 @@
+name: Plane Apply Wait
+
+on:
+  workflow_call:
+    inputs:
+      plane-check-name:
+        description: >-
+          Check run name the WebbPulse Terraform plane publishes on each commit, also the slug
+          of the GitHub App that publishes it, for example `webbpulse-terraform`.
+        type: string
+        required: true
+      workspace:
+        description: >-
+          Plane workspace whose `<plane-check-name>/<workspace>` check run on this commit is
+          waited on, the one that applies the environment the caller deploys to next.
+        type: string
+        required: true
+      wait-minutes:
+        description: "Minutes the wait may take before it fails, so the jobs that need it do not start."
+        type: number
+        required: false
+        default: 30
+      poll-seconds:
+        description: "Seconds between check run reads."
+        type: number
+        required: false
+        default: 20
+      runner:
+        description: "Runner label."
+        type: string
+        required: false
+        default: "ubuntu-24.04"
+
+permissions:
+  contents: read
+
+jobs:
+  wait:
+    name: Wait for the ${{ inputs.workspace }} apply
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - name: Wait for the plane run on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PLANE_CHECK: ${{ inputs.plane-check-name }}
+          WORKSPACE: ${{ inputs.workspace }}
+          TIMEOUT_MINUTES: ${{ inputs.wait-minutes }}
+          POLL_SECONDS: ${{ inputs.poll-seconds }}
+        run: |
+          set -euo pipefail
+
+          for VALUE in "$TIMEOUT_MINUTES" "$POLL_SECONDS"; do
+            if ! [[ "$VALUE" =~ ^[0-9]+$ ]]; then
+              echo "::error::wait-minutes and poll-seconds must be whole numbers, got '${VALUE}'."
+              exit 1
+            fi
+          done
+
+          newest_check() {
+            local ENCODED
+            ENCODED=$(jq -rn --arg value "$1" '$value | @uri')
+            gh api "repos/${REPOSITORY}/commits/${GITHUB_SHA}/check-runs?check_name=${ENCODED}&filter=all&per_page=100" \
+              --jq "[.check_runs[] | select(.app.slug == \"${PLANE_CHECK}\")] | sort_by(.started_at, .id) | last // empty | {status, conclusion, title: (.output.title // \"\")}"
+          }
+
+          echo "Waiting up to ${TIMEOUT_MINUTES} minutes for the ${WORKSPACE} run at ${GITHUB_SHA} before the jobs that need it start."
+          DEADLINE=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
+          LAST_WAITING=""
+
+          while :; do
+            WAITING=""
+            if ! AGGREGATE=$(newest_check "$PLANE_CHECK"); then
+              WAITING="the GitHub API, which refused the ${PLANE_CHECK} check run read; the caller must grant checks: read"
+            elif [ -z "$AGGREGATE" ]; then
+              WAITING="the plane to report on this commit"
+            elif ! STATE=$(newest_check "${PLANE_CHECK}/${WORKSPACE}"); then
+              WAITING="the GitHub API, which refused the ${PLANE_CHECK}/${WORKSPACE} check run read"
+            elif [ -z "$STATE" ]; then
+              echo "The plane did not run ${WORKSPACE} on this commit, so the jobs that need it start at once."
+              break
+            else
+              STATUS=$(jq -r '.status' <<<"$STATE")
+              CONCLUSION=$(jq -r '.conclusion // ""' <<<"$STATE")
+              TITLE=$(jq -r '.title' <<<"$STATE")
+              if [ "$STATUS" != "completed" ]; then
+                WAITING="${WORKSPACE}, whose run is ${STATUS} (${TITLE})"
+              elif [ "$CONCLUSION" = "action_required" ]; then
+                echo "::error::The ${WORKSPACE} run at ${GITHUB_SHA} is held for confirmation (${TITLE}). Every WebbPulse Terraform workspace auto-applies and the plan on the pull request is the only gate, so a held run means ${WORKSPACE} is not set to auto-apply. Set auto-apply on it in WebbPulse-Platform, discard the held run, then re-run this workflow. The jobs that need it do not start."
+                exit 1
+              elif [ "$CONCLUSION" = "success" ] || [ "$CONCLUSION" = "neutral" ]; then
+                echo "${WORKSPACE}: ${CONCLUSION} (${TITLE}). The jobs that need it see the applied configuration."
+                break
+              else
+                echo "::warning::The ${WORKSPACE} run at ${GITHUB_SHA} ended ${CONCLUSION} (${TITLE}), so the functions may not carry this commit's configuration. The jobs that need it start anyway; fix the run and re-run the deploy to publish the configuration."
+                break
+              fi
+            fi
+
+            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+              echo "::error::Waited ${TIMEOUT_MINUTES} minutes and was still waiting on ${WAITING}. The jobs that need it do not start; re-run this workflow once the plane run finishes."
+              exit 1
+            fi
+            if [ "$WAITING" != "$LAST_WAITING" ]; then
+              echo "Waiting on ${WAITING}."
+              LAST_WAITING="$WAITING"
+            fi
+            sleep "$POLL_SECONDS"
+          done

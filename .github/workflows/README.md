@@ -1471,56 +1471,6 @@ Moved here from WebbPulse-Artifacts unchanged in behaviour. The planner and chec
 in [`tools/lambda-api-deploy`](../../tools/lambda-api-deploy/deploy_targets.py),
 checked out at `tooling-ref`.
 
-### Waiting for the Terraform apply
-
-Since 3.113.0 (PLAT-526). A merge that changes only a function's Terraform configuration
-(memory, environment, layers) applies it to `$LATEST`, but `live` only moves when a deploy
-publishes a version. Two things close that gap: the caller adds its Terraform paths to the
-deploy workflow's `paths:`, so a Terraform-only merge starts a deploy at all, and it sets
-`plane-check-name` and `plane-workspace`, so that deploy publishes after the apply rather
-than racing it and republishing the old configuration:
-
-```yaml
-  deploy:
-    needs: zip
-    permissions:
-      contents: read
-      checks: read
-      id-token: write
-    uses: WebbPulse/.github/.github/workflows/lambda-api-deploy.yml@v3
-    with:
-      environment: staging
-      plane-check-name: webbpulse-terraform
-      plane-workspace: Example-staging
-```
-
-The `plane-apply` job then runs before `deploy`. It reads the newest `<plane-check-name>`
-check run on `GITHUB_SHA`, published by the GitHub App whose slug is also
-`<plane-check-name>`, and then the newest `<plane-check-name>/<workspace>` one:
-
-- No aggregate check run yet means the plane has not reported, so it keeps waiting.
-- An aggregate but no workspace check run means the workspace did not run on this commit,
-  so the deploy starts at once.
-- An unfinished run, including an auto-apply run shown as "Planned, auto-applying", is
-  waited for.
-- `action_required` means the run is held for confirmation. Every workspace auto-applies,
-  so this fails the run with an error saying the workspace should be set to auto-apply,
-  and nothing deploys.
-- `success` or `neutral` (a discarded run) starts the deploy, which reads the applied
-  configuration and, through the PLAT-276 drift check, publishes it to the aliases.
-- Any other conclusion, an errored or cancelled apply, starts the deploy with a warning
-  that the functions may not carry this commit's configuration. The code still ships.
-
-A wait that outlasts `plane-wait-minutes` fails the run and nothing deploys; re-run it once
-the plane run finishes. An empty `s3-key` skips the wait along with the deploy.
-
-**`checks: read` is only needed when the wait is on.** `plane-apply` declares no
-`permissions:` and inherits the caller's grant, and the workflow has no workflow level
-permissions block for that reason, as in `lambda-domains-deploy.yml`. Declaring
-`checks: read` on the job would fail every caller that does not grant it, because GitHub
-validates a nested job's permissions even when the job is skipped. `deploy` declares its
-own `contents: read` and `id-token: write`.
-
 ### Inputs
 
 | Input | Type | Default | Notes |
@@ -1549,10 +1499,6 @@ own `contents: read` and `id-token: write`.
 | `timeout-minutes` | number | `20` | The job's timeout. Raise it with `canary-wait-minutes` for longer canary steps. |
 | `runner` | string | `ubuntu-24.04` | |
 | `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/lambda-api-deploy` runs. Empty uses `job.workflow_sha`. |
-| `plane-check-name` | string | `""` | The plane's check run name, `webbpulse-terraform`. With `plane-workspace`, the deploy waits for that workspace's apply on this commit. Needs `checks: read`. |
-| `plane-workspace` | string | `""` | The workspace that applies this environment's functions. Empty skips the wait. |
-| `plane-wait-minutes` | number | `30` | How long the wait may take before the run fails without deploying. |
-| `plane-poll-seconds` | number | `20` | Seconds between check run reads. |
 
 ### Outputs
 
@@ -1567,8 +1513,7 @@ own `contents: read` and `id-token: write`.
 ### IAM the role needs
 
 The `lambda-api` module's `deploy_policy_json` output is exactly this policy; attach it
-to the deploy role. The caller grants `contents: read` and `id-token: write`, plus
-`checks: read` when `plane-check-name` is set.
+to the deploy role. The caller grants `contents: read` and `id-token: write`.
 
 - `lambda:UpdateFunctionCode`, `lambda:PublishVersion`, `lambda:GetFunction` and
   `lambda:GetFunctionConfiguration` on every target function and its versions, on ARNs
@@ -1611,6 +1556,98 @@ jobs:
       source-code-hash: ${{ needs.zip.outputs.source-code-hash }}
       smoke-url-variable: API_URL
       require-deploy: true
+```
+
+---
+
+## `plane-apply-wait.yml`
+
+Since 3.113.0 (PLAT-526). Waits for one WebbPulse Terraform workspace's run on the
+commit to finish its apply, so the jobs that need it start after the apply rather than
+racing it.
+
+A merge that changes only a Lambda's Terraform configuration (memory, environment,
+layers) applies it to `$LATEST`, but `live` moves only when a deploy publishes a version.
+A product closes that gap in two steps. First, it adds its Terraform paths to the backend
+deploy workflow's `paths:`, so a Terraform-only merge starts a deploy at all. Second, it
+makes the deploy job need this wait, so `lambda-api-deploy.yml` publishes after the apply
+and its PLAT-276 drift check carries the new configuration to the aliases in the same run.
+Without the wait, the deploy can read `$LATEST` before the apply and republish the old
+configuration.
+
+The `wait` job reads the newest `<plane-check-name>` check run on `GITHUB_SHA`, published
+by the GitHub App whose slug is also `<plane-check-name>`, and then the newest
+`<plane-check-name>/<workspace>` one. The rules match the wait in
+`lambda-domains-deploy.yml`:
+
+- No aggregate check run yet means the plane has not reported, so it keeps waiting.
+- An aggregate but no workspace check run means the workspace did not run on this commit,
+  for example a code-only merge, so the wait succeeds at once.
+- An unfinished run, including an auto-apply run shown as "Planned, auto-applying", is
+  waited for.
+- `action_required` means the run is held for confirmation. Every workspace auto-applies,
+  so this fails with an error saying the workspace should be set to auto-apply, and the
+  jobs that need the wait do not start.
+- `success` or `neutral` (a discarded run) ends the wait.
+- Any other conclusion, an errored or cancelled apply, ends the wait with a warning that
+  the functions may not carry this commit's configuration, so the code still ships.
+- Past `wait-minutes` the wait fails and the jobs that need it do not start; re-run it
+  once the plane run finishes.
+
+It is a workflow of its own, not inputs on `lambda-api-deploy.yml`, so that every job keeps
+least privilege. The `wait` job declares `contents: read` and `checks: read`. GitHub
+validates a nested job's permissions against the caller's grant even when the job is
+skipped, so putting `checks: read` inside `lambda-api-deploy.yml` would fail every
+caller that does not grant it. Only callers that call this workflow grant `checks: read`.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `plane-check-name` | string | required | The plane's check run name and App slug, `webbpulse-terraform`. |
+| `workspace` | string | required | The workspace that applies the environment deployed next. |
+| `wait-minutes` | number | `30` | How long the wait may take before it fails. |
+| `poll-seconds` | number | `20` | Seconds between check run reads. |
+| `runner` | string | `ubuntu-24.04` | |
+
+### The caller
+
+Call it without an `if:`, and list it in the deploy job's `needs:`. The deploy then
+starts only once the wait succeeded, which it does at once on a commit the workspace did
+not run on, and never after a failed or cancelled wait. A caller that adds an `if:` to the
+wait must give the deploy
+`if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.plane-apply.result) }}`,
+or a skipped wait skips the deploy too.
+
+```yaml
+on:
+  push:
+    branches: [staging]
+    paths:
+      - backend/**
+      - terraform/**
+
+jobs:
+  plane-apply:
+    permissions:
+      contents: read
+      checks: read
+    uses: WebbPulse/.github/.github/workflows/plane-apply-wait.yml@v3
+    with:
+      plane-check-name: webbpulse-terraform
+      workspace: Example-staging
+
+  deploy:
+    needs: [zip, plane-apply]
+    permissions:
+      contents: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/lambda-api-deploy.yml@v3
+    with:
+      environment: staging
+      s3-bucket: ${{ needs.zip.outputs.s3-bucket }}
+      s3-key: ${{ needs.zip.outputs.s3-key }}
+      source-code-hash: ${{ needs.zip.outputs.source-code-hash }}
 ```
 
 ---

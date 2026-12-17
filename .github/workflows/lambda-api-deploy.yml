@@ -136,34 +136,6 @@ on:
         type: string
         required: false
         default: ""
-      plane-check-name:
-        description: >-
-          Check run name the WebbPulse Terraform plane publishes on each commit, for example
-          `webbpulse-terraform`. Set with plane-workspace, a job first waits for that
-          workspace's run on this commit to finish its apply, so the deploy reads the applied
-          function configuration and a Terraform-only change reaches the aliases in this run.
-          Empty, the default, deploys at once as before. The wait job needs `checks: read`.
-        type: string
-        required: false
-        default: ""
-      plane-workspace:
-        description: >-
-          Plane workspace whose `<plane-check-name>/<workspace>` check run is waited on, the
-          one that applies this environment's functions, for example `Example-staging`. Empty
-          skips the wait.
-        type: string
-        required: false
-        default: ""
-      plane-wait-minutes:
-        description: "Minutes the plane wait may take before it fails the run. The deploy does not start."
-        type: number
-        required: false
-        default: 30
-      plane-poll-seconds:
-        description: "Seconds between check run reads while waiting on the plane."
-        type: number
-        required: false
-        default: 20
     outputs:
       published-versions:
         description: "JSON object mapping each function name to the version its aliases serve after this run: the version it published, or the version they already served when neither the code nor the configuration changed."
@@ -181,86 +153,12 @@ on:
         description: "JSON list of the target functions skipped because they do not exist yet. Terraform has not created them; the next deploy after the apply ships them."
         value: ${{ jobs.deploy.outputs.skipped-functions }}
 
+permissions:
+  contents: read
+
 jobs:
-  plane-apply:
-    name: Wait for the ${{ inputs.plane-workspace }} apply
-    if: inputs.plane-check-name != '' && inputs.plane-workspace != '' && inputs.s3-key != ''
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 75
-    steps:
-      - name: Wait for the plane run on this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          PLANE_CHECK: ${{ inputs.plane-check-name }}
-          WORKSPACE: ${{ inputs.plane-workspace }}
-          TIMEOUT_MINUTES: ${{ inputs.plane-wait-minutes }}
-          POLL_SECONDS: ${{ inputs.plane-poll-seconds }}
-        run: |
-          set -euo pipefail
-
-          for VALUE in "$TIMEOUT_MINUTES" "$POLL_SECONDS"; do
-            if ! [[ "$VALUE" =~ ^[0-9]+$ ]]; then
-              echo "::error::plane-wait-minutes and plane-poll-seconds must be whole numbers, got '${VALUE}'."
-              exit 1
-            fi
-          done
-
-          newest_check() {
-            local ENCODED
-            ENCODED=$(jq -rn --arg value "$1" '$value | @uri')
-            gh api "repos/${REPOSITORY}/commits/${GITHUB_SHA}/check-runs?check_name=${ENCODED}&filter=all&per_page=100" \
-              --jq "[.check_runs[] | select(.app.slug == \"${PLANE_CHECK}\")] | sort_by(.started_at, .id) | last // empty | {status, conclusion, title: (.output.title // \"\")}"
-          }
-
-          echo "Waiting up to ${TIMEOUT_MINUTES} minutes for the ${WORKSPACE} run at ${GITHUB_SHA} before deploying."
-          DEADLINE=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
-          LAST_WAITING=""
-
-          while :; do
-            WAITING=""
-            if ! AGGREGATE=$(newest_check "$PLANE_CHECK"); then
-              WAITING="the GitHub API, which refused the ${PLANE_CHECK} check run read; the caller must grant checks: read"
-            elif [ -z "$AGGREGATE" ]; then
-              WAITING="the plane to report on this commit"
-            elif ! STATE=$(newest_check "${PLANE_CHECK}/${WORKSPACE}"); then
-              WAITING="the GitHub API, which refused the ${PLANE_CHECK}/${WORKSPACE} check run read"
-            elif [ -z "$STATE" ]; then
-              echo "The plane did not run ${WORKSPACE} on this commit, so the deploy starts at once."
-              break
-            else
-              STATUS=$(jq -r '.status' <<<"$STATE")
-              CONCLUSION=$(jq -r '.conclusion // ""' <<<"$STATE")
-              TITLE=$(jq -r '.title' <<<"$STATE")
-              if [ "$STATUS" != "completed" ]; then
-                WAITING="${WORKSPACE}, whose run is ${STATUS} (${TITLE})"
-              elif [ "$CONCLUSION" = "action_required" ]; then
-                echo "::error::The ${WORKSPACE} run at ${GITHUB_SHA} is held for confirmation (${TITLE}). Every WebbPulse Terraform workspace auto-applies and the plan on the pull request is the only gate, so a held run means ${WORKSPACE} is not set to auto-apply. Set auto-apply on it in WebbPulse-Platform, discard the held run, then re-run this workflow. Nothing was deployed."
-                exit 1
-              elif [ "$CONCLUSION" = "success" ] || [ "$CONCLUSION" = "neutral" ]; then
-                echo "${WORKSPACE}: ${CONCLUSION} (${TITLE}). The deploy reads the applied configuration."
-                break
-              else
-                echo "::warning::The ${WORKSPACE} run at ${GITHUB_SHA} ended ${CONCLUSION} (${TITLE}), so the functions may not carry this commit's configuration. The code deploys anyway; fix the run and re-run this workflow to publish the configuration."
-                break
-              fi
-            fi
-
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::Waited ${TIMEOUT_MINUTES} minutes and was still waiting on ${WAITING}. Nothing was deployed; re-run this workflow once the plane run finishes."
-              exit 1
-            fi
-            if [ "$WAITING" != "$LAST_WAITING" ]; then
-              echo "Waiting on ${WAITING}."
-              LAST_WAITING="$WAITING"
-            fi
-            sleep "$POLL_SECONDS"
-          done
-
   deploy:
     name: Deploy to ${{ inputs.environment }}
-    needs: plane-apply
-    if: ${{ !cancelled() && (needs.plane-apply.result == 'success' || needs.plane-apply.result == 'skipped') }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     environment: ${{ inputs.environment }}
