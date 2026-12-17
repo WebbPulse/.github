@@ -75,6 +75,8 @@ from the project environment without a `uv run` prefix.
 | `Security` | `security-commands` non empty | |
 | `Tests (<domain>)` | one per discovered domain, after `domains-filter` | `fail-fast: false`, so a two-domain break needs one run, not two. |
 | `Tests (shared)` | `run-shared` is true | Everything outside the domain directories. Whole suite when there are none. |
+| `Tests (<group> <k>/<n>)` | a group listed in `pytest-shards` | Replaces that group's single job with `n` duration-balanced shards. Since 3.116.0. |
+| `Test durations` | `pytest-shards` is set | Merges each shard's recorded per-file durations over the committed file and uploads them as the `pytest-durations` artifact, with the slowest files in the job summary. Not a need of `all-checks-passed`. Since 3.116.0. |
 | `Coverage gate` | `coverage_min_lines` or `coverage_min_branches` non empty, and no shard failed | Combines every shard's coverage.py data, writes a job summary table of the line and branch totals, and fails below a threshold. Gated only when the whole suite ran: with `domains-filter` set or `run-shared` false it reports without failing. |
 | `Property tests` | `property_tests` is true | Runs the tests marked `property` with the `tools/property-tests` pytest plugin and `--hypothesis-seed` set to the seed in the log and job summary. Since 3.61.0. |
 | `all-checks-passed` | always | The context to require. Runs [`actions/all-needs-passed`](#actionsall-needs-passed) on every job above: a failed or cancelled job fails it, and a skipped one passes unless `required-when-changed` says its area changed. Since 3.68.0 (PLAT-392). See [Merging: auto-merge on green](#merging-auto-merge-on-green). |
@@ -173,6 +175,40 @@ either input, because they read the whole tree regardless of which domain moved.
 filtered run still reports the one context a branch ruleset waits on, and no ruleset edit is
 needed to adopt this.
 
+### Sharding a slow group
+
+A domain or the `shared` group whose job sets the PR's critical path can run as several jobs.
+List it in `pytest-shards`:
+
+```yaml
+    with:
+      pytest-shards: '{"integrations": 3, "shared": 2}'
+```
+
+`Discover domains` then plans `Tests (integrations 1/3)` through `Tests (integrations 3/3)`
+with [`tools/pytest-shards`](../../tools/pytest-shards/pytest_shards.py). Each test file goes to
+one shard, heaviest first into the lightest shard, weighed by `pytest-durations-file`. A file
+the durations file does not list weighs the mean of the files it does list, and with no file
+at all every test file weighs the same. A count above the group's file count is capped.
+
+Every test still runs exactly once. Shards 2 to `n` run their own files. Shard 1 runs the
+group root with every other shard's files passed to `--ignore`, so a module pytest collects
+through a custom `python_files` pattern still runs, in shard 1. Coverage data and JUnit
+reports are named per shard (`coverage-integrations-shard-2.data`), and the coverage gate
+combines them like any other shard. Groups not listed keep their `Tests (<group>)` job and
+artifact names, so a caller that does not set the input sees no change, and the required
+context stays `all-checks-passed`.
+
+Sharding splits by file, so one file can never finish faster than its own duration on one
+xdist worker, and with `--dist=loadfile` that is the floor of its shard. Discovery warns when
+a file takes longer than its share, `total / (shards x workers)`, and names the file to split.
+
+**Refreshing the durations.** Each shard records per-file seconds from its JUnit report. The
+`Test durations` job merges them over the committed file, drops files that no longer exist,
+and uploads the result as the `pytest-durations` artifact. Commit it to
+`pytest-durations-file` when the shards drift out of balance; a pull request run that only ran
+some groups still yields a complete file, since unrun groups keep their committed values.
+
 ### Inputs
 
 | Input | Type | Default | Notes |
@@ -186,6 +222,8 @@ needed to adopt this.
 | `security-commands` | string | `""` | Security scans, one per line. Empty skips the job. |
 | `pytest-args` | string | `""` | Appended to every pytest run. **Not for paths.** |
 | `pytest-workers` | string | `auto` | Value for xdist `-n`. Empty omits `-n` for a suite that is not xdist safe. |
+| `pytest-shards` | string | `""` | JSON object of group names (a domain, or `shared`) to shard counts from 1 to 32, such as `{"integrations": 3, "shared": 2}`. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps one job per group. Since 3.116.0 (PLAT-706). |
+| `pytest-durations-file` | string | `.test_durations` | Per-file seconds the shards balance by, relative to `working-directory`. Since 3.116.0 (PLAT-706). |
 | `coverage-source` | string | `app` | Package measured by coverage. |
 | `coverage_min_lines` | string | `""` | Minimum combined line coverage, 0 to 100. At or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
 | `coverage_min_branches` | string | `""` | Minimum combined branch coverage, 0 to 100. Setting it adds `--cov-branch` to every shard. Empty turns the gate off. Since 3.60.0. |

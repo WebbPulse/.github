@@ -236,9 +236,9 @@ def test_coverage_inputs_default_to_off(name: str) -> None:
 def test_python_shards_write_coverage_data_only_when_the_gate_is_on() -> None:
     """Each shard names its data file and adds --cov-branch only under a threshold."""
     jobs = jobs_of("python-ci.yml")
-    for job_id, pytest_step, shard in (
-        ("domain-tests", "Pytest for this domain", "${{ matrix.domain }}"),
-        ("shared-tests", "Pytest for everything outside the domain directories", "shared"),
+    for job_id, pytest_step in (
+        ("domain-tests", "Pytest for this domain"),
+        ("shared-tests", "Pytest for everything outside the domain directories"),
     ):
         entry = step(jobs[job_id], pytest_step)
         environment = entry["env"]
@@ -250,7 +250,7 @@ def test_python_shards_write_coverage_data_only_when_the_gate_is_on() -> None:
         )
         assert "${COV_BRANCH:-}" in str(entry["run"])
         upload = step(jobs[job_id], "Upload the coverage report")
-        assert f"coverage-{shard}.data" in str(upload["with"]["path"])
+        assert "coverage-${{ matrix.label }}.data" in str(upload["with"]["path"])
 
 
 def test_python_coverage_gate_job_is_bounded_and_gated() -> None:
