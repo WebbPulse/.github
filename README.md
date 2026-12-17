@@ -45,6 +45,10 @@ names live here. Every one of those values arrives from the calling repository a
   cooldown on version updates, grouped minor and patch bumps, and every ecosystem that
   keeps a hash or digest pin current. It is documented in
   [`.github/workflows/README.md`](.github/workflows/README.md#dependabot-baseline).
+- **`templates/pyproject.toml`**, **`templates/.npmrc`** and **`templates/pnpm-workspace.yaml`**
+  are the install-time cooldown every repository copies: uv, npm and pnpm refuse a release
+  younger than 7 days, except our own `webbpulse` and `@webbpulse/*`. They are documented in
+  [`.github/workflows/README.md`](.github/workflows/README.md#install-time-cooldowns).
 - **`profile/README.md`** is the organisation profile rendered on the WebbPulse GitHub
   organisation page.
 
