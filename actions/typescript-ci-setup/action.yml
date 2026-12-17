@@ -1,0 +1,182 @@
+name: TypeScript CI setup
+description: >-
+  The install setup every typescript-ci.yml job shares (PLAT-722): corepack for pnpm,
+  Node.js with the package manager cache, the optional CodeArtifact npm login through
+  the resolved read role, and the dependency install under working-directory. Run it
+  after the repository checkout. Composite actions cannot read the secrets or vars
+  contexts, so the caller passes the role and domain owner values in.
+
+inputs:
+  working-directory:
+    description: "Directory holding package.json, relative to the workspace."
+    required: true
+  node-version:
+    description: "Node.js version to set up."
+    required: true
+  package-manager:
+    description: "Package manager to use: npm or pnpm."
+    required: true
+  cache-dependency-path:
+    description: "Lockfile path for the setup-node cache, from the repository root. Empty derives it from working-directory and package-manager."
+    required: false
+    default: ""
+  install-command:
+    description: "Install command. Empty runs npm ci or pnpm install --frozen-lockfile."
+    required: false
+    default: ""
+  codeartifact-domain:
+    description: "CodeArtifact domain to log in to. Empty skips the login."
+    required: false
+    default: ""
+  codeartifact-repository:
+    description: "CodeArtifact repository for the npm login."
+    required: false
+    default: ""
+  codeartifact-namespace:
+    description: "npm scope the login binds, for example @webbpulse."
+    required: false
+    default: ""
+  aws-region:
+    description: "AWS region for the CodeArtifact login. Empty uses us-west-2."
+    required: false
+    default: ""
+  role-to-assume:
+    description: "The caller's role-to-assume secret."
+    required: false
+    default: ""
+  ci-aws-role-arn:
+    description: "The CI_AWS_ROLE_ARN variable."
+    required: false
+    default: ""
+  codeartifact-read-role-arn:
+    description: "The CODEARTIFACT_READ_ROLE_ARN variable."
+    required: false
+    default: ""
+  codeartifact-domain-owner:
+    description: "The caller's codeartifact-domain-owner secret."
+    required: false
+    default: ""
+  codeartifact-domain-owner-variable:
+    description: "The CODEARTIFACT_DOMAIN_OWNER variable."
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Enable corepack for pnpm
+      if: inputs.package-manager == 'pnpm'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: corepack enable
+
+    - name: Set up Node.js
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: ${{ inputs.package-manager }}
+        cache-dependency-path: ${{ inputs.cache-dependency-path != '' && inputs.cache-dependency-path || format('{0}/{1}', inputs.working-directory, inputs.package-manager == 'pnpm' && 'pnpm-lock.yaml' || 'package-lock.json') }}
+
+    - name: Validate the CodeArtifact inputs
+      if: inputs.codeartifact-domain != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+        AWS_REGION_INPUT: ${{ inputs.aws-region }}
+        CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+      run: |
+        set -euo pipefail
+        MISSING=""
+        [ -n "$CODEARTIFACT_REPOSITORY" ] || MISSING="$MISSING codeartifact-repository"
+        [ -n "$AWS_REGION_INPUT" ] || MISSING="$MISSING aws-region"
+        if [ -n "$MISSING" ]; then
+          echo "codeartifact-domain is set, so these inputs are required too:$MISSING"
+          exit 1
+        fi
+        if [ -z "$CODEARTIFACT_NAMESPACE" ]; then
+          echo "::error::codeartifact-namespace is empty. Pass the npm scope to bind, for example @webbpulse. Without it the npm login rewrites the default registry and proxies the whole public npm registry through CodeArtifact."
+          exit 1
+        fi
+        case "$CODEARTIFACT_NAMESPACE" in
+          @*) ;;
+          *)
+            echo "::error::codeartifact-namespace must start with @, got $CODEARTIFACT_NAMESPACE."
+            exit 1
+            ;;
+        esac
+
+    - name: Resolve the CodeArtifact role
+      if: inputs.codeartifact-domain != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        ROLE_TO_ASSUME: ${{ inputs.role-to-assume }}
+        CI_AWS_ROLE_ARN: ${{ inputs.ci-aws-role-arn }}
+        CODEARTIFACT_READ_ROLE_ARN: ${{ inputs.codeartifact-read-role-arn }}
+        DOMAIN_OWNER_SECRET: ${{ inputs.codeartifact-domain-owner }}
+        DOMAIN_OWNER_VARIABLE: ${{ inputs.codeartifact-domain-owner-variable }}
+      run: |
+        set -euo pipefail
+        ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+        if [ -z "$ROLE_ARN" ]; then
+          echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+          exit 1
+        fi
+        OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+        if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+          OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+        fi
+        if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+          echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+          exit 1
+        fi
+        if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+          echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+        else
+          echo "Reading CodeArtifact through this repository's CI role."
+        fi
+        echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+        echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+    - name: Configure AWS credentials for CodeArtifact
+      if: inputs.codeartifact-domain != ''
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+        aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+    - name: Log in to CodeArtifact for npm
+      if: inputs.codeartifact-domain != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+        CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
+        CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+      run: |
+        set -euo pipefail
+        aws codeartifact login \
+          --tool npm \
+          --domain "$CODEARTIFACT_DOMAIN" \
+          --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+          --repository "$CODEARTIFACT_REPOSITORY" \
+          --namespace "$CODEARTIFACT_NAMESPACE"
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        NPM_CONFIG_AUDIT: "false"
+        NPM_CONFIG_FUND: "false"
+        INSTALL_COMMAND: ${{ inputs.install-command }}
+        PACKAGE_MANAGER: ${{ inputs.package-manager }}
+      run: |
+        if [ -n "$INSTALL_COMMAND" ]; then
+          eval "$INSTALL_COMMAND"
+        elif [ "$PACKAGE_MANAGER" = "pnpm" ]; then
+          corepack enable
+          pnpm install --frozen-lockfile
+        else
+          npm ci --no-progress
+        fi

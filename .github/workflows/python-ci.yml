@@ -130,7 +130,8 @@ on:
         default: ""
       tooling-ref:
         description: >-
-          Ref of WebbPulse/.github whose tools/coverage-gate the coverage job installs and
+          Ref of WebbPulse/.github whose actions/python-ci-setup installs the project in
+          every job that installs it, whose tools/coverage-gate the coverage job installs and
           runs, whose tools/property-tests the property test job loads, and whose actions/all-needs-passed gates the all-checks-passed job. Empty, the default, uses the commit this workflow was called at
           (job.workflow_sha), so a caller that pins uses: by SHA runs checker code from
           that same SHA. Set it only to override that commit. On WebbPulse/.github itself
@@ -408,81 +409,44 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the CI tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: "0.13.14"
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-tooling
+          sparse-checkout: |
+            /actions/python-ci-setup/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up uv and install dependencies
+        uses: ./.python-ci-tooling/actions/python-ci-setup
+        with:
+          working-directory: ${{ inputs.working-directory }}
           python-version: ${{ inputs.python-version }}
-          enable-cache: true
-          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
-
-      - name: Resolve the CodeArtifact role
-        if: inputs.codeartifact-domain != ''
-        env:
-          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
-          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
-          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
-          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
-        run: |
-          set -euo pipefail
-          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
-          if [ -z "$ROLE_ARN" ]; then
-            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
-            exit 1
-          fi
-          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
-          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
-          fi
-          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
-            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
-            exit 1
-          fi
-          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
-          else
-            echo "Reading CodeArtifact through this repository's CI role."
-          fi
-          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
-          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
-
-      - name: Configure AWS credentials for CodeArtifact
-        if: inputs.codeartifact-domain != ''
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
-
-      - name: Authenticate the CodeArtifact index for uv
-        if: inputs.codeartifact-domain != ''
-        env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
-        run: |
-          set -euo pipefail
-          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
-          INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
-          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
-
-      - name: Install dependencies
-        env:
-          INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
-
-      - name: Activate the project environment
-        run: |
-          set -euo pipefail
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          install-command: ${{ inputs.install-command }}
+          codeartifact-domain: ${{ inputs.codeartifact-domain }}
+          codeartifact-index: ${{ inputs.codeartifact-index }}
+          aws-region: ${{ inputs.aws-region }}
+          role-to-assume: ${{ secrets.role-to-assume }}
+          ci-aws-role-arn: ${{ vars.CI_AWS_ROLE_ARN }}
+          codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
+          codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
 
       - name: Ruff check
         if: inputs.ruff-target != ''
@@ -530,81 +494,44 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the CI tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: "0.13.14"
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-tooling
+          sparse-checkout: |
+            /actions/python-ci-setup/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up uv and install dependencies
+        uses: ./.python-ci-tooling/actions/python-ci-setup
+        with:
+          working-directory: ${{ inputs.working-directory }}
           python-version: ${{ inputs.python-version }}
-          enable-cache: true
-          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
-
-      - name: Resolve the CodeArtifact role
-        if: inputs.codeartifact-domain != ''
-        env:
-          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
-          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
-          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
-          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
-        run: |
-          set -euo pipefail
-          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
-          if [ -z "$ROLE_ARN" ]; then
-            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
-            exit 1
-          fi
-          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
-          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
-          fi
-          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
-            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
-            exit 1
-          fi
-          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
-          else
-            echo "Reading CodeArtifact through this repository's CI role."
-          fi
-          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
-          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
-
-      - name: Configure AWS credentials for CodeArtifact
-        if: inputs.codeartifact-domain != ''
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
-
-      - name: Authenticate the CodeArtifact index for uv
-        if: inputs.codeartifact-domain != ''
-        env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
-        run: |
-          set -euo pipefail
-          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
-          INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
-          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
-
-      - name: Install dependencies
-        env:
-          INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
-
-      - name: Activate the project environment
-        run: |
-          set -euo pipefail
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          install-command: ${{ inputs.install-command }}
+          codeartifact-domain: ${{ inputs.codeartifact-domain }}
+          codeartifact-index: ${{ inputs.codeartifact-index }}
+          aws-region: ${{ inputs.aws-region }}
+          role-to-assume: ${{ secrets.role-to-assume }}
+          ci-aws-role-arn: ${{ vars.CI_AWS_ROLE_ARN }}
+          codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
+          codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
 
       - name: Type check
         env:
@@ -628,81 +555,44 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the CI tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: "0.13.14"
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-tooling
+          sparse-checkout: |
+            /actions/python-ci-setup/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up uv and install dependencies
+        uses: ./.python-ci-tooling/actions/python-ci-setup
+        with:
+          working-directory: ${{ inputs.working-directory }}
           python-version: ${{ inputs.python-version }}
-          enable-cache: true
-          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
-
-      - name: Resolve the CodeArtifact role
-        if: inputs.codeartifact-domain != ''
-        env:
-          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
-          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
-          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
-          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
-        run: |
-          set -euo pipefail
-          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
-          if [ -z "$ROLE_ARN" ]; then
-            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
-            exit 1
-          fi
-          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
-          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
-          fi
-          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
-            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
-            exit 1
-          fi
-          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
-          else
-            echo "Reading CodeArtifact through this repository's CI role."
-          fi
-          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
-          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
-
-      - name: Configure AWS credentials for CodeArtifact
-        if: inputs.codeartifact-domain != ''
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
-
-      - name: Authenticate the CodeArtifact index for uv
-        if: inputs.codeartifact-domain != ''
-        env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
-        run: |
-          set -euo pipefail
-          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
-          INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
-          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
-
-      - name: Install dependencies
-        env:
-          INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
-
-      - name: Activate the project environment
-        run: |
-          set -euo pipefail
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          install-command: ${{ inputs.install-command }}
+          codeartifact-domain: ${{ inputs.codeartifact-domain }}
+          codeartifact-index: ${{ inputs.codeartifact-index }}
+          aws-region: ${{ inputs.aws-region }}
+          role-to-assume: ${{ secrets.role-to-assume }}
+          ci-aws-role-arn: ${{ vars.CI_AWS_ROLE_ARN }}
+          codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
+          codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
 
       - name: Security scans
         env:
@@ -738,81 +628,51 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the CI tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: "0.13.14"
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-tooling
+          sparse-checkout: |
+            /actions/python-ci-setup/
+            /tools/pytest-shards/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Move the pytest shard tool out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
+
+      - name: Set up uv and install dependencies
+        uses: ./.python-ci-tooling/actions/python-ci-setup
+        with:
+          working-directory: ${{ inputs.working-directory }}
           python-version: ${{ inputs.python-version }}
-          enable-cache: true
-          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
-
-      - name: Resolve the CodeArtifact role
-        if: inputs.codeartifact-domain != ''
-        env:
-          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
-          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
-          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
-          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
-        run: |
-          set -euo pipefail
-          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
-          if [ -z "$ROLE_ARN" ]; then
-            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
-            exit 1
-          fi
-          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
-          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
-          fi
-          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
-            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
-            exit 1
-          fi
-          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
-          else
-            echo "Reading CodeArtifact through this repository's CI role."
-          fi
-          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
-          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
-
-      - name: Configure AWS credentials for CodeArtifact
-        if: inputs.codeartifact-domain != ''
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
-
-      - name: Authenticate the CodeArtifact index for uv
-        if: inputs.codeartifact-domain != ''
-        env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
-        run: |
-          set -euo pipefail
-          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
-          INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
-          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
-
-      - name: Install dependencies
-        env:
-          INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
-
-      - name: Activate the project environment
-        run: |
-          set -euo pipefail
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          install-command: ${{ inputs.install-command }}
+          codeartifact-domain: ${{ inputs.codeartifact-domain }}
+          codeartifact-index: ${{ inputs.codeartifact-index }}
+          aws-region: ${{ inputs.aws-region }}
+          role-to-assume: ${{ secrets.role-to-assume }}
+          ci-aws-role-arn: ${{ vars.CI_AWS_ROLE_ARN }}
+          codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
+          codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
 
       - name: Apply the test environment
         env:
@@ -830,38 +690,6 @@ jobs:
                   handle.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
           print("Applied test environment keys: " + ", ".join(sorted(values)))
           PY
-
-      - name: Resolve the tooling ref
-        if: inputs.pytest-shards != ''
-        id: tooling-ref
-        shell: bash
-        env:
-          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TOOLING_REF" ]; then
-            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
-            exit 1
-          fi
-          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the pytest shard tool
-        if: inputs.pytest-shards != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: WebbPulse/.github
-          ref: ${{ steps.tooling-ref.outputs.ref }}
-          path: .python-ci-shard-tooling
-          sparse-checkout: tools/pytest-shards
-          persist-credentials: false
-
-      - name: Move the pytest shard tool out of the workspace
-        if: inputs.pytest-shards != ''
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
-          rm -rf .python-ci-shard-tooling
 
       - name: Pytest for this domain
         env:
@@ -968,81 +796,51 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the CI tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: "0.13.14"
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-tooling
+          sparse-checkout: |
+            /actions/python-ci-setup/
+            /tools/pytest-shards/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Move the pytest shard tool out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
+
+      - name: Set up uv and install dependencies
+        uses: ./.python-ci-tooling/actions/python-ci-setup
+        with:
+          working-directory: ${{ inputs.working-directory }}
           python-version: ${{ inputs.python-version }}
-          enable-cache: true
-          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
-
-      - name: Resolve the CodeArtifact role
-        if: inputs.codeartifact-domain != ''
-        env:
-          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
-          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
-          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
-          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
-        run: |
-          set -euo pipefail
-          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
-          if [ -z "$ROLE_ARN" ]; then
-            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
-            exit 1
-          fi
-          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
-          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
-          fi
-          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
-            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
-            exit 1
-          fi
-          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
-          else
-            echo "Reading CodeArtifact through this repository's CI role."
-          fi
-          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
-          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
-
-      - name: Configure AWS credentials for CodeArtifact
-        if: inputs.codeartifact-domain != ''
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
-
-      - name: Authenticate the CodeArtifact index for uv
-        if: inputs.codeartifact-domain != ''
-        env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
-        run: |
-          set -euo pipefail
-          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
-          INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
-          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
-
-      - name: Install dependencies
-        env:
-          INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
-
-      - name: Activate the project environment
-        run: |
-          set -euo pipefail
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          install-command: ${{ inputs.install-command }}
+          codeartifact-domain: ${{ inputs.codeartifact-domain }}
+          codeartifact-index: ${{ inputs.codeartifact-index }}
+          aws-region: ${{ inputs.aws-region }}
+          role-to-assume: ${{ secrets.role-to-assume }}
+          ci-aws-role-arn: ${{ vars.CI_AWS_ROLE_ARN }}
+          codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
+          codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
 
       - name: Apply the test environment
         env:
@@ -1060,38 +858,6 @@ jobs:
                   handle.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
           print("Applied test environment keys: " + ", ".join(sorted(values)))
           PY
-
-      - name: Resolve the tooling ref
-        if: inputs.pytest-shards != ''
-        id: tooling-ref
-        shell: bash
-        env:
-          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TOOLING_REF" ]; then
-            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
-            exit 1
-          fi
-          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the pytest shard tool
-        if: inputs.pytest-shards != ''
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: WebbPulse/.github
-          ref: ${{ steps.tooling-ref.outputs.ref }}
-          path: .python-ci-shard-tooling
-          sparse-checkout: tools/pytest-shards
-          persist-credentials: false
-
-      - name: Move the pytest shard tool out of the workspace
-        if: inputs.pytest-shards != ''
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          mv .python-ci-shard-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
-          rm -rf .python-ci-shard-tooling
 
       - name: Pytest for everything outside the domain directories
         env:
@@ -1425,81 +1191,51 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the CI tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: "0.13.14"
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .python-ci-tooling
+          sparse-checkout: |
+            /actions/python-ci-setup/
+            /tools/property-tests/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Move the property test tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          mv .python-ci-tooling/tools/property-tests "$RUNNER_TEMP/property-tests"
+
+      - name: Set up uv and install dependencies
+        uses: ./.python-ci-tooling/actions/python-ci-setup
+        with:
+          working-directory: ${{ inputs.working-directory }}
           python-version: ${{ inputs.python-version }}
-          enable-cache: true
-          cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
-
-      - name: Resolve the CodeArtifact role
-        if: inputs.codeartifact-domain != ''
-        env:
-          ROLE_TO_ASSUME: ${{ secrets.role-to-assume }}
-          CI_AWS_ROLE_ARN: ${{ vars.CI_AWS_ROLE_ARN }}
-          CODEARTIFACT_READ_ROLE_ARN: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          DOMAIN_OWNER_SECRET: ${{ secrets.codeartifact-domain-owner }}
-          DOMAIN_OWNER_VARIABLE: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
-        run: |
-          set -euo pipefail
-          ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
-          if [ -z "$ROLE_ARN" ]; then
-            echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
-            exit 1
-          fi
-          OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
-          if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
-          fi
-          if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
-            echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
-            exit 1
-          fi
-          if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
-            echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
-          else
-            echo "Reading CodeArtifact through this repository's CI role."
-          fi
-          echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
-          echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
-
-      - name: Configure AWS credentials for CodeArtifact
-        if: inputs.codeartifact-domain != ''
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
-          aws-region: ${{ inputs.aws-region || 'us-west-2' }}
-
-      - name: Authenticate the CodeArtifact index for uv
-        if: inputs.codeartifact-domain != ''
-        env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
-        run: |
-          set -euo pipefail
-          INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
-          INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
-          echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
-
-      - name: Install dependencies
-        env:
-          INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
-
-      - name: Activate the project environment
-        run: |
-          set -euo pipefail
-          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+          install-command: ${{ inputs.install-command }}
+          codeartifact-domain: ${{ inputs.codeartifact-domain }}
+          codeartifact-index: ${{ inputs.codeartifact-index }}
+          aws-region: ${{ inputs.aws-region }}
+          role-to-assume: ${{ secrets.role-to-assume }}
+          ci-aws-role-arn: ${{ vars.CI_AWS_ROLE_ARN }}
+          codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
+          codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
+          codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
 
       - name: Apply the test environment
         env:
@@ -1517,35 +1253,6 @@ jobs:
                   handle.write(f"{key}<<{delimiter}\n{value}\n{delimiter}\n")
           print("Applied test environment keys: " + ", ".join(sorted(values)))
           PY
-
-      - name: Resolve the tooling ref
-        id: tooling-ref
-        shell: bash
-        env:
-          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TOOLING_REF" ]; then
-            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
-            exit 1
-          fi
-          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the property test tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: WebbPulse/.github
-          ref: ${{ steps.tooling-ref.outputs.ref }}
-          path: .python-ci-property-tooling
-          sparse-checkout: tools/property-tests
-          persist-credentials: false
-
-      - name: Move the property test tooling out of the workspace
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          mv .python-ci-property-tooling/tools/property-tests "$RUNNER_TEMP/property-tests"
-          rm -rf .python-ci-property-tooling
 
       - name: Resolve the property test settings
         env:

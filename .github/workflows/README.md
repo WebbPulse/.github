@@ -65,6 +65,11 @@ After the install, an **activate** step puts `<working-directory>/.venv/bin` on 
 sets `VIRTUAL_ENV`, so `ruff`, `pyright`, `bandit`, `pip-audit`, `python` and `pytest` resolve
 from the project environment without a `uv run` prefix.
 
+Every job that installs the project runs those steps, uv, the CodeArtifact token, the
+install and the activate step, through one composite action,
+[`actions/python-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup), checked
+out at `tooling-ref`. Since 3.126.0 (PLAT-722).
+
 ### Jobs
 
 | Job | Runs when | Notes |
@@ -228,7 +233,7 @@ some groups still yields a complete file, since unrun groups keep their committe
 | `coverage_min_lines` | string | `""` | Minimum combined line coverage, 0 to 100. At or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
 | `coverage_min_branches` | string | `""` | Minimum combined branch coverage, 0 to 100. Setting it adds `--cov-branch` to every shard. Empty turns the gate off. Since 3.60.0. |
 | `property_tests` / `property_tests_profile` / `property_tests_seed` | boolean / string / string | `false` / `""` / `""` | Runs the Hypothesis property tests (marked `property`; `hypothesis` must be a dev dependency) in a `Property tests` job. Profile `ci` runs 200 examples seeded from the commit, `deep` 5000 seeded from the run id; empty picks `deep` on `schedule` and `ci` otherwise. A seed replays a logged failure. Since 3.61.0. |
-| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`tools/coverage-gate`](../../tools/coverage-gate/coverage_gate.py) the coverage gate runs, with coverage.py installed from its hashed `requirements.txt`, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`); see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`actions/python-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup) installs the project, whose [`tools/coverage-gate`](../../tools/coverage-gate/coverage_gate.py) the coverage gate runs, with coverage.py installed from its hashed `requirements.txt`, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`); see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Ignored on `WebbPulse/.github`, which uses the commit under test. |
 | `required-when-changed` | string | `""` | Passed to [`actions/all-needs-passed`](#a-skipped-job-on-a-changed-area-fails). Lines of `job: area` naming this workflow's jobs (`lint`, `typecheck`, `security`, `domain-tests`, `shared-tests`, `coverage-gate`, `property-tests`); a listed job skipped while its area changed fails `all-checks-passed`. Empty lets every skipped job pass, as before. Since 3.68.0 (PLAT-392). |
 | `changed-areas` | string | `""` | The caller's path-filter outputs as a JSON object, `${{ toJSON(needs.changes.outputs) }}`, that `required-when-changed` reads. Required when `required-when-changed` is set: without it the gate fails. Since 3.68.0 (PLAT-392). |
 | `test-env-json` | string | `{}` | Env vars exported before pytest. Not for secrets: inputs appear in the log. |
@@ -315,7 +320,7 @@ re-locks or floats a package at run time.
 Node setup with the package manager cache, install, lint, format check, typecheck,
 unit tests, and build. An optional CodeArtifact npm login runs before the install.
 A second `playwright` job runs only when `run-playwright` is true, runs the same
-CodeArtifact npm login before its own install, and uploads the report and test results as an artifact named per caller. A final `all-checks-passed` job gates both, and is the context
+CodeArtifact npm login before its own install, and uploads the report and test results as an artifact named per caller. Every job installs through one composite action, [`actions/typescript-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup), checked out at `tooling-ref`; since 3.126.0 (PLAT-722). A final `all-checks-passed` job gates both, and is the context
 a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merge-on-green).
 
 | Input | Type | Default | Notes |
@@ -349,7 +354,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
-| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, whose `tools/test-shards` builds the sharded Vitest and Playwright commands, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`actions/typescript-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup) installs the project in every job, whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, whose `tools/test-shards` builds the sharded Vitest and Playwright commands, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -3195,6 +3200,35 @@ The lookup runs `list-package-versions --sort-by PUBLISHED_TIME --query
 applies `--query` to every page, so once the version list spans two pages a paginated
 call writes one line per page and the step output breaks with `Invalid format`. The step
 fails when the reply is empty, is `None`, or holds more than one line.
+
+---
+
+## `actions/python-ci-setup` and `actions/typescript-ci-setup`
+
+Composite actions holding the install setup that every installing job of `python-ci.yml`
+and `typescript-ci.yml` used to carry a copy of (PLAT-722, since 3.126.0). PLAT-707's shard
+jobs brought typescript-ci to six copies of the same eight steps, and python-ci had six of
+its own; a cooldown, auth or cache change made by hand could reach one job and miss the
+rest.
+
+| Action | Steps |
+| --- | --- |
+| `actions/typescript-ci-setup` | `corepack enable` for pnpm, setup-node with the package manager cache, the CodeArtifact input check, role resolution, AWS credentials and the scoped `aws codeartifact login --tool npm`, then the install (`install-command`, `pnpm install --frozen-lockfile` or `npm ci`). |
+| `actions/python-ci-setup` | setup-uv at the pinned uv version with its cache, role resolution, AWS credentials and the `UV_INDEX_<NAME>_*` token for the CodeArtifact index, `install-command`, then the activate step that puts `.venv/bin` on `PATH`. |
+
+Each job checks the caller's repository out first, then resolves `tooling-ref`, then checks
+out `WebbPulse/.github` at that commit into `.typescript-ci-tooling` or `.python-ci-tooling`
+with a non-cone sparse checkout of the action and only the tools that job needs, moves the
+tools to `$RUNNER_TEMP`, and runs the action from `./.<dir>/actions/<name>`. The action's
+directory stays in the workspace until the job ends, because the post steps of setup-node
+and configure-aws-credentials reload it. It holds one `action.yml` and no code, so lint,
+type check, test and build commands have nothing to pick up.
+
+Composite actions cannot read the `secrets` or `vars` contexts, so the workflow passes
+`role-to-assume`, `codeartifact-domain-owner`, `CI_AWS_ROLE_ARN`,
+`CODEARTIFACT_READ_ROLE_ARN` and `CODEARTIFACT_DOMAIN_OWNER` in as inputs. Their run steps
+set `working-directory` themselves, since a composite step ignores the job's
+`defaults.run`. Job names, check names and the caller's inputs are unchanged.
 
 ---
 

@@ -1,0 +1,137 @@
+name: Python CI setup
+description: >-
+  The install setup every python-ci.yml job that installs the project shares (PLAT-722):
+  uv with its cache, the optional CodeArtifact index token through the resolved read
+  role, the install command, and the activation of working-directory/.venv on PATH. Run
+  it after the repository checkout. Composite actions cannot read the secrets or vars
+  contexts, so the caller passes the role and domain owner values in.
+
+inputs:
+  working-directory:
+    description: "Directory holding pyproject.toml and uv.lock, relative to the workspace."
+    required: true
+  python-version:
+    description: "Python version uv provisions."
+    required: true
+  install-command:
+    description: "Install command, run in working-directory."
+    required: true
+  codeartifact-domain:
+    description: "CodeArtifact domain to authenticate. Empty skips the token."
+    required: false
+    default: ""
+  codeartifact-index:
+    description: "Name of the uv index the token is exported for."
+    required: false
+    default: ""
+  aws-region:
+    description: "AWS region for the CodeArtifact token. Empty uses us-west-2."
+    required: false
+    default: ""
+  role-to-assume:
+    description: "The caller's role-to-assume secret."
+    required: false
+    default: ""
+  ci-aws-role-arn:
+    description: "The CI_AWS_ROLE_ARN variable."
+    required: false
+    default: ""
+  codeartifact-read-role-arn:
+    description: "The CODEARTIFACT_READ_ROLE_ARN variable."
+    required: false
+    default: ""
+  codeartifact-domain-owner:
+    description: "The caller's codeartifact-domain-owner secret."
+    required: false
+    default: ""
+  codeartifact-domain-owner-variable:
+    description: "The CODEARTIFACT_DOMAIN_OWNER variable."
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Set up uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: "0.13.14"
+        python-version: ${{ inputs.python-version }}
+        enable-cache: true
+        cache-dependency-glob: ${{ inputs.working-directory }}/uv.lock
+
+    - name: Resolve the CodeArtifact role
+      if: inputs.codeartifact-domain != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        ROLE_TO_ASSUME: ${{ inputs.role-to-assume }}
+        CI_AWS_ROLE_ARN: ${{ inputs.ci-aws-role-arn }}
+        CODEARTIFACT_READ_ROLE_ARN: ${{ inputs.codeartifact-read-role-arn }}
+        DOMAIN_OWNER_SECRET: ${{ inputs.codeartifact-domain-owner }}
+        DOMAIN_OWNER_VARIABLE: ${{ inputs.codeartifact-domain-owner-variable }}
+      run: |
+        set -euo pipefail
+        ROLE_ARN="${ROLE_TO_ASSUME:-${CI_AWS_ROLE_ARN:-$CODEARTIFACT_READ_ROLE_ARN}}"
+        if [ -z "$ROLE_ARN" ]; then
+          echo "::error::codeartifact-domain is set but no role can read CodeArtifact. Set the org variable CODEARTIFACT_READ_ROLE_ARN, or CI_AWS_ROLE_ARN on this repository."
+          exit 1
+        fi
+        OWNER="${DOMAIN_OWNER_SECRET:-$DOMAIN_OWNER_VARIABLE}"
+        if [ -z "$OWNER" ] && [ -n "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+          OWNER="$(printf '%s' "$CODEARTIFACT_READ_ROLE_ARN" | cut -d: -f5)"
+        fi
+        if ! printf '%s' "$OWNER" | grep -Eq '^[0-9]{12}$'; then
+          echo "::error::No CodeArtifact domain owner account id. Set CODEARTIFACT_DOMAIN_OWNER, or the org variable CODEARTIFACT_READ_ROLE_ARN, whose account owns the domain."
+          exit 1
+        fi
+        if [ "$ROLE_ARN" = "$CODEARTIFACT_READ_ROLE_ARN" ]; then
+          echo "Reading CodeArtifact through the org read role CODEARTIFACT_READ_ROLE_ARN."
+        else
+          echo "Reading CodeArtifact through this repository's CI role."
+        fi
+        echo "CODEARTIFACT_ROLE_ARN=$ROLE_ARN" >> "$GITHUB_ENV"
+        echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
+
+    - name: Configure AWS credentials for CodeArtifact
+      if: inputs.codeartifact-domain != ''
+      uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      with:
+        role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
+        aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+
+    - name: Authenticate the CodeArtifact index for uv
+      if: inputs.codeartifact-domain != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+        CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
+      run: |
+        set -euo pipefail
+        INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
+        INDEX=${INDEX%_}
+        TOKEN=$(aws codeartifact get-authorization-token \
+          --domain "$CODEARTIFACT_DOMAIN" \
+          --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+          --query authorizationToken \
+          --output text)
+        echo "::add-mask::$TOKEN"
+        echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
+        echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
+        echo "Authenticated the $CODEARTIFACT_INDEX index."
+
+    - name: Install dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        INSTALL_COMMAND: ${{ inputs.install-command }}
+      run: eval "$INSTALL_COMMAND"
+
+    - name: Activate the project environment
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+        echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"

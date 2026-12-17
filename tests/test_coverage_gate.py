@@ -281,15 +281,20 @@ def test_typescript_gate_runs_after_the_unit_tests_only_when_set() -> None:
     assert "inputs.coverage_min_lines != '' || inputs.coverage_min_branches != ''" in condition
 
 
-def test_typescript_tooling_checkout_fetches_the_gate_only_when_a_check_needs_it() -> None:
-    """One tooling checkout serves madge and the gate, and madge installs only for its check."""
+def test_typescript_tooling_checkout_fetches_the_gate_with_the_setup_action() -> None:
+    """One tooling checkout serves the setup action, madge and the gate, and madge installs only for its check."""
     job = jobs_of("typescript-ci.yml")["typescript-ci"]
-    checkout = step(job, "Check out the check tooling")
-    condition = str(checkout["if"])
-    assert "inputs.circular-imports-path != ''" in condition
-    assert "inputs.coverage_min_lines != '' || inputs.coverage_min_branches != ''" in condition
-    assert str(checkout["with"]["sparse-checkout"]).split() == ["tools/madge", "tools/coverage-gate"]
-    assert step(job, "Move the check tooling out of the workspace")["if"] == checkout["if"]
+    checkout = step(job, "Check out the CI tooling")
+    assert "if" not in checkout
+    assert str(checkout["with"]["sparse-checkout"]).split() == [
+        "/actions/typescript-ci-setup/",
+        "/tools/madge/",
+        "/tools/coverage-gate/",
+    ]
+    assert checkout["with"]["sparse-checkout-cone-mode"] is False
+    move = step(job, "Move the check tooling out of the workspace")
+    assert "if" not in move
+    assert 'mv .typescript-ci-tooling/tools/coverage-gate "$RUNNER_TEMP/coverage-gate"' in str(move["run"])
     install = step(job, "Install madge from its lockfile")
     assert install["if"] == "inputs.circular-imports-path != ''"
 
