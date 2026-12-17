@@ -294,7 +294,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `circular-imports-path` | string | `""` | Path under `working-directory`, for example `src/`, checked with `madge --circular --extensions ts,tsx`. madge 8.0.0 and its whole dependency tree are installed with `npm ci` from the hashed lockfile in [`tools/madge`](../../tools/madge/package-lock.json) of this repository at `tooling-ref`, outside the caller's tree. Empty skips the check. |
 | `bundle-budget-config` | string | `bundle-budget.json` | Bundle budget file under `working-directory`. When it exists, a step after the build runs `webbpulse-bundle-budget --config <file> --dist <bundle-budget-dist> --summary` from `@webbpulse/bundle-budget` (PLAT-604), found in `node_modules/.bin` of `working-directory` or any parent up to the workspace root. No file skips the step, so no existing caller changes. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
 | `bundle-budget-dist` | string | `dist` | Build output under `working-directory` holding the plugin's `.bundle-budget/manifest.json`. Since 3.98.0. |
-| `enforce-bundle-budget` | boolean | `false` | True fails the job on a breach (CLI exit 1). False reports it as a warning. Exit 2, a broken budget file or a missing manifest, and a missing CLI always fail. Since 3.98.0. |
+| `enforce-bundle-budget` | boolean | `false` | Deprecated since 3.103.0 (PLAT-623): accepted, has no effect, and prints a notice. A bundle breach (CLI exit 1) is always a warning. Exit 2, a broken budget file or a missing manifest, and a missing CLI always fail. Since 3.98.0. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
@@ -315,35 +315,113 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 ### Frontend budgets
 
 Two performance gates come with the shared CI, each off until a repository adds its budget
-file and warn-only until it sets the matching `enforce-` input (PLAT-606, STUP-1009).
+file (PLAT-606, STUP-1009). Since 3.103.0 (PLAT-623) they fail only on what users
+experience: the median time until a page is ready, its LCP, and its INP where it can be
+measured. Request count, waterfall depth and bundle bytes are proxies: they are reported in
+the job summary next to their ceilings and never fail a check.
 
-**Bundle size** (`typescript-ci.yml`). The caller adds `@webbpulse/bundle-budget` as a
-devDependency, `bundleBudgetPlugin()` to its Vite config, and `bundle-budget.json` next to
-`package.json`. The file's schema belongs to the package: `initial` (the entry chunk and its
-static imports, brotli), `perChunk`, `total` and optional per-route globs, with byte strings
-such as `"180 kB"`. The CLI writes its table to the job summary and exits 0 within budget,
-1 on a breach and 2 on a bad config or missing manifest.
+**Bundle size** (`typescript-ci.yml`), report-only. The caller adds `@webbpulse/bundle-budget`
+as a devDependency, `bundleBudgetPlugin()` to its Vite config, and `bundle-budget.json` next
+to `package.json`. The file's schema belongs to the package: `initial` (the entry chunk and
+its static imports, brotli), `perChunk`, `total` and optional per-route globs, with byte
+strings such as `"180 kB"`. The CLI writes bytes against budget to the job summary. Its exit
+1, a breach, is a warning and never fails the job. Exit 2, a bad config or missing manifest,
+and a budget file without the CLI installed still fail. `enforce-bundle-budget` is
+deprecated: it is accepted, has no effect, and prints a notice when set.
 
 **Page load** (`e2e.yml` and `e2e-local.yml`). The caller adds `page-budget.json` to the e2e
 `working-directory`:
 
 ```json
-{"pages": {"home": {"max_requests": 32, "max_depth": 7}, "board": {"max_requests": 31, "max_depth": 5}}}
+{
+  "runs": 5,
+  "pages": {
+    "home": {"max_ready_ms": 2500, "max_lcp_ms": 3000, "max_requests": 32, "max_depth": 7},
+    "board": {"max_ready_ms": 3500, "max_lcp_ms": 4000, "max_inp_ms": 200}
+  }
+}
 ```
 
-Both ceilings are required positive integers, from the page's staging baseline (about +15
-percent on requests, +1 on depth). When the file exists the workflow exports
-`PERF_RESULTS_PATH` (kept if the caller already sets it) before the suite. The suite's page
-budget test appends one JSON line per navigation there, with at least `page`,
-`request_count` and `waterfall_depth`, as Standupless #1135 and `webbpulse.e2e.page_budget`
-(PLAT-595) do. After the suite, even a failed one, the workflow holds each page's worst
-reading to its ceilings and writes a table to the job summary. A budgeted page with no
-reading counts as a problem, so deleting its test cannot pass an enforced gate; a measured
-page with no budget is listed only. With `enforce-page-budget: true` a problem fails the
-job and so the `e2e` check; otherwise it is a warning. A malformed budget or results line
-always fails. Timings are never gated. In `e2e-local.yml` the gate's failure counts as a
-suite failure, so it blocks only with `fail-on-suite-failure: true`; local latency shifts
-depth, so most products enforce on `e2e.yml` only.
+| Key | Gated | Meaning |
+|---|---|---|
+| `runs` | - | How many times the suite measures each page. Optional positive integer, default 5. Exported to the suite as `PERF_RUNS`. |
+| `max_ready_ms` | yes | Ceiling on the median time until the page is ready, in milliseconds. |
+| `max_lcp_ms` | yes | Ceiling on the median largest contentful paint, in milliseconds. |
+| `max_inp_ms` | yes | Ceiling on the median interaction to next paint, in milliseconds. Optional. |
+| `max_requests` | no | Request count ceiling, shown next to the median and never enforced. |
+| `max_depth` | no | Waterfall depth ceiling, shown next to the median and never enforced. |
+
+Every threshold is an optional positive integer, set from the page's staging baseline under
+the throttle profile below. Each product sets its own. Keys the gate does not read are
+ignored. A `runs` that is not a positive integer, a threshold that is not, or a page that is
+not an object fails the step even while warn-only.
+
+When the file exists the workflow exports `PERF_RESULTS_PATH` (kept if the caller already
+sets it) and `PERF_RUNS` before the suite. The suite helper, `webbpulse.e2e.page_budget` in
+webbpulse-python (PLAT-595, PLAT-624), measures each page `runs` times and appends one JSON
+line per page per run:
+
+```json
+{"page": "home", "run": 1, "ready_ms": 1834.5, "lcp_ms": 1910.2, "inp_ms": null, "request_count": 28, "waterfall_depth": 6, "network": "slow4g"}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `page` | string | The page's name, matching a key of `pages`. Required. |
+| `run` | integer | The run's number, from 1. |
+| `ready_ms` | number or null | Milliseconds until the page was ready. |
+| `lcp_ms` | number or null | Largest contentful paint in milliseconds; null when the page had no LCP sample. |
+| `inp_ms` | number or null | Interaction to next paint in milliseconds; null when not measured, which is every run today. |
+| `request_count` | integer | Requests the page made. Required. |
+| `waterfall_depth` | integer | Longest chain of dependent requests. Required. |
+| `network` | string | The throttle profile, `slow4g` or `none`. Shown in the summary. |
+
+Other fields the helper adds (`browser`, `duplicates`, `fan_outs`, `last_api_response_ms`,
+`critical_path`, `server_wait_ms`, `critical_wait_ms` and caller extras) are ignored. A line
+that is not JSON, has no page, or has a mistyped field fails the step even while warn-only.
+
+After the suite, even a failed one, the gate takes the median of each metric per page over
+every run, leaving out null samples, and writes one table row per page to the job summary:
+runs, network, then `median / threshold` for ready, LCP, INP, requests and depth, and a
+result. A page fails the gate when:
+
+- a timing median is over its threshold;
+- the page has a timing threshold and was not measured at all, so deleting its test cannot
+  pass the gate;
+- the page has a timing threshold and was measured in fewer than `runs` runs.
+
+A timing threshold whose metric was null in every run is reported as not measured and does
+not fail. A page with only count ceilings is report-only, and a measured page with no budget
+is listed only. Counts over their ceilings print a notice and never fail. With
+`enforce-page-budget: true` a failing page fails the job and so the `e2e` check; otherwise it
+is a warning. Enforcing timing on results measured with `network: none` prints a warning,
+because an unthrottled run measures the runner rather than a user. In `e2e-local.yml` the
+gate's failure counts as a suite failure, so it blocks only with `fail-on-suite-failure:
+true`; most products enforce on `e2e.yml` only.
+
+**Throttle profile.** The helper applies it, not this workflow, and `slow4g` is the default
+for `E2E_PERF_NETWORK`. The only other accepted value is `none`.
+
+| Profile | Latency | Download | Upload | CPU |
+|---|---|---|---|---|
+| `slow4g` | 150 ms | 1638.4 kbps (1.6 Mbps) | 750 kbps | 4x slowdown |
+| `none` | unthrottled | unthrottled | unthrottled | unthrottled |
+
+Throughputs convert to bytes per second as kbps × 1024 / 8 for the Chrome DevTools
+Protocol; the CPU slowdown is applied through CDP as well. The helper itself never fails on a
+measurement; this gate is the only enforcer.
+
+**Migrating from 3.98.0.** A count-only `page-budget.json` keeps working unchanged and becomes
+report-only: its ceilings show in the summary and never fail, even with
+`enforce-page-budget: true`. To gate again:
+
+1. Bump the webbpulse-python helper to the release that writes the format above (PLAT-624).
+2. Run the suite on staging under `slow4g` and read each page's medians from the job summary.
+3. Add `max_ready_ms` and `max_lcp_ms` (and `max_inp_ms` once INP is measured) a margin
+   above those medians, and set `runs` if 5 is not right for the suite's runtime.
+4. Keep `max_requests` and `max_depth` if their numbers are useful to read; they no longer
+   gate.
+5. Drop `enforce-bundle-budget` from the `typescript-ci.yml` call; it does nothing.
 
 ### Scope the npm login
 
@@ -1742,8 +1820,8 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `python-version` | string | `3.13` | |
 | `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
 | `browser` | string | `chromium` | Playwright browser the suite drives. |
-| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
-| `enforce-page-budget` | boolean | `false` | True fails on a page over a ceiling or a budgeted page left unmeasured. False warns. Since 3.98.0. |
+| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`: timing thresholds, report-only counts and `runs`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
+| `enforce-page-budget` | boolean | `false` | True fails on a page whose median ready, LCP or INP time is over its threshold, or a timed page left unmeasured or short of `runs`. Request and depth counts never fail. False warns. Since 3.98.0; timing only since 3.103.0 (PLAT-623). |
 | `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `timeout-minutes` | number | `90` | Minutes the suite job may run before GitHub cancels it, so a hung run never blocks the next one queued in the concurrency group. |
 | `headless` | boolean | `true` | Run the browser headless. |
@@ -2279,8 +2357,8 @@ commit nobody is looking at.
 | `floci-port` | number | `4566` | Host port on 127.0.0.1. `FLOCI_BASE_URL` is set to match, so presigned URLs point at it. |
 | `floci-services` | string | `{}` | JSON object of `FLOCI_SERVICES_*` variables passed to the container, for example `{"FLOCI_SERVICES_SQS_ENABLED": "false"}`. Other keys are refused. |
 | `browser` | string | `chromium` | |
-| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
-| `enforce-page-budget` | boolean | `false` | True fails on a page over a ceiling or a budgeted page left unmeasured. False warns. Since 3.98.0. |
+| `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`: timing thresholds, report-only counts and `runs`. No file skips the check. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
+| `enforce-page-budget` | boolean | `false` | True fails on a page whose median ready, LCP or INP time is over its threshold, or a timed page left unmeasured or short of `runs`. Request and depth counts never fail. False warns. Since 3.98.0; timing only since 3.103.0 (PLAT-623). |
 | `browser-channel` | string | `""` | Playwright channel the suite launches, exported as `E2E_BROWSER_CHANNEL` for the `webbpulse.e2e` browser fixture (webbpulse-python 0.161.0, PLAT-575). `chromium` is Chrome for Testing, the full Chromium build; `chrome`, `msedge` and the other branded channels are installed with `playwright install --with-deps <channel>` after the browser itself. A channel needs `browser: chromium`, or the install step fails. Empty runs Playwright's default build, as before. Since 3.96.0 (PLAT-606). |
 | `headless` | boolean | `true` | |
 | `read-only` | boolean | `false` | True sets `E2E_READ_ONLY=true`, so the plugin skips every signed-in and mutating test and needs no `E2E_USER_EMAIL` or `E2E_USER_PASSWORD`. For products with no sign-in. Since 3.44.0. |

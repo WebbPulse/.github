@@ -19,7 +19,14 @@ E2E_WORKFLOWS = ("e2e.yml", "e2e-local.yml")
 BUNDLE_STEP = "Check the bundle budget"
 PAGE_SETUP_STEP = "Resolve the page-load budget"
 PAGE_GATE_STEP = "Check the page-load budget"
-BUDGET = {"pages": {"home": {"max_requests": 10, "max_depth": 3}, "board": {"max_requests": 20, "max_depth": 4}}}
+BUDGET = {
+    "runs": 3,
+    "pages": {
+        "home": {"max_ready_ms": 1500, "max_lcp_ms": 2500, "max_requests": 10, "max_depth": 3},
+        "board": {"max_ready_ms": 2000, "max_lcp_ms": 3000, "max_inp_ms": 200},
+    },
+}
+LEGACY_BUDGET = {"pages": {"home": {"max_requests": 10, "max_depth": 3}, "board": {"max_requests": 20, "max_depth": 4}}}
 
 
 @dataclass(frozen=True)
@@ -194,6 +201,7 @@ def test_bundle_budget_inputs_default_to_off_and_warn_only() -> None:
     assert declared["bundle-budget-dist"]["default"] == "dist"
     assert declared["enforce-bundle-budget"]["type"] == "boolean"
     assert declared["enforce-bundle-budget"]["default"] is False
+    assert "Deprecated" in str(declared["enforce-bundle-budget"]["description"])
 
 
 def test_bundle_budget_runs_after_the_build_only_when_there_is_one() -> None:
@@ -207,7 +215,7 @@ def test_bundle_budget_runs_after_the_build_only_when_there_is_one() -> None:
 
 def test_no_bundle_budget_file_skips_the_check(tmp_path: Path) -> None:
     """Without bundle-budget.json the CLI is never called, even when it is installed."""
-    outcome, calls = run_bundle(tmp_path, exit_code=1, enforce=True, with_config=False)
+    outcome, calls = run_bundle(tmp_path, exit_code=1, enforce=False, with_config=False)
     assert outcome.returncode == 0, outcome.output
     assert calls == []
     assert "skipped" in outcome.output
@@ -221,18 +229,21 @@ def test_a_bundle_within_budget_passes(tmp_path: Path, enforce: bool) -> None:
     assert calls == ["--config bundle-budget.json --dist dist --summary"]
 
 
-def test_a_bundle_breach_warns_by_default(tmp_path: Path) -> None:
-    """Warn-only is the default, so a breach is a warning and the job stays green."""
-    outcome, _ = run_bundle(tmp_path, exit_code=1, enforce=False)
+@pytest.mark.parametrize("enforce", [False, True])
+def test_a_bundle_breach_is_reported_and_never_fails(tmp_path: Path, enforce: bool) -> None:
+    """Bundle bytes are a proxy, so a breach is a warning even with enforce-bundle-budget."""
+    outcome, _ = run_bundle(tmp_path, exit_code=1, enforce=enforce)
     assert outcome.returncode == 0, outcome.output
     assert "::warning::The bundle is over its budget" in outcome.output
+    assert "::error::" not in outcome.output
 
 
-def test_a_bundle_breach_fails_when_enforced(tmp_path: Path) -> None:
-    """With enforce-bundle-budget a breach fails the job."""
-    outcome, _ = run_bundle(tmp_path, exit_code=1, enforce=True)
-    assert outcome.returncode == 1
-    assert "::error::The bundle is over its budget" in outcome.output
+def test_enforce_bundle_budget_emits_a_deprecation_notice(tmp_path: Path) -> None:
+    """The input is still accepted, but says it has no effect."""
+    outcome, _ = run_bundle(tmp_path, exit_code=0, enforce=True)
+    assert "::notice::enforce-bundle-budget is deprecated and has no effect." in outcome.output
+    quiet, _ = run_bundle(tmp_path / "quiet", exit_code=0, enforce=False)
+    assert "deprecated" not in quiet.output
 
 
 @pytest.mark.parametrize("enforce", [False, True])
@@ -278,7 +289,7 @@ def run_page_gate(
         The finished step.
     """
     workdir = tmp_path / "backend"
-    workdir.mkdir()
+    workdir.mkdir(parents=True)
     (workdir / "page-budget.json").write_text(json.dumps(budget), encoding="utf-8")
     results_path = tmp_path / "results.jsonl"
     if results is not None:
@@ -294,8 +305,63 @@ def run_page_gate(
     )
 
 
-def report(page: str, requests: int, depth: int) -> dict[str, object]:
-    """Build one suite measurement in the shape Standupless #1135 appends.
+def report(
+    page: str,
+    run: int,
+    ready: float | None = 1000,
+    lcp: float | None = 1200,
+    inp: float | None = None,
+    *,
+    requests: int = 5,
+    depth: int = 2,
+) -> dict[str, object]:
+    """Build one suite measurement in the shape webbpulse.e2e.page_budget (PLAT-624) appends.
+
+    Args:
+        page: The page's name.
+        run: The run's number.
+        ready: Milliseconds until the page was ready, or None to leave it out.
+        lcp: The largest contentful paint in milliseconds, or None to leave it out.
+        inp: The interaction to next paint in milliseconds, or None when not measured.
+        requests: The request count.
+        depth: The waterfall depth.
+
+    Returns:
+        The report line.
+    """
+    line: dict[str, object] = {
+        "page": page,
+        "run": run,
+        "inp_ms": inp,
+        "request_count": requests,
+        "waterfall_depth": depth,
+        "network": "slow4g",
+    }
+    if ready is not None:
+        line["ready_ms"] = ready
+    if lcp is not None:
+        line["lcp_ms"] = lcp
+    return line
+
+
+def runs(page: str, ready: list[float], lcp: float = 1200, inp: float | None = 100, **counts: int) -> list[dict[str, object]]:
+    """Build one report per run of a page.
+
+    Args:
+        page: The page's name.
+        ready: The ready time of each run.
+        lcp: The LCP of every run.
+        inp: The INP of every run.
+        **counts: requests and depth for every run.
+
+    Returns:
+        The report lines, one per run.
+    """
+    return [report(page, number, value, lcp, inp, **counts) for number, value in enumerate(ready, start=1)]
+
+
+def legacy_report(page: str, requests: int, depth: int) -> dict[str, object]:
+    """Build one measurement in the count-only shape Standupless #1135 appends.
 
     Args:
         page: The page's name.
@@ -319,8 +385,9 @@ def test_page_budget_inputs_default_to_off_and_warn_only(name: str) -> None:
 
 def test_both_e2e_workflows_run_the_same_page_budget_gate() -> None:
     """The gate is copied into both workflows, so the copies must not drift."""
-    scripts = {name: find_step(name, PAGE_GATE_STEP)["run"] for name in E2E_WORKFLOWS}
-    assert scripts["e2e.yml"] == scripts["e2e-local.yml"]
+    for step_name in (PAGE_SETUP_STEP, PAGE_GATE_STEP):
+        scripts = {name: find_step(name, step_name)["run"] for name in E2E_WORKFLOWS}
+        assert scripts["e2e.yml"] == scripts["e2e-local.yml"]
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
@@ -336,15 +403,18 @@ def test_no_page_budget_file_skips_the_check(tmp_path: Path, name: str) -> None:
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
-def test_a_page_budget_file_exports_the_results_path(tmp_path: Path, name: str) -> None:
-    """With a budget file the suite is told where to append its measurements."""
+@pytest.mark.parametrize(("budget", "expected_runs"), [(BUDGET, 3), (LEGACY_BUDGET, 5), ({"runs": "x"}, 5)])
+def test_a_page_budget_file_exports_the_results_path_and_runs(tmp_path: Path, name: str, budget: object, expected_runs: int) -> None:
+    """With a budget file the suite is told where to append and how many runs to make, 5 by default."""
     workdir = tmp_path / "backend"
     workdir.mkdir()
-    (workdir / "page-budget.json").write_text(json.dumps(BUDGET), encoding="utf-8")
+    (workdir / "page-budget.json").write_text(json.dumps(budget), encoding="utf-8")
     outcome = run_step(name, PAGE_SETUP_STEP, workdir, tmp_path, PAGE_BUDGET_CONFIG="page-budget.json")
     assert outcome.returncode == 0, outcome.output
     assert outcome.github_output == "enabled=true\n"
-    assert outcome.github_env == f"PERF_RESULTS_PATH={tmp_path / 'runner-temp' / 'page-budget-results.jsonl'}\n"
+    assert outcome.github_env == (
+        f"PERF_RESULTS_PATH={tmp_path / 'runner-temp' / 'page-budget-results.jsonl'}\nPERF_RUNS={expected_runs}\n"
+    )
 
 
 def test_a_caller_results_path_is_kept(tmp_path: Path) -> None:
@@ -355,49 +425,139 @@ def test_a_caller_results_path_is_kept(tmp_path: Path) -> None:
     outcome = run_step(
         "e2e.yml", PAGE_SETUP_STEP, workdir, tmp_path, PAGE_BUDGET_CONFIG="page-budget.json", PERF_RESULTS_PATH="/x/perf.jsonl"
     )
-    assert outcome.github_env == "PERF_RESULTS_PATH=/x/perf.jsonl\n"
+    assert outcome.github_env.startswith("PERF_RESULTS_PATH=/x/perf.jsonl\n")
+
+
+def passing_results() -> list[dict[str, object]]:
+    """Build three runs of both budgeted pages, all within their timing thresholds.
+
+    Returns:
+        The report lines.
+    """
+    return runs("home", [1400, 900, 1500], requests=10, depth=3) + runs("board", [1800, 1900, 1700])
 
 
 @pytest.mark.parametrize("name", E2E_WORKFLOWS)
 @pytest.mark.parametrize("enforce", [False, True])
-def test_pages_within_budget_pass(tmp_path: Path, name: str, enforce: bool) -> None:
-    """Pages at or under their ceilings pass and land in the job summary."""
-    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=[report("home", 10, 3), report("board", 5, 1)], enforce=enforce)
+def test_pages_within_their_timing_thresholds_pass(tmp_path: Path, name: str, enforce: bool) -> None:
+    """Medians at or under their thresholds pass and land in the job summary with the counts."""
+    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=passing_results(), enforce=enforce)
     assert outcome.returncode == 0, outcome.output
     assert "::warning::" not in outcome.output
-    assert "| home | 10 | 10 | 3 | 3 | within |" in outcome.summary
+    assert "| home | 3 | slow4g | 1400 / 1500 | 1200 / 2500 | 100 / - | 10 / 10 | 3 / 3 | within |" in outcome.summary
+    assert "| board | 3 | slow4g | 1800 / 2000 | 1200 / 3000 | 100 / 200 | 5 / - | 2 / - | within |" in outcome.summary
+    assert "Medians of 3 runs" in outcome.summary
 
 
-@pytest.mark.parametrize("name", E2E_WORKFLOWS)
-def test_a_page_breach_warns_by_default(tmp_path: Path, name: str) -> None:
-    """Warn-only is the default, so a breach is a warning and the step passes."""
-    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=[report("home", 11, 3), report("board", 5, 1)], enforce=False)
-    assert outcome.returncode == 0, outcome.output
-    assert "::warning::Page-load budget: home request count 11 is over its ceiling of 10." in outcome.output
-    assert "| home | 11 | 10 | 3 | 3 | over |" in outcome.summary
-
-
-@pytest.mark.parametrize("name", E2E_WORKFLOWS)
-def test_a_page_breach_fails_when_enforced(tmp_path: Path, name: str) -> None:
-    """With enforce-page-budget a deeper waterfall fails the step."""
-    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=[report("home", 9, 3), report("board", 5, 5)], enforce=True)
-    assert outcome.returncode == 1
-    assert "::error::Page-load budget: board waterfall depth 5 is over its ceiling of 4." in outcome.output
-
-
-def test_the_worst_reading_of_a_page_is_gated(tmp_path: Path) -> None:
-    """A page measured under several network profiles is held to its worst reading."""
-    results = [report("home", 4, 1), report("home", 12, 2), report("home", 6, 1), report("board", 5, 1)]
+def test_the_median_not_the_worst_run_is_gated(tmp_path: Path) -> None:
+    """One slow outlier run does not fail a page whose median is within its threshold."""
+    results = runs("home", [900, 9000, 1000, 1100, 950]) + runs("board", [1000, 1000, 1000])
     outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "| home | 5 | slow4g | 1000 / 1500 |" in outcome.summary
+
+
+def test_an_even_number_of_runs_averages_the_middle_two(tmp_path: Path) -> None:
+    """The median of an even run count is the mean of its middle readings."""
+    results = runs("home", [1000, 1601, 1600, 1000]) + runs("board", [1000, 1000, 1000])
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "| home | 4 | slow4g | 1300 / 1500 |" in outcome.summary
+
+
+@pytest.mark.parametrize("name", E2E_WORKFLOWS)
+def test_a_timing_breach_warns_by_default(tmp_path: Path, name: str) -> None:
+    """Warn-only is the default, so a slow median is a warning and the step passes."""
+    results = runs("home", [1600, 1700, 1400]) + runs("board", [1000, 1000, 1000])
+    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=results, enforce=False)
+    assert outcome.returncode == 0, outcome.output
+    assert "::warning::Page-load budget: home median ready 1600 ms is over its threshold of 1500 ms." in outcome.output
+    assert "| home | 3 | slow4g | 1600 / 1500 |" in outcome.summary
+    assert outcome.summary.rstrip().endswith("| within |")
+
+
+@pytest.mark.parametrize("name", E2E_WORKFLOWS)
+@pytest.mark.parametrize(
+    ("results", "message"),
+    [
+        (runs("home", [1000] * 3, lcp=2600) + runs("board", [1000] * 3), "home median LCP 2600 ms is over its threshold of 2500 ms"),
+        (runs("home", [1000] * 3) + runs("board", [1000] * 3, inp=250), "board median INP 250 ms is over its threshold of 200 ms"),
+    ],
+)
+def test_a_timing_breach_fails_when_enforced(tmp_path: Path, name: str, results: list[dict[str, object]], message: str) -> None:
+    """With enforce-page-budget a slow LCP or INP median fails the step."""
+    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=results, enforce=True)
     assert outcome.returncode == 1
-    assert "home request count 12" in outcome.output
+    assert f"::error::Page-load budget: {message}." in outcome.output
 
 
-def test_an_unmeasured_budgeted_page_fails_when_enforced(tmp_path: Path) -> None:
+@pytest.mark.parametrize("budget", [BUDGET, LEGACY_BUDGET])
+def test_counts_over_their_ceilings_never_fail(tmp_path: Path, budget: dict[str, object]) -> None:
+    """Request count and waterfall depth are proxies, reported next to the medians and never enforced."""
+    results = runs("home", [1000] * 3, requests=99, depth=9) + runs("board", [1000] * 3, requests=99, depth=9)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=budget, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "::error::" not in outcome.output
+    assert "::warning::" not in outcome.output
+    assert "::notice::Page-load budget (not enforced): home median request count 99 is over its reported ceiling of 10." in outcome.output
+    assert "99 / 10 | 9 / 3 |" in outcome.summary
+
+
+def test_a_legacy_count_only_budget_is_report_only(tmp_path: Path) -> None:
+    """A v3.98.0 count-only budget with count-only results still runs, and only reports."""
+    results = [legacy_report("home", 40, 8), legacy_report("home", 12, 2), legacy_report("board", 5, 1)]
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=LEGACY_BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "| home | 2 | none | - / - | - / - | - / - | 26 / 10 | 5 / 3 | report only |" in outcome.summary
+
+
+def test_a_legacy_budget_with_no_results_is_report_only(tmp_path: Path) -> None:
+    """An unmeasured page with only count ceilings is listed, never a problem."""
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=LEGACY_BUDGET, results=None, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "| home | 0 | - | - / - | - / - | - / - | - / 10 | - / 3 | not measured |" in outcome.summary
+
+
+def test_an_unmeasured_timed_page_fails_when_enforced(tmp_path: Path) -> None:
     """Deleting a page's test must not quietly pass an enforced gate."""
-    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=[report("home", 1, 1)], enforce=True)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=runs("home", [1000] * 3), enforce=True)
     assert outcome.returncode == 1
     assert "::error::Page-load budget: board was not measured." in outcome.output
+
+
+def test_a_timing_never_measured_is_reported_and_does_not_fail(tmp_path: Path) -> None:
+    """INP is null in every run today, so a gated INP threshold is reported as not measured."""
+    results = runs("home", [1000] * 3) + runs("board", [1000] * 3, inp=None)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "::notice::Page-load budget (not enforced): board INP was not measured in any run" in outcome.output
+    assert "| board | 3 | slow4g | 1000 / 2000 | 1200 / 3000 | - / 200 | 5 / - | 2 / - | within, INP not measured |" in outcome.summary
+
+
+def test_a_page_with_no_timing_samples_is_not_measured(tmp_path: Path) -> None:
+    """A page whose every gated timing is null is reported as not measured and does not fail."""
+    budget = {"runs": 3, "pages": {"home": {"max_lcp_ms": 2500}}}
+    results = [report("home", number, 1000, None) for number in (1, 2, 3)]
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=budget, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert outcome.summary.rstrip().endswith("| not measured |")
+
+
+def test_null_samples_are_left_out_of_the_median(tmp_path: Path) -> None:
+    """A run with no LCP sample does not count towards the LCP median."""
+    budget = {"runs": 3, "pages": {"home": {"max_lcp_ms": 2500}}}
+    results = [report("home", 1, 1000, 2000), report("home", 2, 1000, None), report("home", 3, 1000, 2600)]
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=budget, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "| home | 3 | slow4g | 1000 / - | 2300 / 2500 |" in outcome.summary
+
+
+def test_fewer_runs_than_configured_fails_when_enforced(tmp_path: Path) -> None:
+    """A median over fewer runs than the budget asks for is too noisy to pass."""
+    results = runs("home", [1000, 1000]) + runs("board", [1000] * 3)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 1
+    assert "::error::Page-load budget: home was measured in 2 of 3 runs." in outcome.output
 
 
 def test_no_results_file_warns_when_not_enforced(tmp_path: Path) -> None:
@@ -408,11 +568,11 @@ def test_no_results_file_warns_when_not_enforced(tmp_path: Path) -> None:
 
 
 def test_an_unbudgeted_page_is_listed_but_not_gated(tmp_path: Path) -> None:
-    """A measured page with no ceiling shows in the summary without failing."""
-    results = [report("home", 1, 1), report("board", 1, 1), report("triage", 99, 9)]
+    """A measured page with no budget shows in the summary without failing."""
+    results = passing_results() + runs("triage", [9000] * 3, requests=99, depth=9)
     outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
     assert outcome.returncode == 0, outcome.output
-    assert "| triage | 99 | - | 9 | - | no budget |" in outcome.summary
+    assert "| triage | 3 | slow4g | 9000 / - | 1200 / - | 100 / - | 99 / - | 9 / - | no budget |" in outcome.summary
 
 
 @pytest.mark.parametrize(
@@ -420,25 +580,71 @@ def test_an_unbudgeted_page_is_listed_but_not_gated(tmp_path: Path) -> None:
     [
         [],
         {"pages": {}},
-        {"pages": {"home": {"max_requests": 10}}},
+        {"runs": 5},
+        {"runs": 0, "pages": BUDGET["pages"]},
+        {"runs": True, "pages": BUDGET["pages"]},
+        {"pages": {"home": 900}},
         {"pages": {"home": {"max_requests": 10, "max_depth": 0}}},
-        {"pages": {"home": {"max_requests": "10", "max_depth": 3}}},
-        {"pages": {"home": {"max_requests": 10, "max_depth": 3, "max_ms": 900}}},
-        {"pages": BUDGET["pages"], "extra": True},
+        {"pages": {"home": {"max_ready_ms": "900"}}},
+        {"pages": {"home": {"max_ready_ms": 900.5}}},
+        {"pages": {"home": {"max_inp_ms": None}}},
     ],
 )
 @pytest.mark.parametrize("enforce", [False, True])
 def test_a_bad_page_budget_always_fails(tmp_path: Path, budget: object, enforce: bool) -> None:
     """A malformed budget exits 2 even while warn-only, because it is a bug and not a regression."""
-    outcome = run_page_gate(tmp_path, "e2e.yml", budget=budget, results=[report("home", 1, 1)], enforce=enforce)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=budget, results=runs("home", [1000] * 3), enforce=enforce)
     assert outcome.returncode == 2
     assert "::error::Page-load budget:" in outcome.output
 
 
-def test_a_malformed_results_line_fails(tmp_path: Path) -> None:
-    """A report without integer measurements is a suite bug and fails the step."""
-    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=[{"page": "home", "request_count": "x"}], enforce=False)
+def test_unknown_budget_keys_are_ignored(tmp_path: Path) -> None:
+    """Keys the gate does not read, at the top or on a page, are left alone."""
+    budget = {"runs": 3, "owner": "STUP", "pages": {"home": {"max_ready_ms": 1500, "note": "baseline"}, "board": {}}}
+    results = runs("home", [1000] * 3) + runs("board", [1000] * 3)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=budget, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "| board | 3 | slow4g | 1000 / - | 1200 / - | 100 / - | 5 / - | 2 / - | report only |" in outcome.summary
+
+
+def test_extra_results_fields_are_ignored(tmp_path: Path) -> None:
+    """The helper adds diagnostics such as browser and critical_path, which the gate does not reject."""
+    extras = {"browser": "chromium", "duplicates": [], "fan_outs": 2, "critical_path": ["/api"], "server_wait_ms": 40}
+    results = [{**line, **extras} for line in passing_results()]
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+
+
+def test_enforced_timing_on_an_unthrottled_network_warns(tmp_path: Path) -> None:
+    """Gating on network none measures a machine, not a user, so the gate says so."""
+    results = [{**line, "network": "none"} for line in passing_results()]
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "::warning::Page-load budget: timing is enforced, but board, home ran with network none." in outcome.output
+    assert "| home | 3 | none |" in outcome.summary
+    relaxed = run_page_gate(tmp_path / "relaxed", "e2e.yml", budget=BUDGET, results=results, enforce=False)
+    assert "network none" not in relaxed.output
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        {"page": "home", "request_count": "x", "waterfall_depth": 1},
+        {"page": "home", "request_count": 1},
+        {"request_count": 1, "waterfall_depth": 1},
+        {"page": "home", "run": "1", "request_count": 1, "waterfall_depth": 1},
+        {"page": "home", "ready_ms": "fast", "request_count": 1, "waterfall_depth": 1},
+        {"page": "home", "lcp_ms": -1, "request_count": 1, "waterfall_depth": 1},
+        {"page": "home", "inp_ms": True, "request_count": 1, "waterfall_depth": 1},
+        {"page": "home", "network": 4, "request_count": 1, "waterfall_depth": 1},
+    ],
+)
+@pytest.mark.parametrize("enforce", [False, True])
+def test_a_malformed_results_line_always_fails(tmp_path: Path, line: dict[str, object], enforce: bool) -> None:
+    """A report with mistyped measurements is a suite bug and fails the step."""
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=[line], enforce=enforce)
     assert outcome.returncode == 2
+    assert "::error::Page-load budget:" in outcome.output
 
 
 def test_e2e_local_reports_an_enforced_page_breach_as_a_suite_failure() -> None:
