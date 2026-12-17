@@ -3912,7 +3912,7 @@ use, and point each `directory` at the right place (`directories:` with a glob s
   terraform and github-actions support only `default-days`, per GitHub's cooldown
   reference. A version is not proposed until it has been public for that long, so
   a hijacked release is usually caught and yanked upstream before it reaches us.
-  Seven days matches the uv `exclude-newer` window (PLAT-555), and Semgrep's
+  Seven days matches the [install-time cooldowns](#install-time-cooldowns), and Semgrep's
   `dependabot-missing-cooldown` rule fires on any `default-days` below 7.
   Cooldown applies to version updates only: **security updates ignore it** and open as
   soon as an advisory is published.
@@ -3967,6 +3967,27 @@ is announced, and do not add the entry. Once PLAT-182 ships, this is the entry t
         patterns: ["*"]
         update-types: ["minor", "patch"]
 ```
+
+## Install-time cooldowns
+
+Dependabot's cooldown covers only the bumps it proposes. An agent or developer who runs
+`uv lock`, `uv add`, `npm install` or `pnpm add` resolves whatever was published a minute
+ago. Since 3.112.0 (PLAT-555) three templates close that gap with the same 7-day window as
+the [Dependabot baseline](#dependabot-baseline), and exempt our own CodeArtifact packages so
+a fresh `webbpulse` or `@webbpulse/*` release can be adopted the day it ships. Semgrep's
+`uv-missing-dependency-cooldown` and `npm-missing-minimum-release-age` rules stop firing on
+a repository that copies them.
+
+| Template | Copy into | What it sets |
+| --- | --- | --- |
+| [`templates/pyproject.toml`](../../templates/pyproject.toml) | the `[tool.uv]` table of every `pyproject.toml` that has a `uv.lock` | `exclude-newer = "7 days"` and `exclude-newer-package = { webbpulse = false }`. Relative durations need uv 0.9.17 or later; `required-version = ">=0.13"` enforces it. uv records the window in `uv.lock` as `exclude-newer-span = "P7D"`, so `uv lock --check` fails until the first relock after adopting. |
+| [`templates/.npmrc`](../../templates/.npmrc) | every `.npmrc` next to a `package.json` | `min-release-age=7` and `min-release-age-exclude[]=@webbpulse/*`, beside the `@webbpulse` CodeArtifact registry. npm 11.10 and later honour it; npm 10, which Node 22 ships, warns that the keys are unknown and ignores them. `npm ci` installs the lockfile as written either way, so the window applies when the lockfile is written, not when CI installs it. |
+| [`templates/pnpm-workspace.yaml`](../../templates/pnpm-workspace.yaml) | `pnpm-workspace.yaml` in pnpm projects | `minimumReleaseAge: 10080` (pnpm counts minutes) and `minimumReleaseAgeExclude: ["@webbpulse/*"]`. Keep the `.npmrc` too: it carries the registry, and Semgrep reads it. |
+
+Adopting can step back versions that Dependabot's old 5-day cooldown already locked: the
+first relock moves anything younger than 7 days down, and a version floor raised to it has
+to come down too. A dependency that must move inside the window, such as a security fix,
+gets a per-package exemption in the same table, named in the pull request.
 
 ---
 
