@@ -330,6 +330,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `typecheck-command` | string | `npm run type-check` | Empty skips the step. |
 | `test-command` | string | `npm test -- --run --coverage` | Empty skips the step. |
 | `coverage_min_lines` / `coverage_min_branches` | string | `""` | Minimum Vitest v8 line and branch coverage, 0 to 100, checked after the unit tests from `coverage/coverage-summary.json` (the `json-summary` reporter) or else `coverage/coverage-final.json` (the default `json` reporter) under `working-directory`. Writes a job summary table; at or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
+| `vitest-shards` | number | `1` | Parallel jobs for `test-command`, 1 to 8. 1 runs the unit tests in the main job as before. Above 1, the main job keeps every other check and its name, while `Unit tests (shard i of n)` jobs run `test-command` with `--shard=i/n`, the default and blob reporters and the four global coverage thresholds zeroed, and a `Unit test report` job runs `vitest --merge-reports` with the coverage flags of `test-command`, so the merged coverage is written where a single run writes it, `vitest.config` thresholds apply to the whole suite, and the `coverage_min_*` gate runs on it. Needs Vitest 2.1 or later installed under `working-directory` or a parent up to the workspace root. An `npm` command without `--` gets one appended so the flags reach Vitest. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
 | `property_tests` / `property_tests_command` / `property_tests_profile` / `property_tests_seed` | boolean / string / string / string | `false` / `npx vitest run --testNamePattern @property` / `""` / `""` | Runs `property_tests_command` in a `Property tests` job with `WEBBPULSE_PROPERTY_EXAMPLES` and `WEBBPULSE_PROPERTY_SEED` set; pass them to `fc.configureGlobal({ numRuns, seed })` in the Vitest setup file. Profiles and seeds as in python-ci. Since 3.61.0. |
 | `build-command` | string | `npm run build` | Empty skips the step. |
 | `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
@@ -339,6 +340,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `enforce-bundle-budget` | boolean | `false` | Deprecated since 3.103.0 (PLAT-623): accepted, has no effect, and prints a notice. A bundle breach (CLI exit 1) is always a warning. Exit 2, a broken budget file or a missing manifest, and a missing CLI always fail. Since 3.98.0. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
+| `playwright-shards` | number | `1` | Parallel jobs for `playwright-command`, 1 to 8. 1 keeps the single `Playwright end to end tests` job. Above 1, `Playwright end to end tests (shard i of n)` jobs run `playwright-command` with `--shard=i/n --reporter=list,blob`, each uploading its own `test-results/` as `<report name>-shard-<i>`, and a `Playwright report` job runs `playwright merge-reports --reporter=html` and uploads the one report under the usual report name. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
 | `playwright-uv-project` | string | `""` | Directory, from the repository root, of a Python project the end to end server runs from. When set, the `playwright` job installs the uv the shared Python CI pins (setup-uv at the same commit and version), runs `uv sync --locked` there before the browsers install, and leaves `uv` on `PATH` for the Playwright command or its `webServer`. Empty installs no Python. Since 3.72.0 (PLAT-464). |
 | `playwright-python-version` | string | `""` | Python version uv provisions for `playwright-uv-project`. Empty lets uv choose from the project's `.python-version` or `requires-python`. Since 3.72.0 (PLAT-464). |
@@ -347,12 +349,38 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
-| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, whose `tools/test-shards` builds the sharded Vitest and Playwright commands, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
 | `role-to-assume` | no | Role that reads CodeArtifact. Same fallback as `python-ci.yml`. |
 | `codeartifact-domain-owner` | no | Account id owning the domain. Same fallback as `python-ci.yml`. |
+
+### Sharded tests
+
+`vitest-shards` and `playwright-shards` split the slowest steps of a frontend's CI
+across parallel jobs on the same standard runners. Both default to 1, so a caller
+that does not set them runs exactly as before. Each shard job repeats the checkout,
+CodeArtifact login and install, which costs 30 to 40 seconds, so sharding pays off
+once a suite runs for more than about two minutes; 3 is the recommended value.
+
+Shards never skip a test: Vitest and Playwright split the test files between them,
+and a failed shard fails `all-checks-passed`. The Playwright report job runs even
+when a shard fails, so the merged report shows the failures. A Vitest shard cannot pass a
+whole-suite coverage threshold on its own, so shards zero the thresholds and the
+report job enforces them, and the `coverage_min_*` gate, on the merged coverage.
+
+`all-checks-passed` waits on the shard and report jobs. Existing required check names
+do not change; the shard and report jobs add new check names, which a ruleset does
+not need to require because `all-checks-passed` covers them.
+
+```yaml
+    with:
+      test-command: npm run test:run -- --coverage
+      vitest-shards: 3
+      run-playwright: true
+      playwright-shards: 3
+```
 
 ### Frontend budgets
 

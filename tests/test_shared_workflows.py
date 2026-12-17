@@ -538,7 +538,7 @@ def test_id_token_write_is_granted_only_to_jobs_that_assume_a_role(name: str) ->
 def test_every_resolve_step_runs_the_same_script() -> None:
     """The fallback behaves identically in every job that reads CodeArtifact."""
     scripts = resolve_role_scripts()
-    assert len(scripts) == 10
+    assert len(scripts) == 13
     assert len(set(scripts)) == 1
 
 
@@ -1350,7 +1350,11 @@ def test_playwright_upload_uses_the_derived_name_and_keeps_traces() -> None:
     naming, upload = playwright_report_steps()
     inputs = upload["with"]
     assert isinstance(inputs, dict)
-    assert inputs["name"] == f"${{{{ steps.{naming['id']}.outputs.name }}}}"
+    name = f"steps.{naming['id']}.outputs.name"
+    assert inputs["name"] == (
+        f"${{{{ inputs.playwright-shards == 1 && {name} || "
+        f"format('{{0}}-shard-{{1}}', {name}, matrix.shard) }}}}"
+    )
     paths = str(inputs["path"]).splitlines()
     assert paths == [
         "${{ inputs.working-directory }}/playwright-report/",
