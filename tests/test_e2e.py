@@ -2247,7 +2247,7 @@ def test_deploy_check_fails_an_older_backend_when_enforced(tmp_path: Path) -> No
     assert f"::error::The backend at https://api.staging.example.com/health serves commit {OTHER_SHA}" in check.log
 
 
-@pytest.mark.parametrize("health", [{"status": "ok"}, {"commit": 7}, ["not", "an", "object"], "plain text"])
+@pytest.mark.parametrize("health", [{"status": "ok"}, {"commit": None}, {"commit": 7}, ["not", "an", "object"], "plain text"])
 def test_deploy_check_passes_and_says_so_when_health_has_no_commit(tmp_path: Path, health: object) -> None:
     """A backend that does not report its commit yet passes, even enforced, with a notice."""
     check = run_deploy_check(tmp_path, health, ENFORCE="true")
