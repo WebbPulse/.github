@@ -3359,10 +3359,15 @@ rest.
 Each job checks the caller's repository out first, then resolves `tooling-ref`, then checks
 out `WebbPulse/.github` at that commit into `.typescript-ci-tooling` or `.python-ci-tooling`
 with a non-cone sparse checkout of the action and only the tools that job needs, moves the
-tools to `$RUNNER_TEMP`, and runs the action from `./.<dir>/actions/<name>`. The action's
-directory stays in the workspace until the job ends, because the post steps of setup-node
-and configure-aws-credentials reload it. It holds one `action.yml` and no code, so lint,
-type check, test and build commands have nothing to pick up.
+tools to `$RUNNER_TEMP`, and runs the action from `./.<dir>/actions/<name>`. A local action
+has to sit in the workspace while it runs, so the step right after it moves the whole
+`.<dir>` to `$RUNNER_TEMP/<dir>-action` before any format, lint, type check, test or build
+command of the caller's runs; a repo-wide `prettier --check .` or test glob therefore never
+sees its `action.yml` (PLAT-751, since 3.134.0; 3.126.0 to 3.133.0 left it in place and
+failed callers' format checks). The job's last step, `Put the CI tooling back for the post
+steps`, runs with `if: always()` and moves it back, because the runner reloads the local
+action's `action.yml` from the workspace to run the post steps of setup-node, setup-uv and
+configure-aws-credentials.
 
 Composite actions cannot read the `secrets` or `vars` contexts, so the workflow passes
 `role-to-assume`, `codeartifact-domain-owner`, `CI_AWS_ROLE_ARN`,
