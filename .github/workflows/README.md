@@ -2165,6 +2165,22 @@ resolved nor required, so a production Environment with no e2e user and no passw
 the expected shape. The check run keeps the name `e2e (<environment>)` and its title and
 summary say `read-only`, so a reader of the production check knows what was verified.
 
+**Signed-in read-only on main.** Since 3.143.0 (PLAT-752). `read-only-signed-in: true` lets
+a read-only production run sign in as the durable e2e user for the tests marked
+`e2e_signed_in_read_only` (webbpulse-python 0.215.0 or later), and still make no mutations.
+It is honoured only when all of these hold: the gate decided the run is read only,
+`github.ref` is `refs/heads/main`, the event is not `pull_request` or `pull_request_target`,
+a `workflow_run` trigger came from this repository's `main` and not from a pull request, and
+the job runs in the `production` Environment. Then the job exports
+`E2E_READ_ONLY_SIGNED_IN=true` and `E2E_USER_EMAIL`, and the `E2E_USER_PASSWORD` secret
+reaches only the suite step, never the job environment, so the pre-suite command and every
+other step never see it; a pre-suite command cannot supply it in this mode. The required
+values check fails when the secret or the email is empty. The browser artifacts upload is
+skipped, so no Playwright traces, videos, screenshots, HARs or storage state leave the
+runner; the junit report still uploads. The check title says `read-only, signed in` and the
+summary describes the mode. When the input is set but a condition fails, the gate prints a
+notice naming the reason and the run stays anonymous, exactly as without the input.
+
 **Secrets stay out of the log.** The workflow never reads the gate value: it passes the SSM
 parameter name as `E2E_GATE_SSM_PARAMETER` and the suite reads the SecureString itself with
 boto3 at run time. The e2e user's password arrives as a secret, so GitHub masks it.
@@ -2209,6 +2225,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `newest-commit-only` | boolean | `false` | Staging only, with `deploy-workflows` set: verify only the newest commit on the branch and never hold a runner waiting for a deploy. See [Newest commit only](#newest-commit-only). The template sets it. Since 3.131.0 (PLAT-708) |
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
+| `read-only-signed-in` | boolean | `false` | Let a read-only run on `main` in the `production` Environment sign in for the tests marked `e2e_signed_in_read_only`. Sets `E2E_READ_ONLY_SIGNED_IN`. See **Signed-in read-only on main** above. Since 3.143.0 (PLAT-752). |
 | `api-base-url` | string | `""` | Empty reads `vars.E2E_API_BASE_URL`. |
 | `health-path` | string | `"/health"` | Path under the API base URL whose JSON body carries the deployed commit as `commit`. See [Deploy check](#deploy-check). Since 3.132.0 (PLAT-737) |
 | `backend-deploy-workflow` | string | `""` | The listed deploy that ships the backend. An older backend commit passes the deploy check only when this workflow's newest run on the branch deployed exactly that commit. Empty flags every mismatch. Since 3.132.0 (PLAT-737) |
