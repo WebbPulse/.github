@@ -173,7 +173,7 @@ def test_gate_runs_the_shared_action_with_the_passthrough() -> None:
         if isinstance(options := step.get("with"), dict)
         and options.get("sparse-checkout") == "actions/all-needs-passed"
     ]
-    assert [options["path"] for options in checkouts] == [".python-ci-tooling"]
+    assert [options["path"] for options in checkouts] == [".python-ci-tooling", ".python-ci-tooling"]
 
 
 def test_no_inline_copy_of_the_gate_remains() -> None:

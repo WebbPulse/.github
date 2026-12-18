@@ -1149,7 +1149,7 @@ jobs:
   all-checks-passed:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 5
+    timeout-minutes: 10
     needs: [typescript-ci, vitest-shards, vitest-report, playwright, playwright-report, property-tests]
     if: always() && inputs.summary-job
     steps:
@@ -1167,13 +1167,39 @@ jobs:
           echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
 
       - name: Check out the all-needs-passed action
+        id: gate-checkout
+        continue-on-error: true
+        timeout-minutes: 3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
           ref: ${{ steps.tooling-ref.outputs.ref }}
           path: .typescript-ci-tooling
+          fetch-depth: 1
           sparse-checkout: actions/all-needs-passed
+          sparse-checkout-cone-mode: true
           persist-credentials: false
+
+      - name: Retry the all-needs-passed checkout
+        id: gate-checkout-retry
+        if: steps.gate-checkout.outcome != 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .typescript-ci-tooling
+          fetch-depth: 1
+          sparse-checkout: actions/all-needs-passed
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      - name: Fail when the all-needs-passed action could not be checked out
+        if: steps.gate-checkout.outcome != 'success' && steps.gate-checkout-retry.outcome != 'success'
+        run: |
+          echo "::error::Both attempts to check out actions/all-needs-passed failed or timed out, so this gate cannot tell whether the upstream jobs passed. Re-run the failed jobs."
+          exit 1
 
       - name: Fail unless every upstream job passed
         uses: ./.typescript-ci-tooling/actions/all-needs-passed

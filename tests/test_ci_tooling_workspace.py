@@ -98,16 +98,23 @@ def tooling_checkout(step: Step) -> str | None:
     return None
 
 
-def references(step: Step, path: str) -> bool:
-    """Tell whether a step reads the tooling directory.
+def references(step: Step, path: str, checkout_ids: set[str]) -> bool:
+    """Tell whether a step reads, fetches or guards the tooling directory.
 
     Args:
         step: The parsed step.
         path: The tooling directory.
+        checkout_ids: The ids of the job's steps that check the tooling out.
 
     Returns:
-        True when the step's uses or run names the directory.
+        True when the step's uses or run names the directory, it checks the directory out
+        again, or its condition reads the outcome of a tooling checkout.
     """
+    if tooling_checkout(step) == path:
+        return True
+    condition = step.get("if")
+    if isinstance(condition, str) and any(f"steps.{step_id}." in condition for step_id in checkout_ids):
+        return True
     return any(isinstance(step.get(key), str) and path in str(step[key]) for key in ("uses", "run"))
 
 
@@ -143,10 +150,11 @@ def unguarded_steps(workflow: str) -> dict[str, list[str]]:
             if path is None:
                 continue
             offenders = found.setdefault(job_id, [])
+            checkout_ids = {str(other["id"]) for other in job_steps if "id" in other and tooling_checkout(other) == path}
             for later in job_steps[index + 1 :]:
                 if clears(later, path):
                     break
-                if not references(later, path):
+                if not references(later, path, checkout_ids):
                     offenders.append(str(later.get("name", later.get("uses", later.get("run")))))
     return found
 
@@ -214,4 +222,4 @@ def test_setup_jobs_put_the_tooling_back_as_their_last_step(workflow: str) -> No
         assert f'if [ -d "$RUNNER_TEMP/{path[1:]}-action" ]; then' in run, job_id
         assert f'mv "$RUNNER_TEMP/{path[1:]}-action" {path}' in run, job_id
         between = job_steps[index + 2 : -1]
-        assert not any(references(step, path) for step in between), job_id
+        assert not any(references(step, path, set()) for step in between), job_id
