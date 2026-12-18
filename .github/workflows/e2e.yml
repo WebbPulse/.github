@@ -1288,7 +1288,9 @@ jobs:
 
           if BODY=$(curl --silent --show-error --fail --max-time 15 --retry 2 "$URL" 2>&1); then
             DEPLOYED=$(jq -r 'if type == "object" and (.commit | type) == "string" and (.commit | test("^[0-9a-f]{40}$")) then .commit else "" end' <<< "$BODY" 2>/dev/null || true)
-            if [ -z "$DEPLOYED" ]; then
+            if [ -z "$DEPLOYED" ] && [ "$ENFORCE" = "true" ]; then
+              FINDINGS+=("${URL} reports no 40 character lowercase hex commit, so this run cannot tell whether the backend serves the verified commit ${TARGET_SHA}. enforce-deploy-sha needs /health to report the full sha the backend was built from as commit.")
+            elif [ -z "$DEPLOYED" ]; then
               echo "::notice::${URL} reports no 40 character lowercase hex commit, so this run cannot tell which commit the backend serves. The check passes; add the field to compare it with ${TARGET_SHA}."
             elif [ "$DEPLOYED" = "$TARGET_SHA" ]; then
               echo "The backend at ${URL} serves the verified commit ${TARGET_SHA}."

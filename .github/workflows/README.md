@@ -2212,7 +2212,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `api-base-url` | string | `""` | Empty reads `vars.E2E_API_BASE_URL`. |
 | `health-path` | string | `"/health"` | Path under the API base URL whose JSON body carries the deployed commit as `commit`. See [Deploy check](#deploy-check). Since 3.132.0 (PLAT-737) |
 | `backend-deploy-workflow` | string | `""` | The listed deploy that ships the backend. An older backend commit passes the deploy check only when this workflow's newest run on the branch deployed exactly that commit. Empty flags every mismatch. Since 3.132.0 (PLAT-737) |
-| `enforce-deploy-sha` | boolean | `false` | Fail before the suite when the deploy check has a finding. False reports it only. Since 3.132.0 (PLAT-737) |
+| `enforce-deploy-sha` | boolean | `false` | Fail before the suite when the deploy check has a finding. False reports it only. Since 3.132.0 (PLAT-737). Since 3.138.0 (PLAT-769) a `/health` that answers without a valid `commit` is a finding when enforced. |
 | `web-base-url` | string | `""` | Empty reads `vars.E2E_WEB_BASE_URL`. |
 | `aws-region` | string | `us-west-2` | |
 | `api-id` | string | `""` | API Gateway v2 api id. Empty reads `vars.E2E_API_ID`. |
@@ -2557,8 +2557,11 @@ verifies:
 - **Pending deploys.** Any listed `deploy-workflows` run on the verified commit that has not
   completed is a finding.
 - A `commit` that is missing, null, or anything but a 40 character lowercase hex sha means
-  unknown, and passes with a notice, as does a `/health` that does not answer. The
-  suite's reachability tests judge an unreachable backend.
+  unknown. Report-only, it passes with a notice. Since 3.138.0 (PLAT-769), with
+  `enforce-deploy-sha: true` it is a finding that fails the step: an enforced check that
+  cannot see the backend's commit would otherwise pass without checking anything.
+- A `/health` that does not answer passes with a notice, enforced or not. The suite's
+  reachability tests judge an unreachable backend.
 
 The check lands report-only, per PLAT-726: findings are warnings, go to the job summary, and
 are named in the `e2e (<environment>)` check run, whose conclusion they do not change. With
