@@ -6,9 +6,11 @@ commits `main` lacks, newest first, and promotes the newest one that is last kno
 product's staging workspace on it did not fail. Commits newer than that one are left
 behind with the reason each one is not good yet, and roll into a later night. When no
 unreleased commit is good, or the open release already pins the chosen commit, nothing
-happens. The workflow runs twice a day so a delayed or dropped schedule still releases;
-a repository whose release branch is dated today, open or merged, is left alone, so the
-second run never supersedes or repeats the first. A due release is written as a JSON matrix to `GITHUB_OUTPUT` for
+happens. The workflow runs at 04:07 and 05:37 Pacific, so the second run merges what the
+first opened and a delayed or dropped schedule still releases; a repository whose
+release branch is dated today, open or merged, is left alone, so the second run never
+supersedes or repeats the first. A due release is written as a JSON matrix to
+`GITHUB_OUTPUT` for
 auto-release.yml, which hands it to release-branch.yml, with a pull request body that
 lists the promoted commit, the pull requests and tickets it carries and the commits left
 behind.
@@ -1033,8 +1035,8 @@ def released_today(
 ) -> int | None:
     """Find a release pull request cut today, open or merged, so a rerun does not cut another.
 
-    The nightly runs twice in case GitHub delays or drops a scheduled run. Release
-    branches are named `release/<UTC date>-<short sha>`, so a branch dated today means
+    The workflow runs twice each morning in case GitHub delays or drops a scheduled run.
+    Release branches are named `release/<UTC date>-<short sha>`, so a branch dated today means
     an earlier run already released this repository today.
 
     Args:

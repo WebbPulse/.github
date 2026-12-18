@@ -1691,15 +1691,15 @@ def workflow() -> dict[Any, Any]:
     return document
 
 
-def test_the_workflow_runs_nightly_pacific_and_dispatches_as_a_dry_run_by_default() -> None:
-    """A schedule runs in the Pacific small hours and again six hours later; a dispatch lists."""
+def test_the_workflow_runs_at_4am_pacific_and_dispatches_as_a_dry_run_by_default() -> None:
+    """A schedule opens releases at 04:07 Pacific and merges them at 05:37; a dispatch lists."""
     triggers = workflow()[True]
-    first, second = (entry["cron"].split() for entry in triggers["schedule"])
-    assert first[0].isdigit()
-    assert 8 <= int(first[1]) <= 12
-    assert second[0] == first[0]
-    assert int(second[1]) == int(first[1]) + 6
-    assert first[2:] == second[2:] == ["*", "*", "*"]
+    schedule = triggers["schedule"]
+    assert schedule == [
+        {"cron": "7 4 * * *", "timezone": "America/Los_Angeles"},
+        {"cron": "37 5 * * *", "timezone": "America/Los_Angeles"},
+    ]
+    assert all(entry["cron"].split()[0] != "0" for entry in schedule)
     assert triggers["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
 
 
