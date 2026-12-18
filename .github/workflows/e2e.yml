@@ -37,6 +37,21 @@ on:
         type: string
         required: false
         default: ""
+      newest-commit-only:
+        description: >-
+          Verify only the newest commit on the staging branch, and never hold a runner waiting
+          for deploys. Needs deploy-workflows, and applies only to staging push and
+          workflow_run events. A run whose commit a newer one replaced yields, and so does a
+          run that finds any listed deploy still running on the branch, because that deploy's
+          completion starts the run that decides. The run triggered by the listed deploy that
+          finished last verifies the branch head; a push run verifies its own commit only when
+          nothing is deploying. The branch head fails when the latest run of any listed deploy
+          on the branch did not succeed. Suite jobs queue in one concurrency group per caller
+          and environment, so a burst runs one suite and keeps one pending, for the newest
+          commit. False keeps every commit's own gate.
+        type: boolean
+        required: false
+        default: false
       production-branch:
         description: "Branch whose deploys mean production. Every other branch derives staging."
         type: string
@@ -480,6 +495,8 @@ jobs:
           SETTLE_ATTEMPTS: "10"
           DEPLOY_POLL_SECONDS: "120"
           DEPLOY_ATTEMPTS: "15"
+          NEWEST_START_SECONDS: "100"
+          NEWEST_COMMIT_ONLY: ${{ inputs.newest-commit-only }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           THIS_RUN_ID: ${{ github.event.workflow_run.id }}
@@ -548,15 +565,48 @@ jobs:
 
           mapfile -t NAMES < <(echo "$DEPLOY_WORKFLOWS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
 
+          NAMES_JSON=$(printf '%s\n' "${NAMES[@]}" | jq -R . | jq -sc .)
+          GREEN='["success","neutral","skipped"]'
+
           runs_for() {
             gh api "repos/${REPOSITORY}/actions/runs?head_sha=${SHA}&per_page=100" \
               | jq -c --arg name "$1" '[.workflow_runs[] | select(.name == $name)]'
           }
 
+          newest_mode() {
+            [ "$NEWEST_COMMIT_ONLY" = "true" ] && [ "$1" = "staging" ]
+          }
+
+          newer_head() {
+            local HEAD RELATION
+            HEAD=$(gh api "repos/${REPOSITORY}/branches/$1" | jq -er '.commit.sha') || return 1
+            if [ "$HEAD" = "$2" ]; then
+              return 0
+            fi
+            RELATION=$(gh api "repos/${REPOSITORY}/compare/$2...${HEAD}" | jq -er '.status') || return 1
+            if [ "$RELATION" = "ahead" ]; then
+              echo "$HEAD"
+            fi
+          }
+
+          branch_deploys() {
+            gh api "repos/${REPOSITORY}/actions/runs?branch=$1&per_page=100" \
+              | jq -ec --argjson names "$NAMES_JSON" '[.workflow_runs[] | select(.name as $name | $names | index($name))]'
+          }
+
+          in_flight() {
+            jq -r '[.[] | select(.status != "completed")] | first | if . == null then empty else "\(.name) run \(.id) on \(.head_sha[0:7])" end'
+          }
+
+          stale_deploy() {
+            jq -r --argjson green "$GREEN" \
+              'group_by(.name) | map(sort_by(.created_at, .id) | last) | map(select(.conclusion as $conclusion | $green | index($conclusion) | not)) | first
+               | if . == null then empty else "\(.name) run \(.id) attempt \(.run_attempt) on \(.head_sha[0:7]) concluded \(.conclusion)" end'
+          }
+
           if [ "$EVENT_NAME" = "push" ]; then
             SHA="${INPUT_SHA:-$GITHUB_SHA}"
             ENVIRONMENT=$(derive_environment "$FALLBACK_BRANCH")
-            NAMES_JSON=$(printf '%s\n' "${NAMES[@]}" | jq -R . | jq -sc .)
             echo "Verifying ${ENVIRONMENT} at ${SHA} for a push."
 
             deploy_on_commit() {
@@ -642,6 +692,18 @@ jobs:
               done
             }
 
+            if newest_mode "$ENVIRONMENT"; then
+              if ! NEWER=$(newer_head "$FALLBACK_BRANCH" "$SHA"); then
+                echo "::warning::GitHub did not resolve the head of ${FALLBACK_BRANCH}, so this run treats ${SHA} as the newest commit."
+                NEWER=""
+              fi
+              if [ -n "$NEWER" ]; then
+                echo "::notice::${FALLBACK_BRANCH} has moved on to ${NEWER}, so ${SHA} is superseded. The runs of the newer commit verify the branch head, and this push run yields without a check run."
+                emit false "$SHA" "$ENVIRONMENT"
+                exit 0
+              fi
+            fi
+
             FOUND=$(deploy_on_commit)
             if [ -n "$FOUND" ]; then
               yield_to "$FOUND"
@@ -661,16 +723,22 @@ jobs:
             done < <(predict "$FILES")
 
             if [ "${#EXPECTED[@]}" -gt 0 ]; then
+              POLLS="$START_ATTEMPTS"
+              POLL_SECONDS="$START_POLL_SECONDS"
+              if newest_mode "$ENVIRONMENT"; then
+                POLLS=1
+                POLL_SECONDS="$NEWEST_START_SECONDS"
+              fi
               echo "Waiting for ${EXPECTED[*]} to start on ${SHA}."
-              for ATTEMPT in $(seq 1 "$START_ATTEMPTS"); do
-                sleep "$START_POLL_SECONDS"
+              for ATTEMPT in $(seq 1 "$POLLS"); do
+                sleep "$POLL_SECONDS"
                 FOUND=$(deploy_on_commit)
                 if [ -n "$FOUND" ]; then
                   yield_to "$FOUND"
                 fi
-                echo "No listed deploy has started on ${SHA} yet (attempt ${ATTEMPT}/${START_ATTEMPTS})."
+                echo "No listed deploy has started on ${SHA} yet (attempt ${ATTEMPT}/${POLLS})."
               done
-              echo "::warning::No run of ${EXPECTED[*]} started on ${SHA} within $(( START_ATTEMPTS * START_POLL_SECONDS )) seconds, so this push run owns the suite and verifies what is already deployed."
+              echo "::warning::No run of ${EXPECTED[*]} started on ${SHA} within $(( POLLS * POLL_SECONDS )) seconds, so this push run owns the suite and verifies what is already deployed."
             else
               sleep "$GRACE_SECONDS"
               FOUND=$(deploy_on_commit)
@@ -678,6 +746,29 @@ jobs:
                 yield_to "$FOUND"
               fi
               echo "No listed deploy's push filters match ${SHA} and none started within ${GRACE_SECONDS} seconds, so nothing deploys this commit and this push run owns the suite against what is already deployed."
+            fi
+
+            if newest_mode "$ENVIRONMENT"; then
+              if ! DEPLOYS=$(branch_deploys "$FALLBACK_BRANCH"); then
+                echo "::warning::GitHub did not list the deploy runs on ${FALLBACK_BRANCH}, so this push run owns the suite and verifies whatever is deployed now."
+                emit true "$SHA" "$ENVIRONMENT"
+                exit 0
+              fi
+              ACTIVE=$(in_flight <<<"$DEPLOYS")
+              if [ -n "$ACTIVE" ]; then
+                echo "::notice::${ACTIVE} is still deploying to ${FALLBACK_BRANCH}, so this push run yields instead of holding a runner. The e2e run its completion triggers verifies the head of ${FALLBACK_BRANCH}."
+                emit false "$SHA" "$ENVIRONMENT"
+                exit 0
+              fi
+              STALE=$(stale_deploy <<<"$DEPLOYS")
+              if [ -n "$STALE" ]; then
+                echo "::error::${STALE}, the latest run of that deploy on ${FALLBACK_BRANCH}, so ${ENVIRONMENT} does not hold ${SHA} and the suite does not run. This run publishes the failed check on ${SHA}."
+                emit false "$SHA" "$ENVIRONMENT" "$STALE"
+                exit 0
+              fi
+              echo "Nothing is deploying to ${FALLBACK_BRANCH} and the latest run of every listed deploy there succeeded, so this push run owns the suite for ${SHA}."
+              emit true "$SHA" "$ENVIRONMENT"
+              exit 0
             fi
 
             ACTIVE=""
@@ -705,7 +796,41 @@ jobs:
           ENVIRONMENT=$(derive_environment "$HEAD_BRANCH")
           echo "Verifying ${ENVIRONMENT} at ${SHA}."
 
-          GREEN='["success","neutral","skipped"]'
+          if newest_mode "$ENVIRONMENT"; then
+            TARGET="$SHA"
+            if ! NEWER=$(newer_head "$HEAD_BRANCH" "$SHA"); then
+              echo "::warning::GitHub did not resolve the head of ${HEAD_BRANCH}, so this run treats ${SHA} as the newest commit."
+              NEWER=""
+            fi
+            if [ -n "$NEWER" ]; then
+              echo "${HEAD_BRANCH} has moved on to ${NEWER}, so this run verifies the branch head. ${SHA} is superseded and gets no check run of its own."
+              TARGET="$NEWER"
+            fi
+            if DEPLOYS=$(branch_deploys "$HEAD_BRANCH"); then
+              ACTIVE=$(in_flight <<<"$DEPLOYS")
+              if [ -n "$ACTIVE" ]; then
+                echo "::notice::${ACTIVE} is still deploying to ${HEAD_BRANCH}, so this run yields instead of holding a runner. The e2e run its completion triggers verifies the head of ${HEAD_BRANCH}."
+                emit false "$TARGET" "$ENVIRONMENT"
+                exit 0
+              fi
+              LAST=$(jq -r 'sort_by(.updated_at, .id) | last | if . == null then "" else "\(.id) \(.run_attempt)" end' <<<"$DEPLOYS")
+              if [ "$LAST" != "${THIS_RUN_ID} ${THIS_RUN_ATTEMPT}" ]; then
+                echo "Every listed deploy on ${HEAD_BRANCH} has finished, and run ${LAST:-unknown} (id and attempt) finished after run ${THIS_RUN_ID} attempt ${THIS_RUN_ATTEMPT}, so the e2e run it triggered decides and this run yields."
+                emit false "$TARGET" "$ENVIRONMENT"
+                exit 0
+              fi
+              STALE=$(stale_deploy <<<"$DEPLOYS")
+              if [ -n "$STALE" ]; then
+                echo "::error::${STALE}, the latest run of that deploy on ${HEAD_BRANCH}, so ${ENVIRONMENT} does not hold ${TARGET} and the suite does not run. This run publishes the failed check on ${TARGET}."
+                emit false "$TARGET" "$ENVIRONMENT" "$STALE"
+                exit 0
+              fi
+              echo "Every listed deploy on ${HEAD_BRANCH} finished green and run ${THIS_RUN_ID} attempt ${THIS_RUN_ATTEMPT} finished last, so this run owns the suite for ${TARGET}."
+              emit true "$TARGET" "$ENVIRONMENT"
+              exit 0
+            fi
+            echo "::warning::GitHub did not list the deploy runs on ${HEAD_BRANCH}, so this run waits on the deploys of ${SHA} as it would without newest-commit-only."
+          fi
 
           for ATTEMPT in $(seq 1 "$DEPLOY_ATTEMPTS"); do
             PENDING_NAME=""
@@ -818,6 +943,9 @@ jobs:
     if: needs.gate.outputs.run == 'true'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    concurrency:
+      group: ${{ inputs.newest-commit-only && needs.gate.outputs.environment == 'staging' && format('e2e-suite-{0}-{1}', github.workflow, needs.gate.outputs.environment) || format('e2e-suite-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     environment: ${{ needs.gate.outputs.environment }}
     permissions:
       contents: read

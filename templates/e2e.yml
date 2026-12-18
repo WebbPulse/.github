@@ -30,6 +30,7 @@ jobs:
     uses: WebbPulse/.github/.github/workflows/e2e.yml@v3
     with:
       deploy-workflows: "Deploy Backend, Frontend Deploy"
+      newest-commit-only: true
       terraform-workspaces: ${{ (github.event.workflow_run.head_branch || github.ref_name) == 'main' && 'Example' || 'Example-staging' }}
       working-directory: backend
       install-command: uv sync --locked --group e2e

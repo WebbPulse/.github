@@ -2143,6 +2143,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `environment` | string | `""` | `staging` or `production`. Empty derives it from the deployed branch. |
 | `sha` | string | `""` | Commit the check run lands on. Empty lets the gate resolve it. When set, it must be a full 40 character lowercase sha already on the branch the run is for, or the gate fails before anything else runs. Since 3.81.0 (SEC-45). |
 | `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. On a `push` run, any of them having a run on the commit, or having push filters that match the pushed diff, makes the push run yield; with neither, the push run owns the suite and verifies what is already deployed. Empty disables the sibling wait. |
+| `newest-commit-only` | boolean | `false` | Staging only, with `deploy-workflows` set: verify only the newest commit on the branch and never hold a runner waiting for a deploy. See [Newest commit only](#newest-commit-only). The template sets it. Since 3.131.0 (PLAT-708) |
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
 | `api-base-url` | string | `""` | Empty reads `vars.E2E_API_BASE_URL`. |
@@ -2282,6 +2283,7 @@ jobs:
     uses: WebbPulse/.github/.github/workflows/e2e.yml@v3
     with:
       deploy-workflows: "Deploy Backend, Frontend Deploy"
+      newest-commit-only: true
       terraform-workspaces: ${{ (github.event.workflow_run.head_branch || github.ref_name) == 'main' && 'Example' || 'Example-staging' }}
       working-directory: backend
       install-command: uv sync --locked --group e2e
@@ -2311,6 +2313,13 @@ the run it supersedes. Runs for different commits never share a group. A group p
 would let an older commit's late `workflow_run` run displace a newer commit's pending push
 run, which leaves the branch head with no check run, and a staging and a production run would
 cancel each other.
+
+With `newest-commit-only` the run-level group stays per commit, and the suite job adds its own
+group, one per caller workflow and environment, with `cancel-in-progress: false`. A running
+suite is never cancelled; GitHub keeps one suite job pending behind it, and a newer pending job
+replaces the older one, so a burst of staging merges runs the suite at most twice. A replaced
+pending job never starts, so it publishes nothing. Production and dispatched runs keep a group
+per run.
 
 Two GitHub rules shape the caller. A `workflow_run` or `workflow_dispatch` workflow only exists
 once its file is on the default branch, so a caller merged to `staging` alone never fires; land
@@ -2432,6 +2441,39 @@ Since 3.81.0 (SEC-45).
   run carries the default branch head as its `head_sha`, not the deployed commit, so staging
   e2e runs cannot be found by commit, and two gates evaluating at the same moment would both
   see no suite yet and both run it.
+
+### Newest commit only
+
+Since 3.131.0 (PLAT-708). The per-commit gate above holds a runner for up to 30 minutes on
+every deploy and for up to 20 minutes on every push while an earlier deploy settles. On a busy
+staging branch that parks one runner per merge, and every one of them verifies a commit that
+the next merge is about to replace. A release pull request only needs `e2e (staging)` on its
+head, which is the staging branch head, so with `newest-commit-only: true` a staging run
+verifies only that head and never waits for a deploy. Production, dispatched runs, and runs
+with the input off keep the per-commit gate.
+
+- **Superseded commits get no check.** A push run whose commit is no longer the branch head
+  yields at once. A `workflow_run` run whose deployed commit is behind the head verifies the
+  head instead. A commit that is no longer the head is never a release head, so a missing
+  check on it blocks nothing.
+- **Nobody waits on a deploy.** Whenever any listed deploy is queued or running anywhere on
+  the branch, the run yields at once with a notice: that deploy's completion triggers another
+  run that decides. A push whose filters expect a deploy looks once more after 100 seconds,
+  and owns the suite if none started, so the commit still gets its check.
+- **The last finished deploy decides.** With nothing in flight, only the run triggered by the
+  listed deploy run that finished last on the branch (its `updated_at`, then run id) runs the
+  suite, on the branch head. Every other triggering run yields, so a burst of deploys runs the
+  suite once.
+- **A failed deploy fails the head.** If the latest run of any listed deploy on the branch did
+  not conclude `success`, `neutral` or `skipped`, the environment does not hold a green build,
+  and `e2e (staging)` is published as a failure on the head, naming that run. A later green
+  run of the same deploy replaces it, because only each deploy's latest run counts.
+- **The head always gets a check.** The last event on the branch, a push or a deploy
+  completion, always finds nothing in flight and so owns the suite for the head. Re-running
+  that e2e run owns again.
+- If GitHub refuses the branch's run listing, a `workflow_run` run falls back to the
+  per-commit wait and a push run owns the suite with a warning, so a check is never skipped
+  for lack of an answer. A refused branch lookup treats the run's commit as the head.
 
 ### Waiting on Terraform runs
 
