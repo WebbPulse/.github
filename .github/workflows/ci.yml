@@ -348,6 +348,109 @@ jobs:
           SEMGREP_ENABLE_VERSION_CHECK: "0"
         run: semgrep --test --metrics=off --config tools/semgrep/rules tests/fixtures/semgrep-org-rules
 
+  standards-org-semgrep:
+    name: Standards org Semgrep rules on the ${{ matrix.fixture }} fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fixture: finding
+            expected-findings: 1
+          - fixture: clean
+            expected-findings: 0
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build a caller repository from the fixture
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+        run: |
+          set -euo pipefail
+          cp -R "tests/fixtures/standards-org-semgrep/$FIXTURE" "$RUNNER_TEMP/caller"
+          git -C "$RUNNER_TEMP/caller" init --quiet
+          git -C "$RUNNER_TEMP/caller" add .
+
+      - name: Find tracked Terraform files
+        id: terraform-files
+        shell: bash
+        working-directory: ${{ runner.temp }}/caller
+        run: |
+          set -euo pipefail
+          files="$(git ls-files -- '*.tf')"
+          if [ -n "$files" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Expect the fixture to count as a Terraform repository
+        env:
+          PRESENT: ${{ steps.terraform-files.outputs.present }}
+        run: |
+          set -euo pipefail
+          if [ "$PRESENT" != "true" ]; then
+            echo "::error::Expected the fixture's tracked Terraform files to be found; present=$PRESENT."
+            exit 1
+          fi
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: tools/semgrep/requirements.txt
+
+      - name: Install Semgrep from its lockfile
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          UV_NO_CONFIG: "1"
+          REQUIREMENTS: ${{ github.workspace }}/tools/semgrep/requirements.txt
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/org-semgrep-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/org-semgrep-venv" uv pip install --require-hashes -r "$REQUIREMENTS"
+
+      - name: Run the org Semgrep rules on the Terraform files, report-only
+        shell: bash
+        working-directory: ${{ runner.temp }}/caller
+        env:
+          SEMGREP_RULES: ${{ github.workspace }}/tools/semgrep/rules
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: |
+          set -euo pipefail
+          mapfile -d '' files < <(git ls-files -z -- '*.tf')
+          "$RUNNER_TEMP/org-semgrep-venv/bin/semgrep" scan --metrics=off --config "$SEMGREP_RULES" \
+            --sarif-output "$RUNNER_TEMP/org-semgrep.sarif" "${files[@]}"
+
+      - name: Report the org Semgrep findings
+        shell: bash
+        env:
+          SARIF_GATE: ${{ github.workspace }}/tools/semgrep/sarif_gate.py
+        run: python3 "$SARIF_GATE" "$RUNNER_TEMP/org-semgrep.sarif" --fail-on none --annotate
+
+      - name: Expect the fixture's findings as annotations
+        env:
+          FIXTURE: ${{ matrix.fixture }}
+          EXPECTED_FINDINGS: ${{ matrix.expected-findings }}
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/org-semgrep.sarif"
+          lines="$(GITHUB_STEP_SUMMARY="" python3 tools/semgrep/sarif_gate.py "$RUNNER_TEMP/org-semgrep.sarif" --fail-on none --annotate)"
+          total="$(grep -c '^::' <<< "$lines" || true)"
+          matched="$(grep -c '^::warning file=main.tf,line=1,title=gcp-org-iam-authoritative::' <<< "$lines" || true)"
+          if [ "$total" -ne "$EXPECTED_FINDINGS" ] || [ "$matched" -ne "$EXPECTED_FINDINGS" ]; then
+            echo "::error::Expected $EXPECTED_FINDINGS org rule annotation(s) on the $FIXTURE fixture; got $total, $matched on main.tf from gcp-org-iam-authoritative."
+            exit 1
+          fi
+
   action-tests:
     name: Test composite actions
     runs-on: ubuntu-latest
@@ -380,7 +483,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, semgrep-org-rules, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, semgrep-org-rules, standards-org-semgrep, action-tests]
     if: always()
     steps:
       - name: Check out the all-needs-passed action

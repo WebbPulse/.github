@@ -1497,6 +1497,8 @@ TOOLING_UV_INSTALLS = [
     ("code-scanning.yml", "semgrep", "Install Semgrep from its lockfile"),
     ("ci.yml", "semgrep-gate", "Install Semgrep from its lockfile"),
     ("ci.yml", "semgrep-org-rules", "Install Semgrep from its lockfile"),
+    ("ci.yml", "standards-org-semgrep", "Install Semgrep from its lockfile"),
+    ("standards.yml", "standards", "Install Semgrep from its lockfile"),
     ("mutation.yml", "mutation", "Install mutmut from its lockfile"),
 ]
 UV_CONFIG_STUB = """#!/bin/bash
@@ -2065,3 +2067,173 @@ def test_spa_deploy_assumes_the_role_before_the_fingerprint_check_only_when_aske
     assert steps["Configure AWS credentials via OIDC"].endswith(
         "inputs.codeartifact-domain == '' && !inputs.skip-unchanged"
     )
+
+
+ORG_SEMGREP_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "standards-org-semgrep"
+ORG_SEMGREP_DETECT = "Find tracked Terraform files"
+ORG_SEMGREP_SETUP = "Set up uv for the org Semgrep rules"
+ORG_SEMGREP_INSTALL = "Install Semgrep from its lockfile"
+ORG_SEMGREP_SCAN = "Run the org Semgrep rules on the Terraform files, report-only"
+ORG_SEMGREP_REPORT = "Report the org Semgrep findings"
+ORG_SEMGREP_SHARED_STEPS = (ORG_SEMGREP_DETECT, ORG_SEMGREP_INSTALL, ORG_SEMGREP_SCAN, ORG_SEMGREP_REPORT)
+ORG_SEMGREP_PRESENT = "steps.terraform-files.outputs.present == 'true'"
+
+
+def steps_by_name(job: dict[str, object]) -> dict[str, dict[str, object]]:
+    """Index a job's steps by name.
+
+    Args:
+        job: One job mapping from a parsed workflow.
+
+    Returns:
+        Each named step keyed by its name.
+    """
+    return {str(step["name"]): step for step in load_steps(job) if "name" in step}
+
+
+def standards_steps() -> dict[str, dict[str, object]]:
+    """Return the steps of standards.yml's single job, by name.
+
+    Returns:
+        Each named step keyed by its name.
+    """
+    return steps_by_name(workflow_jobs("standards.yml")["standards"])
+
+
+def test_standards_keeps_its_inputs_and_least_privilege() -> None:
+    """The org Semgrep run adds no input and no permission to standards.yml."""
+    workflow = parse((WORKFLOWS / "standards.yml").read_text(encoding="utf-8"))
+    triggers = workflow[True]
+    assert isinstance(triggers, dict)
+    call = triggers["workflow_call"]
+    assert isinstance(call, dict)
+    inputs = call["inputs"]
+    assert isinstance(inputs, dict)
+    assert set(inputs) == {"allowlist", "tooling-ref"}
+    assert workflow["permissions"] == {"contents": "read"}
+    job = workflow_jobs("standards.yml")["standards"]
+    assert "permissions" not in job
+    assert isinstance(job["timeout-minutes"], int)
+
+
+def test_standards_runs_the_org_semgrep_rules_report_only_after_the_check() -> None:
+    """Every org Semgrep step follows the standards check, never fails the job and is bounded."""
+    steps = load_steps(workflow_jobs("standards.yml")["standards"])
+    names = [str(step.get("name")) for step in steps]
+    check = names.index("Check the code standards")
+    semgrep_names = [ORG_SEMGREP_SETUP, ORG_SEMGREP_INSTALL, ORG_SEMGREP_SCAN, ORG_SEMGREP_REPORT]
+    assert names[check + 1 :] == [ORG_SEMGREP_DETECT, *semgrep_names]
+    for step in steps[check + 1 :]:
+        assert str(step["if"]).startswith("${{ !cancelled()")
+    for step in steps[check + 2 :]:
+        assert step["continue-on-error"] is True, step["name"]
+        assert isinstance(step["timeout-minutes"], int), step["name"]
+    by_name = standards_steps()
+    for name in (ORG_SEMGREP_SETUP, ORG_SEMGREP_INSTALL):
+        assert ORG_SEMGREP_PRESENT in str(by_name[name]["if"])
+    assert "steps.org-semgrep-install.outcome == 'success'" in str(by_name[ORG_SEMGREP_SCAN]["if"])
+    assert "steps.org-semgrep.outcome == 'success'" in str(by_name[ORG_SEMGREP_REPORT]["if"])
+    assert "--fail-on none --annotate" in str(by_name[ORG_SEMGREP_REPORT]["run"])
+    assert "--error" not in str(by_name[ORG_SEMGREP_SCAN]["run"])
+
+
+def test_standards_installs_semgrep_pinned_from_the_tooling_checkout() -> None:
+    """uv is SHA pinned and Semgrep installs with hashes from the tooling commit's lockfile."""
+    steps = standards_steps()
+    name, reference = str(steps[ORG_SEMGREP_SETUP]["uses"]).split("@", 1)
+    assert name == "astral-sh/setup-uv"
+    assert len(reference.split()[0]) == 40
+    install = steps[ORG_SEMGREP_INSTALL]
+    assert "--require-hashes" in str(install["run"])
+    assert install["working-directory"] == "${{ runner.temp }}"
+    environment = install["env"]
+    assert isinstance(environment, dict)
+    assert environment["UV_NO_CONFIG"] == "1"
+    assert environment["REQUIREMENTS"] == (
+        "${{ github.workspace }}/.standards-tooling/tools/semgrep/requirements.txt"
+    )
+    scan_environment = steps[ORG_SEMGREP_SCAN]["env"]
+    assert isinstance(scan_environment, dict)
+    assert scan_environment["SEMGREP_RULES"] == "${{ github.workspace }}/.standards-tooling/tools/semgrep/rules"
+    assert scan_environment["SEMGREP_SEND_METRICS"] == "off"
+    for step in load_steps(workflow_jobs("standards.yml")["standards"]):
+        options = step.get("with")
+        if str(step.get("uses", "")).startswith("actions/checkout@"):
+            assert isinstance(options, dict)
+            assert options["persist-credentials"] is False
+
+
+def run_terraform_detect(repository: Path, tmp_path: Path) -> str:
+    """Run standards.yml's Terraform detection step in a repository.
+
+    Args:
+        repository: A git repository to run the step in.
+        tmp_path: A scratch directory for the GITHUB_OUTPUT file.
+
+    Returns:
+        What the step wrote to GITHUB_OUTPUT.
+    """
+    script = standards_steps()[ORG_SEMGREP_DETECT]["run"]
+    assert isinstance(script, str)
+    github_output = tmp_path / "github_output"
+    github_output.write_text("", encoding="utf-8")
+    subprocess.run(  # noqa: S603
+        ["/bin/bash", "-c", script],
+        cwd=repository,
+        env={**os.environ, "GITHUB_OUTPUT": str(github_output)},
+        check=True,
+    )
+    return github_output.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"modules/org/main.tf": "", "README.md": ""}, "present=true\n"),
+        ({"main.tf": ""}, "present=true\n"),
+        ({"app.py": "", "main.tf.json": ""}, "present=false\n"),
+    ],
+)
+def test_standards_runs_the_org_semgrep_rules_only_on_tracked_terraform(
+    tmp_path: Path, files: dict[str, str], expected: str
+) -> None:
+    """Only a repository that tracks a *.tf file, at any depth, pays for the Semgrep run."""
+    repository = tmp_path / "caller"
+    for relative, content in files.items():
+        path = repository / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    (repository / "untracked.tf").write_text("", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    tracked = [relative for relative in files]
+    subprocess.run(["git", "-C", str(repository), "add", "--", *tracked], check=True)
+    assert run_terraform_detect(repository, tmp_path) == expected
+
+
+def test_ci_proves_the_standards_org_semgrep_run_on_its_fixtures() -> None:
+    """CI runs standards.yml's own step scripts on a finding and a clean caller fixture."""
+    jobs = workflow_jobs("ci.yml")
+    job = jobs["standards-org-semgrep"]
+    strategy = job["strategy"]
+    assert isinstance(strategy, dict)
+    assert strategy["matrix"] == {
+        "include": [
+            {"fixture": "finding", "expected-findings": 1},
+            {"fixture": "clean", "expected-findings": 0},
+        ]
+    }
+    finding = (ORG_SEMGREP_FIXTURES / "finding" / "main.tf").read_text(encoding="utf-8")
+    assert 'resource "google_organization_iam_binding"' in finding
+    clean = (ORG_SEMGREP_FIXTURES / "clean" / "main.tf").read_text(encoding="utf-8")
+    assert "google_organization_iam_binding" not in clean
+    assert "google_organization_iam_policy" not in clean
+    ci_steps = steps_by_name(job)
+    shared = standards_steps()
+    for name in ORG_SEMGREP_SHARED_STEPS:
+        assert ci_steps[name]["run"] == shared[name]["run"], name
+        assert "continue-on-error" not in ci_steps[name], name
+    assert "Expect the fixture's findings as annotations" in ci_steps
+    gate = jobs["all-checks-passed"]
+    needs = gate["needs"]
+    assert isinstance(needs, list)
+    assert "standards-org-semgrep" in needs

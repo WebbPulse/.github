@@ -2167,7 +2167,7 @@ summary say `read-only`, so a reader of the production check knows what was veri
 
 **Signed-in read-only on main.** Since 3.143.0 (PLAT-752). `read-only-signed-in: true` lets
 a read-only production run sign in as the durable e2e user for the tests marked
-`e2e_signed_in_read_only` (webbpulse-python 0.215.0 or later), and still make no mutations.
+`e2e_signed_in_read_only` (webbpulse-python 0.206.0 or later), and still make no mutations.
 It is honoured only when all of these hold: the gate decided the run is read only,
 `github.ref` is `refs/heads/main`, the event is not `pull_request` or `pull_request_target`,
 a `workflow_run` trigger came from this repository's `main` and not from a pull request, and
@@ -4440,6 +4440,36 @@ every exception that allowed one.
 The workflow has `permissions: contents: read`, a 15 minute timeout, and a `concurrency`
 group per caller workflow and ref that cancels superseded runs. shellcheck and PyYAML are
 installed from the hash-locked `shellcheck-py` and `pyyaml` wheels.
+
+### Org Semgrep rules on Terraform
+
+Since 3.144.0 (PLAT-764). The estate's own Semgrep rules under
+[`tools/semgrep/rules`](../../tools/semgrep/rules), today SEC-64's
+`gcp-org-iam-authoritative` and `gcp-org-iam-member-organization-admin`, also run here,
+because [`code-scanning.yml`](#code-scanningyml) skips private repositories and some of
+them, such as WebbPulse-Platform, run only this workflow. After the standards check, a
+step lists the caller's tracked `*.tf` files with `git ls-files`; a repository that tracks
+none skips every Semgrep step and pays nothing. Otherwise the job:
+
+- sets up uv with the SHA-pinned `astral-sh/setup-uv` and installs Semgrep with
+  `--require-hashes` from `tools/semgrep/requirements.txt` in the tooling checkout, from
+  `$RUNNER_TEMP` with `UV_NO_CONFIG=1`, so the caller's uv settings cannot break it;
+- runs `semgrep scan --metrics=off` with only the org rules over exactly those tracked
+  files, so the default ignore list does not drop Terraform under `tests/`;
+- runs `tools/semgrep/sarif_gate.py --fail-on none --annotate`, which prints each finding
+  as a warning annotation on its file and line and writes a findings-per-level table to
+  the step summary.
+
+The run is report-only (PLAT-726): every Semgrep step has `continue-on-error: true` and its
+own timeout, so neither a finding nor a failed install or scan changes the job's result.
+There is no input to turn it off or to make it fail; to silence one finding, add a
+`nosemgrep` directive on its line. Nothing is uploaded to code scanning and no permission
+beyond `contents: read` is added.
+
+CI proves it with the `standards-org-semgrep` job: it builds a caller repository from
+[`tests/fixtures/standards-org-semgrep`](../../tests/fixtures/standards-org-semgrep),
+runs the same step scripts, and expects one `gcp-org-iam-authoritative` annotation on the
+`finding` fixture and none on `clean`, with the report step passing in both.
 
 ### Inputs
 

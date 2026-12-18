@@ -112,3 +112,80 @@ def test_writes_the_job_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert "| error | 2 |" in text
     assert "| warning | 3 |" in text
     assert "Fail on: `error`." in text
+
+
+LOCATED: dict[str, object] = {
+    "version": "2.1.0",
+    "runs": [
+        {
+            "tool": {
+                "driver": {
+                    "name": "Semgrep OSS",
+                    "rules": [
+                        {
+                            "id": "tmp.tools.semgrep.rules.gcp-org-iam-authoritative",
+                            "defaultConfiguration": {"level": "warning"},
+                        },
+                        {"id": "rule.style", "defaultConfiguration": {"level": "note"}},
+                    ],
+                }
+            },
+            "results": [
+                {
+                    "ruleId": "tmp.tools.semgrep.rules.gcp-org-iam-authoritative",
+                    "message": {"text": "Authoritative: 100% of bindings,\nincluding break-glass."},
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": "infra/org,iam:main.tf"},
+                                "region": {"startLine": 7},
+                            }
+                        }
+                    ],
+                },
+                {"ruleId": "rule.style", "level": "error", "message": {"text": "Escalated."}},
+                {"ruleId": "rule.style"},
+            ],
+        }
+    ],
+}
+
+
+def test_annotations_name_the_file_line_and_short_rule_id() -> None:
+    """Each result becomes a workflow command at its level, with properties and message escaped."""
+    assert sarif_gate.annotations(LOCATED) == [
+        "::warning file=infra/org%2Ciam%3Amain.tf,line=7,title=gcp-org-iam-authoritative"
+        "::Authoritative: 100%25 of bindings,%0Aincluding break-glass.",
+        "::error title=style::Escalated.",
+        "::notice title=style::Semgrep finding.",
+    ]
+
+
+def test_annotations_of_a_clean_log_are_empty() -> None:
+    """A log without results renders no annotation."""
+    clean = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "Semgrep OSS"}}, "results": []}]}
+
+    assert sarif_gate.annotations(clean) == []
+
+
+def test_annotate_prints_annotations_and_still_passes_report_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--annotate prints one command per finding and fail-on none keeps the exit status 0."""
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    assert sarif_gate.main([str(_write(tmp_path, LOCATED)), "--fail-on", "none", "--annotate"]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if line.startswith("::")] == sarif_gate.annotations(LOCATED)
+
+
+def test_annotations_are_off_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without --annotate only the summary table is printed."""
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+
+    sarif_gate.main([str(_write(tmp_path, LOCATED))])
+
+    assert not any(line.startswith("::") for line in capsys.readouterr().out.splitlines())

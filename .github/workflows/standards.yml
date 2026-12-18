@@ -66,3 +66,67 @@ jobs:
         uses: ./.standards-tooling/actions/standards
         with:
           allowlist: ${{ inputs.allowlist }}
+
+      - name: Find tracked Terraform files
+        id: terraform-files
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          files="$(git ls-files -- '*.tf')"
+          if [ -n "$files" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up uv for the org Semgrep rules
+        if: ${{ !cancelled() && steps.terraform-files.outputs.present == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: .standards-tooling/tools/semgrep/requirements.txt
+
+      - name: Install Semgrep from its lockfile
+        id: org-semgrep-install
+        if: ${{ !cancelled() && steps.terraform-files.outputs.present == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          UV_NO_CONFIG: "1"
+          REQUIREMENTS: ${{ github.workspace }}/.standards-tooling/tools/semgrep/requirements.txt
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/org-semgrep-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/org-semgrep-venv" uv pip install --require-hashes -r "$REQUIREMENTS"
+
+      - name: Run the org Semgrep rules on the Terraform files, report-only
+        id: org-semgrep
+        if: ${{ !cancelled() && steps.org-semgrep-install.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          SEMGREP_RULES: ${{ github.workspace }}/.standards-tooling/tools/semgrep/rules
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: |
+          set -euo pipefail
+          mapfile -d '' files < <(git ls-files -z -- '*.tf')
+          "$RUNNER_TEMP/org-semgrep-venv/bin/semgrep" scan --metrics=off --config "$SEMGREP_RULES" \
+            --sarif-output "$RUNNER_TEMP/org-semgrep.sarif" "${files[@]}"
+
+      - name: Report the org Semgrep findings
+        if: ${{ !cancelled() && steps.org-semgrep.outcome == 'success' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          SARIF_GATE: ${{ github.workspace }}/.standards-tooling/tools/semgrep/sarif_gate.py
+        run: python3 "$SARIF_GATE" "$RUNNER_TEMP/org-semgrep.sarif" --fail-on none --annotate
