@@ -51,9 +51,10 @@ on:
           yaml.github-actions.security.secrets-inherit.secrets-inherit
       tooling-ref:
         description: >-
-          Ref of WebbPulse/.github whose tools/semgrep runs. Empty, the default, uses the
-          commit this workflow was called at (job.workflow_sha). On WebbPulse/.github
-          itself the commit under test is used instead.
+          Ref of WebbPulse/.github whose tools/semgrep and tools/code-scanning run.
+          Empty, the default, uses the commit this workflow was called at
+          (job.workflow_sha). On WebbPulse/.github itself the commit under test is used
+          instead.
         type: string
         required: false
         default: ""
@@ -157,10 +158,47 @@ jobs:
           queries: ${{ inputs.codeql-queries }}
 
       - name: Analyse with CodeQL
+        id: analyze
         uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:${{ matrix.language }}
           upload: ${{ needs.detect.outputs.upload == 'true' && 'always' || 'never' }}
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        if: ${{ steps.analyze.outputs.sarif-id != '' }}
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the code scanning tooling
+        if: ${{ steps.analyze.outputs.sarif-id != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .code-scanning-tooling
+          persist-credentials: false
+          sparse-checkout: tools/code-scanning
+          sparse-checkout-cone-mode: false
+
+      - name: Check the CodeQL analysis for processing errors
+        if: ${{ steps.analyze.outputs.sarif-id != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SARIF_ID: ${{ steps.analyze.outputs.sarif-id }}
+        run: |
+          set -euo pipefail
+          mv .code-scanning-tooling/tools/code-scanning "$RUNNER_TEMP/code-scanning-tools"
+          rm -rf .code-scanning-tooling
+          python3 "$RUNNER_TEMP/code-scanning-tools/analysis_check.py" --repository "$REPOSITORY" --sarif-id "$SARIF_ID"
 
   semgrep:
     name: Semgrep
@@ -195,13 +233,16 @@ jobs:
           ref: ${{ steps.tooling-ref.outputs.ref }}
           path: .semgrep-tooling
           persist-credentials: false
-          sparse-checkout: tools/semgrep
+          sparse-checkout: |
+            tools/semgrep
+            tools/code-scanning
           sparse-checkout-cone-mode: false
 
       - name: Move the tooling out of the checkout
         run: |
           set -euo pipefail
           mv .semgrep-tooling/tools/semgrep "$RUNNER_TEMP/semgrep-tools"
+          mv .semgrep-tooling/tools/code-scanning "$RUNNER_TEMP/code-scanning-tools"
           rm -rf .semgrep-tooling
 
       - name: Set up uv
@@ -251,8 +292,17 @@ jobs:
         run: python3 "$RUNNER_TEMP/semgrep-tools/sarif_gate.py" "$RUNNER_TEMP/semgrep.sarif" --fail-on "$FAIL_ON"
 
       - name: Upload Semgrep results to code scanning
+        id: upload
         if: ${{ !cancelled() && steps.semgrep.outcome == 'success' && needs.detect.outputs.upload == 'true' }}
         uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: ${{ runner.temp }}/semgrep.sarif
           category: semgrep
+
+      - name: Check the Semgrep analysis for processing errors
+        if: ${{ !cancelled() && steps.upload.outputs.sarif-id != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SARIF_ID: ${{ steps.upload.outputs.sarif-id }}
+        run: python3 "$RUNNER_TEMP/code-scanning-tools/analysis_check.py" --repository "$REPOSITORY" --sarif-id "$SARIF_ID"

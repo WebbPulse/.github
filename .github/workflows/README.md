@@ -3114,6 +3114,22 @@ gets a read-only token, so its analysis runs but nothing is uploaded.
 Only the CodeQL and Semgrep jobs hold `security-events: write`; the workflow default and the
 detect job hold `contents: read`.
 
+### Analysis error check
+
+Since 3.147.0 (PLAT-825), each job that uploads SARIF then runs
+`tools/code-scanning/analysis_check.py` on the upload's `sarif-id`. It reads
+`GET /repos/{repo}/code-scanning/analyses?sarif_id=<id>` and fails the job, naming the SARIF
+id and the error text, when any analysis carries a non-empty `error`. The upload actions'
+`wait-for-processing` does not catch this: it polls the SARIF upload, which on
+webbpulse-python #405 reported `processing_status: complete` with no errors while its analysis
+held `error: "Unknown Error"` and 0 results, and the `Semgrep OSS` check sat queued for over
+an hour. The check waits up to 120 seconds, reading every 10, while no analysis exists yet. An
+analysis that never appears, or an API read that keeps failing, prints a warning and passes,
+so the check is not a new flaky gate. It uses the job's own token; the `security-events: write`
+the upload already needs covers the read. The CodeQL job checks the tooling out only after
+`analyze`, so CodeQL never scans it, and a fork pull request uploads nothing, so the check is
+skipped.
+
 The workflow is **report-only by default**. Findings land in the repository's code scanning
 alerts and never fail CodeQL; Semgrep fails only when `semgrep-fail-on` is `error` or
 `warning` and a finding reaches that level. Keep the jobs out of `all-checks-passed` until a
@@ -3127,7 +3143,7 @@ and `test/` directories, so findings come from product code.
 | `semgrep-configs` | `p/ci p/python p/typescript p/golang p/terraform p/github-actions` | Semgrep registry rulesets or config paths |
 | `semgrep-fail-on` | `none` | `none`, `error` or `warning` |
 | `semgrep-exclude-rules` | the five rules below | Semgrep rule IDs to skip, separated by whitespace, each passed as `--exclude-rule`; empty runs every rule. Since 3.106.0 |
-| `tooling-ref` | `""` | Ref of this repository whose `tools/semgrep` runs; empty uses `job.workflow_sha` |
+| `tooling-ref` | `""` | Ref of this repository whose `tools/semgrep` and `tools/code-scanning` run; empty uses `job.workflow_sha` |
 
 ### Excluded Semgrep rules
 
