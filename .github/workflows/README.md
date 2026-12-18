@@ -4688,8 +4688,12 @@ remembers to cut a release. Since 3.79.0 (PLAT-505) it also merges the open rele
 every product that opts in, once every gate is green. It is not a reusable workflow: it
 runs here, in WebbPulse/.github, and needs nothing from the products.
 
-The schedule is `23 10 * * *` UTC, 02:23 Pacific in winter and 03:23 in summer (GitHub
-cron has no time zone). Since 3.79.0 (PLAT-505); it was 15:23 UTC daily.
+The schedule is `7 4 * * *` and `37 5 * * *` in `America/Los_Angeles`, through the
+schedule's `timezone` key, so it runs at 04:07 and 05:37 Pacific all year: 12:07 and 13:37
+UTC in winter, 11:07 and 12:37 in summer. `merge` runs before `plan`, so a release the
+first run opens is merged by the second once its gates are green, and production gets it
+in the early morning. Both minutes are off the hour, where GitHub drops fewer scheduled
+runs. Since PLAT-747; it was `23 10 * * *` and `23 16 * * *` UTC.
 
 ### Jobs
 
