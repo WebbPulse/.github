@@ -3,8 +3,10 @@
 code-scanning.yml runs Semgrep without `--error`, so a finding never fails the scan itself.
 This script reads the SARIF it wrote, counts the findings at each SARIF level, writes a job
 summary table, and exits non-zero only when the caller asked to fail on a level and at least
-one finding reaches it. It uses only the standard library, so the workflow runs it with the
-runner's Python and installs nothing.
+one finding reaches it. With `--annotate` it also prints one workflow command per finding, so
+each shows as an annotation on its file and line; standards.yml uses that for its report-only
+org rules run, where code scanning is not available. It uses only the standard library, so
+the workflow runs it with the runner's Python and installs nothing.
 """
 
 from __future__ import annotations
@@ -20,10 +22,17 @@ from typing import Literal, cast
 
 Level = Literal["error", "warning", "note", "none"]
 FailOn = Literal["none", "error", "warning"]
+Command = Literal["error", "warning", "notice"]
 
 LEVELS: tuple[Level, ...] = ("error", "warning", "note", "none")
 FAIL_ON_CHOICES: tuple[FailOn, ...] = ("none", "error", "warning")
 DEFAULT_LEVEL: Level = "warning"
+COMMANDS: dict[Level, Command] = {
+    "error": "error",
+    "warning": "warning",
+    "note": "notice",
+    "none": "notice",
+}
 
 
 def _as_mapping(value: object) -> Mapping[str, object]:
@@ -69,6 +78,43 @@ def _level(value: object) -> Level | None:
     return None
 
 
+def _rule_levels(run: Mapping[str, object]) -> dict[str, Level]:
+    """Read the default level each rule of a SARIF run declares.
+
+    Args:
+        run: One run of a SARIF log.
+
+    Returns:
+        A mapping from rule ID to the level its `defaultConfiguration` names.
+    """
+    driver = _as_mapping(_as_mapping(run.get("tool")).get("driver"))
+    rule_levels: dict[str, Level] = {}
+    for rule in _as_list(driver.get("rules")):
+        rule_map = _as_mapping(rule)
+        rule_id = rule_map.get("id")
+        level = _level(_as_mapping(rule_map.get("defaultConfiguration")).get("level"))
+        if isinstance(rule_id, str) and level is not None:
+            rule_levels[rule_id] = level
+    return rule_levels
+
+
+def _effective_level(result: Mapping[str, object], rule_levels: Mapping[str, Level]) -> Level:
+    """Resolve the level of one SARIF result.
+
+    Args:
+        result: One result of a SARIF run.
+        rule_levels: The run's rule default levels, from _rule_levels.
+
+    Returns:
+        The result's own level, else its rule's default level, else SARIF's default.
+    """
+    level = _level(result.get("level"))
+    if level is not None:
+        return level
+    rule_id = result.get("ruleId")
+    return rule_levels.get(rule_id, DEFAULT_LEVEL) if isinstance(rule_id, str) else DEFAULT_LEVEL
+
+
 def count_levels(sarif: Mapping[str, object]) -> Counter[Level]:
     """Count the results of every run in a SARIF log by their effective level.
 
@@ -84,22 +130,84 @@ def count_levels(sarif: Mapping[str, object]) -> Counter[Level]:
     counts: Counter[Level] = Counter()
     for run in _as_list(sarif.get("runs")):
         run_map = _as_mapping(run)
-        driver = _as_mapping(_as_mapping(run_map.get("tool")).get("driver"))
-        rule_levels: dict[str, Level] = {}
-        for rule in _as_list(driver.get("rules")):
-            rule_map = _as_mapping(rule)
-            rule_id = rule_map.get("id")
-            level = _level(_as_mapping(rule_map.get("defaultConfiguration")).get("level"))
-            if isinstance(rule_id, str) and level is not None:
-                rule_levels[rule_id] = level
+        rule_levels = _rule_levels(run_map)
+        for result in _as_list(run_map.get("results")):
+            counts[_effective_level(_as_mapping(result), rule_levels)] += 1
+    return counts
+
+
+def _escape_data(value: str) -> str:
+    """Escape the message of a workflow command.
+
+    Args:
+        value: The raw message text.
+
+    Returns:
+        The text with `%`, carriage returns and newlines percent-encoded.
+    """
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_property(value: str) -> str:
+    """Escape a property value of a workflow command.
+
+    Args:
+        value: The raw property value.
+
+    Returns:
+        The value escaped as a message, with `:` and `,` percent-encoded as well.
+    """
+    return _escape_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
+def _annotation(result: Mapping[str, object], level: Level) -> str:
+    """Render one SARIF result as a workflow command annotation.
+
+    The title is the last dotted segment of the rule ID, because Semgrep prefixes the IDs of
+    rules loaded from a path with that path.
+
+    Args:
+        result: One result of a SARIF run.
+        level: The result's effective level.
+
+    Returns:
+        A `::error`, `::warning` or `::notice` line naming the file, line and rule.
+    """
+    properties: list[str] = []
+    locations = _as_list(result.get("locations"))
+    physical = _as_mapping(_as_mapping(locations[0]).get("physicalLocation")) if locations else {}
+    uri = _as_mapping(physical.get("artifactLocation")).get("uri")
+    if isinstance(uri, str) and uri:
+        properties.append(f"file={_escape_property(uri)}")
+        line = _as_mapping(physical.get("region")).get("startLine")
+        if isinstance(line, int) and not isinstance(line, bool):
+            properties.append(f"line={line}")
+    rule_id = result.get("ruleId")
+    if isinstance(rule_id, str) and rule_id:
+        properties.append(f"title={_escape_property(rule_id.rsplit('.', 1)[-1])}")
+    text = _as_mapping(result.get("message")).get("text")
+    message = text if isinstance(text, str) and text else "Semgrep finding."
+    joined = f" {','.join(properties)}" if properties else ""
+    return f"::{COMMANDS[level]}{joined}::{_escape_data(message)}"
+
+
+def annotations(sarif: Mapping[str, object]) -> list[str]:
+    """Render every result of a SARIF log as a workflow command annotation.
+
+    Args:
+        sarif: The parsed SARIF log.
+
+    Returns:
+        One annotation line per result, in log order, at the result's effective level.
+    """
+    lines: list[str] = []
+    for run in _as_list(sarif.get("runs")):
+        run_map = _as_mapping(run)
+        rule_levels = _rule_levels(run_map)
         for result in _as_list(run_map.get("results")):
             result_map = _as_mapping(result)
-            level = _level(result_map.get("level"))
-            if level is None:
-                rule_id = result_map.get("ruleId")
-                level = rule_levels.get(rule_id, DEFAULT_LEVEL) if isinstance(rule_id, str) else DEFAULT_LEVEL
-            counts[level] += 1
-    return counts
+            lines.append(_annotation(result_map, _effective_level(result_map, rule_levels)))
+    return lines
 
 
 def failing_count(counts: Counter[Level], fail_on: FailOn) -> int:
@@ -148,13 +256,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sarif", type=Path, help="The SARIF file Semgrep wrote.")
     parser.add_argument("--fail-on", choices=FAIL_ON_CHOICES, default="none")
+    parser.add_argument(
+        "--annotate",
+        action="store_true",
+        help="Also print each finding as a workflow command annotation on its file and line.",
+    )
     args = parser.parse_args(argv)
     sarif_path = cast("Path", args.sarif)
     fail_on = cast("FailOn", args.fail_on)
+    annotate = bool(args.annotate)
 
     with sarif_path.open(encoding="utf-8") as handle:
         sarif = _as_mapping(json.load(handle))
     counts = count_levels(sarif)
+    if annotate:
+        for line in annotations(sarif):
+            print(line)
     summary = summary_markdown(counts, fail_on)
     print(summary)
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
