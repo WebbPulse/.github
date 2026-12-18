@@ -14,9 +14,9 @@ import pytest
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "lambda-domains-deploy.yml"
-DEPLOY_CHAIN_END = "smoke-domains"
-MAX_SINGLE_DOMAIN_CHAIN = 5
-MAX_MULTI_DOMAIN_CHAIN = 6
+IMAGE_DEPLOY_WORKFLOW = WORKFLOW.parent / "lambda-image-deploy.yml"
+DEPLOY_CHAIN_END = "deploy-images"
+MAX_DEPLOY_CHAIN = 3
 OUTPUTS = {
     "environment",
     "env-slug",
@@ -189,17 +189,20 @@ def run_matrix(tmp_path: Path, domains: list[str]) -> dict[str, str]:
     return dict(pairs)
 
 
-def test_a_single_domain_deploy_runs_at_most_five_jobs_in_series() -> None:
-    """One affected domain skips the warm up and reaches the smoke test in five jobs."""
-    assert chain_length(DEPLOY_CHAIN_END, frozenset({"warm-base-image"})) <= MAX_SINGLE_DOMAIN_CHAIN
+def test_a_deploy_reaches_the_smoke_test_in_three_jobs_in_series() -> None:
+    """Resolve, build and deploy are the whole chain, whatever the number of domains."""
+    assert chain_length(DEPLOY_CHAIN_END, frozenset()) == MAX_DEPLOY_CHAIN
+    assert needs("build-images") == ["resolve-env"]
+    assert needs(DEPLOY_CHAIN_END) == ["resolve-env", "build-images"]
 
 
-def test_a_multi_domain_deploy_runs_at_most_six_jobs_in_series() -> None:
-    """Several affected domains keep the warm up and still reach the smoke test in six jobs."""
-    assert chain_length(DEPLOY_CHAIN_END, frozenset()) <= MAX_MULTI_DOMAIN_CHAIN
+def test_the_plane_follow_up_hangs_off_the_deploy_job() -> None:
+    """The opt in plane jobs add at most two hops after the deploy."""
+    assert chain_length("deploy-new-functions", frozenset()) == MAX_DEPLOY_CHAIN + 2
+    assert needs("new-functions") == ["resolve-env", DEPLOY_CHAIN_END]
 
 
-@pytest.mark.parametrize("job", ["affected", "existing-functions"])
+@pytest.mark.parametrize("job", ["affected", "existing-functions", "warm-base-image", "image-map", "smoke-domains"])
 def test_the_pass_through_jobs_are_gone(job: str) -> None:
     """The jobs that only handed outputs along are folded into their neighbours."""
     assert job not in jobs()
@@ -237,10 +240,23 @@ def test_no_job_asks_for_a_permission_callers_do_not_grant() -> None:
         assert set(permissions) <= CALLER_PERMISSIONS, job
 
 
-def test_the_warm_up_is_skipped_for_a_single_leg() -> None:
-    """The warm up waits on the resolve job's leg count and skips one leg."""
-    condition = str(jobs()["warm-base-image"]["if"])
-    assert "needs.resolve-env.outputs.leg-count != '1'" in condition
+def test_the_warm_up_is_a_resolve_step_skipped_for_a_single_leg() -> None:
+    """The warm up runs inside the resolve job, honours its input and skips one leg."""
+    warm = step("resolve-env", "warm")
+    assert warm["uses"] == "WebbPulse/.github/actions/base-image-cache@v3"
+    condition = str(warm["if"])
+    assert "steps.matrix.outputs.leg-count != '1'" in condition
+    assert "inputs.warm-base-image" in condition
+    assert "steps.affected.outputs.any == 'true'" in condition
+    with_block = cast("dict[str, str]", warm["with"])
+    assert with_block["role-to-assume"] == "${{ steps.values.outputs.role-arn }}"
+
+
+def test_the_warm_up_input_still_defaults_on() -> None:
+    """The warm-base-image input keeps its boolean default of true."""
+    spec = call()["inputs"]["warm-base-image"]
+    assert spec["type"] == "boolean"
+    assert spec["default"] is True
 
 
 @pytest.mark.parametrize(
@@ -264,6 +280,57 @@ def test_the_domain_resolution_steps_only_run_when_building_is_enabled() -> None
 
 def test_the_existence_filter_only_runs_when_deploying_is_enabled() -> None:
     """The image map job probes Lambda only on a deploy enabled run with a non-empty map."""
-    condition = str(step("image-map", "filter")["if"])
+    condition = str(step(DEPLOY_CHAIN_END, "filter")["if"])
     assert "needs.resolve-env.outputs.deploy-enabled == 'true'" in condition
     assert "steps.map.outputs.function-image-map != '{}'" in condition
+
+
+def test_the_deploy_job_updates_the_code_exactly_as_lambda_image_deploy_does() -> None:
+    """The inlined update script is byte for byte the one lambda-image-deploy.yml runs."""
+    shared = yaml.safe_load(IMAGE_DEPLOY_WORKFLOW.read_text(encoding="utf-8"))
+    shared_steps = cast("list[dict[str, object]]", shared["jobs"]["deploy"]["steps"])
+    shared_update = next(entry for entry in shared_steps if entry.get("name") == "Update the function code")
+    update = step(DEPLOY_CHAIN_END, "update")
+    assert update["run"] == shared_update["run"]
+    assert cast("dict[str, str]", update["env"])["TARGETS"] == "${{ steps.filter.outputs.function-image-map }}"
+    assert "steps.filter.outputs.function-image-map != '{}'" in str(update["if"])
+
+
+def test_the_deploy_job_keeps_the_deploy_identity_and_lock() -> None:
+    """One environment bound job assumes the resolved role and holds the shared deploy lock."""
+    deploy = jobs()[DEPLOY_CHAIN_END]
+    assert "uses" not in deploy
+    assert deploy["environment"] == "${{ needs.resolve-env.outputs.name }}"
+    assert deploy["permissions"] == {"contents": "read", "id-token": "write"}
+    steps = cast("list[dict[str, object]]", deploy["steps"])
+    roles = {
+        cast("dict[str, str]", entry["with"])["role-to-assume"]
+        for entry in steps
+        if str(entry.get("uses", "")).startswith("aws-actions/configure-aws-credentials@")
+    }
+    assert roles == {"${{ needs.resolve-env.outputs.role-arn }}"}
+    concurrency = cast("dict[str, object]", deploy["concurrency"])
+    assert concurrency["cancel-in-progress"] is False
+    shared_group = cast("dict[str, str]", jobs()["deploy-new-functions"]["with"])["concurrency-group"]
+    inner = shared_group.removeprefix("${{ ").removesuffix(" }}")
+    assert f"needs.resolve-env.outputs.deploy-enabled == 'true' && ({inner})" in str(concurrency["group"])
+
+
+def test_the_smoke_test_runs_only_after_a_successful_update() -> None:
+    """The probe is gated on the update step and the run-smoke input."""
+    probe = next(
+        entry
+        for entry in cast("list[dict[str, object]]", jobs()[DEPLOY_CHAIN_END]["steps"])
+        if entry.get("name") == "Probe each deployed domain function"
+    )
+    assert probe["if"] == "steps.update.outcome == 'success' && inputs.run-smoke"
+    assert cast("dict[str, str]", probe["env"])["FUNCTION_IMAGE_MAP"] == "${{ steps.filter.outputs.function-image-map }}"
+
+
+def test_a_failed_smoke_test_does_not_hold_back_the_plane_follow_up() -> None:
+    """new-functions reads the update step's outcome, not the deploy job's result."""
+    condition = str(jobs()["new-functions"]["if"])
+    assert "needs.deploy-images.outputs.update-outcome != 'failure'" in condition
+    assert "needs.deploy-images.result != 'failure'" not in condition
+    outputs = cast("dict[str, str]", jobs()[DEPLOY_CHAIN_END]["outputs"])
+    assert outputs["update-outcome"] == "${{ steps.update.outcome }}"

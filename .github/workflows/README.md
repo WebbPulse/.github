@@ -1079,33 +1079,42 @@ lines builds exactly as before.
 
 ### The serial chain
 
-Each job boundary costs a runner pickup, which measured 5 to 120 seconds per hop on the
-Standupless deploys while most jobs ran for under 30 seconds. The pipeline was eight serial
-jobs and, since 3.120.0 (PLAT-536), is five for a single domain change and six for more than
-one domain:
+Each job boundary costs a runner pickup. On the Standupless staging deploys after 3.124.0
+the step time was flat at three to four minutes and all of the variance was pickup: at p50,
+pickup plus steps measured 0.5 minutes for `resolve-env`, 0.5 for `warm-base-image`, 2.4
+for the nine build legs, 1.0 (up to 4.0) for `image-map`, 0.9 for `deploy-images` and 0.8
+for `smoke-domains`. The pipeline was eight serial jobs, five or six since 3.120.0, and
+since 3.145.0 (PLAT-536) is three whatever the number of domains:
 
 | Before | After |
 | --- | --- |
-| `resolve-env`, `affected` | `resolve-env`: binds the environment, reads its variables, stamps the dependency layer and works out the affected domains |
-| `warm-base-image` | `warm-base-image`, only when more than one domain builds |
+| `resolve-env`, `affected`, `warm-base-image` | `resolve-env`: binds the environment, reads its variables, stamps the dependency layer, works out the affected domains and, when more than one domain builds, warms the base image cache |
 | `build-images` | `build-images` |
-| `image-map`, `existing-functions` | `image-map`: collects the manifests, then probes which functions exist |
-| `deploy-images` | `deploy-images` |
-| `smoke-domains` | `smoke-domains` |
+| `image-map`, `existing-functions`, `deploy-images`, `smoke-domains` | `deploy-images`: collects the manifests, probes which functions exist, points each existing function at its new image and smoke tests it |
 
-The warm up exists so the matrix legs restore the base image instead of each pulling it.
-A single leg warms the same cache itself in `container-image.yml`, so a separate job in
-front of it only adds a hop. `smoke-domains` stays its own job because `deploy-images` is a
-call to `lambda-image-deploy.yml`, which a job cannot add steps to. The workflow outputs, the
-inputs and the permissions a caller grants are unchanged.
+The warm up runs the same [`actions/base-image-cache`](#actionsbase-image-cache) step
+`base-image-cache.yml` runs, as a step of `resolve-env`, which already holds the
+environment, the role and the checkout. A single leg warms the same cache itself in
+`container-image.yml`, so the step is skipped then.
+
+`deploy-images` is a plain job rather than a call to `lambda-image-deploy.yml`, because a
+job that calls a reusable workflow can carry no steps before or after the call. Its update
+step runs the same script as `lambda-image-deploy.yml`, which a test holds byte for byte
+equal, with the same role, the same GitHub Environment, the same `contents: read` and
+`id-token: write`, and the same concurrency group, so a deploy still never overlaps another
+deploy or the `deploy-new-functions` call for the same environment. A run whose
+`deploy-enabled-variable` is off deploys nothing, so its job takes a per-run group instead
+and never queues behind a deploy. A failed smoke test still fails the run without holding
+back the plane follow up, which reads the update step's outcome rather than the job's
+result. The workflow outputs, the inputs and the permissions a caller grants are unchanged.
 
 **AWS calls retry adaptively.** The workflow sets `AWS_RETRY_MODE=adaptive` and `AWS_MAX_ATTEMPTS=10`, so Lambda control plane throttling (`TooManyRequestsException`) backs off client side instead of failing the job after the CLI default of 2 retries.
 
-It composes [`base-image-cache.yml`](#base-image-cacheyml),
-[`container-image.yml`](#container-imageyml) and
-[`lambda-image-deploy.yml`](#lambda-image-deployyml) rather than reimplementing any of
-them, and calls [`actions/affected-domains`](#actionsaffected-domains) for the diff. None
-of those contracts changed.
+It builds through [`container-image.yml`](#container-imageyml), warms through
+[`actions/base-image-cache`](#actionsbase-image-cache), deploys created functions through
+[`lambda-image-deploy.yml`](#lambda-image-deployyml) and calls
+[`actions/affected-domains`](#actionsaffected-domains) for the diff. None of those
+contracts changed.
 
 A caller is a trigger block and a `uses:`. Everything product specific is an input.
 
@@ -1120,7 +1129,7 @@ log lines. Those are the inputs below; everything else is now in one place.
 
 GitHub allows "a maximum of ten levels of workflows - that is, the top-level caller
 workflow and up to nine levels of reusable workflows". A product's `deploy-backend.yml` is
-level one, this workflow is level two, and the three workflows it calls are level three,
+level one, this workflow is level two, and the two workflows it calls are level three,
 so there are seven levels of headroom. A `strategy: matrix` on a job that `uses:` a
 reusable workflow is explicitly supported, which is what the build fan out relies on.
 
@@ -1132,10 +1141,10 @@ Two GitHub rules shape the design and are worth knowing before changing it:
   take the environment name through each called workflow's `environment` input instead.
 - **A matrix of reusable workflow calls collapses to one `needs` entry** whose `outputs`
   hold whichever leg finished last. The build legs therefore each upload a one file
-  manifest and `image-map` collects them, exactly as `container-image.yml` documents.
+  manifest and `deploy-images` collects them, exactly as `container-image.yml` documents.
 
 **The inner calls pin `@v3`, not the caller's ref.** A product that pins this workflow to an
-exact `v3.x.y` still runs the three composed workflows at whatever `v3` points to, because a
+exact `v3.x.y` still runs the composed workflows and actions at whatever `v3` points to, because a
 reusable workflow names its own dependencies. Moving the `v3` tag therefore changes what an
 exactly pinned caller runs one level down.
 
@@ -1168,7 +1177,7 @@ function-name-template: myproduct-terraform-{env-slug}-{domain}
 env-slug-map-json: '{"production": "prod"}'
 ```
 
-Substitution happens in Python, in the `resolve-env` and `image-map` jobs, because GitHub
+Substitution happens in Python, in the `resolve-env` and `deploy-images` jobs, because GitHub
 expressions have **no string replace function**; a `{domain}` template cannot be expanded
 in a `with:` block. The `resolve-env` job therefore emits a matrix of `{domain, repository}`
 objects and each build leg reads `matrix.leg.repository`.
@@ -1239,7 +1248,7 @@ unresolvable base both yield every domain.
 
 ### Functions the plane apply creates
 
-A function that does not exist yet is dropped from the deploy by the existence filter in `image-map` and
+A function that does not exist yet is dropped from the deploy by the existence filter in `deploy-images` and
 reported in the `missing-function-image-map` output. On its own that is the whole story,
 which suits a product that only ever creates functions ahead of the code.
 
@@ -1323,7 +1332,7 @@ environment both skip the wait, so a caller that sets neither behaves as before.
 | `codeartifact-repository` | string | `""` | Required with `codeartifact-domain`. |
 | `codeartifact-domain-owner-variable` | string | `CODEARTIFACT_DOMAIN_OWNER` | Environment variable holding the owning account id. |
 | `additional-ecr-registries` | string | `""` | Further registry account ids, for a cross account base image. |
-| `warm-base-image` | boolean | `true` | Run the warm up once before the matrix fans out. A single leg warms its own cache, so since 3.120.0 (PLAT-536) the job is skipped then. |
+| `warm-base-image` | boolean | `true` | Run the warm up once before the matrix fans out, as a `resolve-env` step since 3.145.0. A single leg warms its own cache, so since 3.120.0 (PLAT-536) the warm up is skipped then. |
 | `skip-if-tag-exists` | boolean | `true` | Skip a build whose immutable tag already resolves. |
 | `publish-version` | boolean | `true` | Publish a Lambda version after each update. |
 | `run-smoke` | boolean | `true` | Invoke each deployed function with a synthetic `GET /health`. |
