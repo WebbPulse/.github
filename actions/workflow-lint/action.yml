@@ -20,7 +20,8 @@ inputs:
       zizmor audits to run, separated by commas or whitespace, such as
       `template-injection`. Empty, the default, skips zizmor. zizmor runs offline at
       medium severity and above, over the tracked workflows, actions and Dependabot
-      configuration, honoring the repository's own zizmor.yml and ignore comments.
+      configuration, honoring ignore comments and the `ignore` lists of the
+      repository's own zizmor.yml; its `disable` and `config` settings are not used.
     required: false
     default: ""
   zizmor-enforce:
