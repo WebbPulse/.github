@@ -1832,6 +1832,56 @@ resolves the deploy environment from the branch and reads its target from that
 environment's variables, as `lambda-domains-deploy.yml` does, so a product's frontend
 deploy is one `uses:` call with no `resolve-env` job of its own.
 
+### Waiting for the backend
+
+Since 3.129.0 (PLAT-737). On 2026-12-17 a Standupless release's SPA went live at 10:09Z
+while its backend deploy was still waiting on a DynamoDB index apply, so the new frontend
+called the old API and every issue rendered empty fields. `backend-workflows` closes that
+gap: it names the product's backend deploy workflows, one per line, by their `name:`, for
+example `Deploy Backend`. When it is set, a `wait-backend` job runs first and the deploy
+job starts only if that job succeeded.
+
+The job reads the workflow runs on the same commit and branch
+(`GET /repos/{repo}/actions/runs?head_sha=...`) and takes the newest run of each named
+workflow, so a passing re-run supersedes a failed run:
+
+| The newest backend run | What the SPA deploy does |
+|---|---|
+| Concluded `success` (also `skipped` or `neutral`) | Deploys. The run's own jobs, including its Terraform apply wait and its `/health` smoke, all passed. |
+| Queued, waiting or in progress, for example held on a plane apply | Waits, reading again every `backend-poll-seconds`. |
+| Concluded anything else (`failure`, `cancelled`, `timed_out`, ...) | Fails with an error naming the run. Nothing is deployed. |
+| None on this commit and branch | Deploys: the backend's push path filter matched nothing, so it had nothing to deploy. A run is still expected for `backend-grace-seconds` (default 60) after this run was created, since runs for one push appear a few seconds apart. |
+
+The backend deploy workflows need no change: the run conclusion already carries the
+smoke result of `lambda-api-deploy.yml`, `lambda-domains-deploy.yml` and
+`lambda-image-deploy.yml`, and a commit with no backend change produces no run at all.
+Runs on another branch never count, so a staging run on the same sha cannot release a
+production SPA. A `workflow_dispatch` rollback deploys at once when the commit has no
+backend run, and still waits on one that is in progress.
+
+The wait is bounded by `backend-wait-minutes` (default 90, at most 110 inside the job's
+120 minute timeout) and polls no faster than every 120 seconds (`backend-poll-seconds`,
+PLAT-318). Running out of time fails the deploy. A 5xx or rate limited read is retried at
+the next poll; a 401, 403 or 404 fails at once.
+
+The wait job declares no `permissions` and inherits the calling job's grant, because a
+declared `actions: read` would fail every caller that does not grant it, even with the job
+skipped. A caller that sets `backend-workflows` therefore adds `actions: read` to its
+calling job; one that leaves it empty, the default, needs nothing new and deploys at once.
+
+```yaml
+jobs:
+  deploy-frontend:
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    uses: WebbPulse/.github/.github/workflows/spa-deploy.yml@v3
+    with:
+      aws-region: us-west-2
+      backend-workflows: Deploy Backend
+```
+
 ### Resolving the environment
 
 A job that `uses:` a reusable workflow can neither declare `environment:` nor read

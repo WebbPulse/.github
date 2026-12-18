@@ -217,6 +217,45 @@ on:
         type: string
         required: false
         default: ""
+      backend-workflows:
+        description: >-
+          Names of the backend deploy workflows, one per line, for example "Deploy Backend".
+          Set, a job first waits until the newest run of each on this commit and branch has
+          concluded success, so the SPA never goes live ahead of the API it calls; a run that
+          failed fails the deploy, and a workflow with no run for the commit had nothing to
+          deploy and is not waited on. Empty, the default, deploys at once. The calling job
+          must grant actions: read when this is set.
+        type: string
+        required: false
+        default: ""
+      backend-wait-minutes:
+        description: >-
+          Minutes the backend wait may take before it fails and nothing is deployed. At most
+          110, inside the wait job's 120 minute timeout.
+        type: number
+        required: false
+        default: 90
+      backend-poll-seconds:
+        description: "Seconds between workflow run reads while waiting on the backend. At least 120."
+        type: number
+        required: false
+        default: 120
+      backend-grace-seconds:
+        description: >-
+          Seconds after this run was created during which a backend workflow with no run on
+          the commit is still expected to appear, since runs for one push are created a few
+          seconds apart. Past it, no run means the backend had nothing to deploy.
+        type: number
+        required: false
+        default: 60
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/spa-deploy the backend wait checks out and
+          runs. Empty, the default, uses the commit this workflow was called at
+          (job.workflow_sha). On WebbPulse/.github itself the commit under test is used.
+        type: string
+        required: false
+        default: ""
     secrets:
       role-to-assume:
         description: >-
@@ -229,16 +268,61 @@ on:
           codeartifact-domain-owner-variable on the bound environment.
         required: false
 
-permissions:
-  contents: read
-
 concurrency:
   group: ${{ inputs.concurrency-group != '' && inputs.concurrency-group || format('spa-deploy-{0}-{1}', github.workflow, github.ref) }}
   cancel-in-progress: false
 
 jobs:
+  wait-backend:
+    name: Wait for the backend deploy
+    if: inputs.backend-workflows != ''
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 120
+    steps:
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the wait script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .spa-deploy-tooling
+          sparse-checkout: tools/spa-deploy
+          persist-credentials: false
+
+      - name: Wait for the backend deploy on this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKEND_WORKFLOWS: ${{ inputs.backend-workflows }}
+          WAIT_MINUTES: ${{ inputs.backend-wait-minutes }}
+          POLL_SECONDS: ${{ inputs.backend-poll-seconds }}
+          GRACE_SECONDS: ${{ inputs.backend-grace-seconds }}
+        run: |
+          set -euo pipefail
+          python3 .spa-deploy-tooling/tools/spa-deploy/backend_wait.py \
+            --repository "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --branch "$GITHUB_REF_NAME" \
+            --run-id "$GITHUB_RUN_ID" \
+            --workflows "$BACKEND_WORKFLOWS" \
+            --wait-minutes "$WAIT_MINUTES" \
+            --poll-seconds "$POLL_SECONDS" \
+            --grace-seconds "$GRACE_SECONDS"
+
   deploy:
     name: Build and deploy the SPA
+    needs: wait-backend
+    if: ${{ !cancelled() && (needs.wait-backend.result == 'success' || needs.wait-backend.result == 'skipped') }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
     environment: ${{ inputs.environment != '' && inputs.environment || inputs.s3-bucket == '' && (github.ref_name == inputs.production-branch && inputs.production-environment || inputs.staging-environment) || '' }}
