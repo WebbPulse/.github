@@ -4,7 +4,8 @@ description: >-
   checking every `run:` script, then enforces the CI standard actionlint does not
   cover: every third party `uses:` in a workflow or composite action is pinned to a
   full commit SHA, every `WebbPulse/.github` `uses:` is at `@v3`, every workflow declares top-level `permissions`, and every job
-  that runs steps declares `timeout-minutes`. Run it from the repository root after
+  that runs steps declares `timeout-minutes`. Optionally runs a chosen subset of
+  zizmor's audits, report-only unless enforced. Run it from the repository root after
   a checkout.
 
 inputs:
@@ -14,6 +15,20 @@ inputs:
       reusable workflows may be referenced by tag or branch instead of a commit SHA.
     required: false
     default: "WebbPulse"
+  zizmor-audits:
+    description: >-
+      zizmor audits to run, separated by commas or whitespace, such as
+      `template-injection`. Empty, the default, skips zizmor. zizmor runs offline at
+      medium severity and above, over the tracked workflows, actions and Dependabot
+      configuration, honoring the repository's own zizmor.yml and ignore comments.
+    required: false
+    default: ""
+  zizmor-enforce:
+    description: >-
+      Whether zizmor findings fail the job. "false", the default, reports them as
+      warning annotations and a step summary table and passes.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -62,3 +77,24 @@ runs:
         python "$WORKFLOW_LINT_SCRIPT" \
           --repo-root "$GITHUB_WORKSPACE" \
           --trusted-owners "$WORKFLOW_LINT_TRUSTED_OWNERS"
+
+    - name: Install zizmor
+      if: ${{ inputs.zizmor-audits != '' }}
+      shell: bash
+      env:
+        REQUIREMENTS: ${{ github.action_path }}/zizmor-requirements.txt
+      run: python -m pip install --disable-pip-version-check --quiet --require-hashes -r "$REQUIREMENTS"
+
+    - name: Audit workflows with zizmor
+      if: ${{ !cancelled() && inputs.zizmor-audits != '' }}
+      shell: bash
+      env:
+        ZIZMOR_AUDITS: ${{ inputs.zizmor-audits }}
+        ZIZMOR_ENFORCE: ${{ inputs.zizmor-enforce }}
+        ZIZMOR_AUDIT_SCRIPT: ${{ github.action_path }}/zizmor_audit.py
+      run: |
+        set -euo pipefail
+        python "$ZIZMOR_AUDIT_SCRIPT" \
+          --repo-root "$GITHUB_WORKSPACE" \
+          --audits "$ZIZMOR_AUDITS" \
+          --enforce "$ZIZMOR_ENFORCE"

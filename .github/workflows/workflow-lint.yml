@@ -19,6 +19,20 @@ on:
         type: string
         required: false
         default: ""
+      zizmor-audits:
+        description: >-
+          zizmor audits to run, separated by commas or whitespace, such as
+          `template-injection`. Empty, the default, skips zizmor.
+        type: string
+        required: false
+        default: ""
+      zizmor-enforce:
+        description: >-
+          Whether zizmor findings fail the job. False, the default, reports them as
+          warnings and a step summary table and passes.
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -63,3 +77,5 @@ jobs:
         uses: ./.workflow-lint-tooling/actions/workflow-lint
         with:
           trusted-owners: ${{ inputs.trusted-owners }}
+          zizmor-audits: ${{ inputs.zizmor-audits }}
+          zizmor-enforce: ${{ inputs.zizmor-enforce }}

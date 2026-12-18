@@ -3867,8 +3867,29 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
    - a job with `steps:` that declares no `timeout-minutes`. A job that calls a reusable
      workflow cannot carry one and is not checked.
 
-The second check runs even when actionlint fails, so one run reports everything. Inside
-Actions each finding is an error annotation on its line.
+3. Optionally, when `zizmor-audits` names any audits, runs **zizmor 1.33.1** (PLAT-228),
+   installed with `pip --require-hashes` from
+   [`zizmor-requirements.txt`](../../actions/workflow-lint/zizmor-requirements.txt), through
+   [`zizmor_audit.py`](../../actions/workflow-lint/zizmor_audit.py). zizmor runs
+   `--offline` at `--min-severity medium` over the tracked workflows, actions and
+   `.github/dependabot.yml`. Its configuration can only disable audits, so the script
+   writes a configuration that disables every audit in
+   [`zizmor-audits.txt`](../../actions/workflow-lint/zizmor-audits.txt) (the pinned
+   release's full list) except the chosen ones, merged over the caller's own
+   `zizmor.yml` or `.github/zizmor.yml` so its ignore rules still apply, and then keeps
+   only findings from the chosen audits. An audit name not in that list fails the step,
+   so a typo cannot silently audit nothing. A test checks the list against the pinned
+   zizmor binary, so a version bump that adds or renames an audit fails CI until the list
+   is updated.
+
+   zizmor is **report-only** by default (PLAT-726: new gates stay report-only until
+   calibrated in CI): findings print as warning annotations and a step summary table and
+   the job passes. Set `zizmor-enforce: true` to make them error annotations that fail
+   the job.
+
+The second and third checks run even when actionlint fails, so one run reports
+everything. Inside Actions each `workflow_lint.py` finding is an error annotation on its
+line.
 
 The workflow itself has `permissions: contents: read`, a 10 minute timeout, and a
 `concurrency` group per caller workflow and ref that cancels superseded runs.
@@ -3879,6 +3900,8 @@ The workflow itself has `permissions: contents: read`, a 10 minute timeout, and 
 | --- | --- | --- |
 | `trusted-owners` | `WebbPulse` | Owners, comma or whitespace separated, whose actions and reusable workflows may be referenced by tag or branch. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/workflow-lint` runs. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `zizmor-audits` | `""` | zizmor audits to run, comma or whitespace separated, such as `template-injection`. Empty skips zizmor. Since 3.136.0 (PLAT-228) |
+| `zizmor-enforce` | `false` | Whether zizmor findings fail the job. False reports them as warnings and a step summary table and passes. Since 3.136.0 (PLAT-228) |
 
 ### The caller
 
@@ -3887,6 +3910,17 @@ jobs:
   workflow-lint:
     name: Lint workflows
     uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
+```
+
+To audit for template injection as well, report-only at first:
+
+```yaml
+jobs:
+  workflow-lint:
+    name: Lint workflows
+    uses: WebbPulse/.github/.github/workflows/workflow-lint.yml@v3
+    with:
+      zizmor-audits: template-injection
 ```
 
 Add `workflow-lint` to the `needs:` of the repository's `all-checks-passed` job so the

@@ -14,6 +14,8 @@ jobs:
   workflow-lint:
     name: Lint workflows
     uses: ./.github/workflows/workflow-lint.yml
+    with:
+      zizmor-audits: template-injection
 
   dependency-pins:
     name: Dependency pins
