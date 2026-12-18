@@ -334,7 +334,6 @@ def target(
     auto_merge: bool | str = False,
     staging_workspace: str | None = STAGING_WORKSPACE,
     production_workspace: str | None = PRODUCTION_WORKSPACE,
-    frozen: bool = False,
     plan_allowlist: list[str] | None = None,
 ) -> dict[str, object]:
     """Build one configured repository.
@@ -345,7 +344,6 @@ def target(
         auto_merge: true, false or "dry-run", as repos.json spells it.
         staging_workspace: The plane workspace a good commit's apply runs in.
         production_workspace: The plane workspace whose plan gates the merge.
-        frozen: Whether the planner and the merger skip it.
         plan_allowlist: Address patterns the production plan may destroy or replace.
 
     Returns:
@@ -358,7 +356,6 @@ def target(
         "auto_merge": auto_merge,
         "staging_workspace": staging_workspace,
         "production_workspace": production_workspace,
-        "frozen": frozen,
         "plan_allowlist": tuple(plan_allowlist or ()),
     }
 
@@ -673,20 +670,6 @@ def test_an_older_or_unmerged_release_does_not_block_today() -> None:
     assert decide(api).outcome == "due"
 
 
-def test_a_frozen_repository_is_skipped_without_a_query() -> None:
-    """A frozen repository gets no release and is never queried, so nothing is superseded."""
-    api = FakeGitHub(responses(OTHER) | green(NEW, OTHER))
-
-    decisions = planner.plan(
-        api, [target(REPO, frozen=True), target(OTHER, "CAR-1")], NOW, SETTINGS
-    )
-
-    assert [decision.outcome for decision in decisions] == ["frozen", "due"]
-    assert not any(REPO in call for call in api.calls)
-    assert planner.matrix(decisions)[0]["repository"] == OTHER
-    assert len(planner.matrix(decisions)) == 1
-
-
 def test_a_rate_limit_stops_every_later_query() -> None:
     """Once GitHub refuses for the budget, the remaining repositories are not queried."""
     limited = planner.ApiError("GET x returned HTTP 403", status=403, rate_limited=True)
@@ -765,7 +748,8 @@ def write_config(tmp_path: Path, entries: list[object]) -> Path:
         ([{"repository": REPO, "team": "STUP"}], "needs a team and a tracking_issue"),
         ([target() | {"auto_merge": "yes"}], 'auto_merge must be true, false or "dry-run"'),
         ([target(staging_workspace="bad name")], "must be a workspace name"),
-        ([target() | {"frozen": "yes"}], "frozen must be true or false"),
+        ([target() | {"frozen": True}], "sets frozen, which is no longer supported"),
+        ([target() | {"frozen": False}], "sets frozen, which is no longer supported"),
         ([target() | {"plan_allowlist": "aws_s3_bucket.*"}], "plan_allowlist must be a list"),
         ([target() | {"plan_allowlist": [""]}], "plan_allowlist must be a list"),
     ],
@@ -787,16 +771,9 @@ def test_auto_merge_and_workspaces_are_optional_and_off_by_default(tmp_path: Pat
     assert loaded["production_workspace"] is None
 
 
-def test_the_shipped_config_merges_every_unfrozen_product_live() -> None:
-    """Each product has a tracking issue and auto-merges live, with an empty plan allowlist.
-
-    Repositories whose staging is frozen are skipped until the freeze lifts (PLAT-504).
-    """
+def test_the_shipped_config_merges_every_product_live() -> None:
+    """Each product has a tracking issue and auto-merges live, with an empty plan allowlist."""
     targets = planner.load_targets(TOOL / "repos.json")
-    assert sorted(entry["repository"] for entry in targets if entry["frozen"]) == [
-        "WebbPulse/Standupless",
-        "WebbPulse/WebbPulse-Terraform",
-    ]
     assert sorted(entry["repository"].split("/")[1] for entry in targets) == sorted(
         [
             "Standupless",
@@ -1502,48 +1479,6 @@ def test_the_merge_stage_keeps_a_dry_run_repository_dry_when_asked_for_live(
     assert merger.merges == []
     assert api.writes == []
     assert f"{REPO}: would-merge. Would merge #50." in capsys.readouterr().out
-
-
-def test_prepare_leaves_a_frozen_repository_out_of_the_merge_matrix(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A frozen repository opted in to auto-merge gets no merge job."""
-    config = write_config(
-        tmp_path,
-        [target(REPO, auto_merge=True, frozen=True), target(OTHER, "CAR-1", auto_merge=True)],
-    )
-    output = tmp_path / "output"
-    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-
-    code = planner.run(
-        ["--stage", "prepare", "--config", str(config), "--has-client-id", "true"],
-        FakeGitHub({}),
-    )
-
-    assert code == 0
-    assert json.loads(outputs(output)["merge-matrix"]) == [
-        {"repository": OTHER, "name": "Other", "mode": "live"}
-    ]
-
-
-def test_the_merge_stage_skips_a_frozen_repository(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The merge stage itself never judges or merges a frozen repository's release."""
-    config = write_config(tmp_path, [target(REPO, auto_merge=True, frozen=True)])
-    api = FakeGitHub(merge_bodies())
-    merger = FakeMerger(api)
-
-    code = planner.run(
-        ["--stage", "merge", "--config", str(config), "--repository", REPO, "--mode", "live"],
-        api,
-        merger=merger,
-    )
-
-    assert code == 0
-    assert merger.merges == []
-    assert api.calls == []
-    assert f"{REPO}: frozen." in capsys.readouterr().out
 
 
 def test_a_red_e2e_holds_a_product_with_a_staging_workspace() -> None:
