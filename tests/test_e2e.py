@@ -2247,13 +2247,41 @@ def test_deploy_check_fails_an_older_backend_when_enforced(tmp_path: Path) -> No
     assert f"::error::The backend at https://api.staging.example.com/health serves commit {OTHER_SHA}" in check.log
 
 
-@pytest.mark.parametrize("health", [{"status": "ok"}, {"commit": None}, {"commit": 7}, {"commit": "abc"}, {"commit": "C" * 40}, {"commit": "c" * 39}, {"commit": ""}, ["not", "an", "object"], "plain text"])
-def test_deploy_check_passes_and_says_so_when_health_has_no_commit(tmp_path: Path, health: object) -> None:
-    """A backend that does not report its commit yet passes, even enforced, with a notice."""
-    check = run_deploy_check(tmp_path, health, ENFORCE="true")
+NO_VALID_COMMIT = [
+    {"status": "ok"},
+    {"commit": None},
+    {"commit": 7},
+    {"commit": "abc"},
+    {"commit": "C" * 40},
+    {"commit": "c" * 39},
+    {"commit": ""},
+    ["not", "an", "object"],
+    "plain text",
+]
+
+
+@pytest.mark.parametrize("health", NO_VALID_COMMIT)
+def test_deploy_check_reports_a_health_without_a_commit_with_a_notice(tmp_path: Path, health: object) -> None:
+    """Report-only, a backend that does not report its commit yet passes with a notice."""
+    check = run_deploy_check(tmp_path, health)
     assert check.process.returncode == 0, check.log
     assert check.outputs == {"findings": ""}
-    assert "reports no 40 character lowercase hex commit" in check.log
+    assert "::notice::https://api.staging.example.com/health reports no 40 character lowercase hex commit" in check.log
+
+
+@pytest.mark.parametrize("health", NO_VALID_COMMIT)
+def test_deploy_check_fails_a_health_without_a_commit_when_enforced(tmp_path: Path, health: object) -> None:
+    """Enforced, a /health that answers without a valid commit is a finding that fails the step."""
+    check = run_deploy_check(tmp_path, health, ENFORCE="true")
+    assert check.process.returncode == 1, check.log
+    expected = (
+        "https://api.staging.example.com/health reports no 40 character lowercase hex commit, so this run cannot "
+        f"tell whether the backend serves the verified commit {SHA}. enforce-deploy-sha needs /health to report "
+        "the full sha the backend was built from as commit."
+    )
+    assert check.outputs["findings"] == expected
+    assert f"::error::{expected}" in check.log
+    assert "::notice::" not in check.log
 
 
 def test_deploy_check_leaves_an_unreachable_backend_to_the_suite(tmp_path: Path) -> None:
