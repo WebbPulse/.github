@@ -315,6 +315,39 @@ jobs:
             exit 1
           fi
 
+  semgrep-org-rules:
+    name: Semgrep org rules against their fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.14"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: tools/semgrep/requirements.txt
+
+      - name: Install Semgrep from its lockfile
+        env:
+          UV_NO_CONFIG: "1"
+        run: |
+          set -euo pipefail
+          uv venv "$RUNNER_TEMP/semgrep-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r tools/semgrep/requirements.txt
+          echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Test the org rules against their annotated fixtures
+        env:
+          SEMGREP_SEND_METRICS: "off"
+          SEMGREP_ENABLE_VERSION_CHECK: "0"
+        run: semgrep --test --metrics=off --config tools/semgrep/rules tests/fixtures/semgrep-org-rules
+
   action-tests:
     name: Test composite actions
     runs-on: ubuntu-latest
@@ -347,7 +380,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, semgrep-org-rules, action-tests]
     if: always()
     steps:
       - name: Check out the all-needs-passed action

@@ -22,8 +22,9 @@ on:
       semgrep-configs:
         description: >-
           Semgrep registry rulesets or config paths, separated by whitespace. Registry
-          rulesets are fetched anonymously; nothing here logs in to Semgrep. A
-          .semgrep/ directory at the repository root is added when present.
+          rulesets are fetched anonymously; nothing here logs in to Semgrep. The
+          estate's own rules under tools/semgrep/rules in WebbPulse/.github always run,
+          and a .semgrep/ directory at the repository root is added when present.
         type: string
         required: false
         default: "p/ci p/python p/typescript p/golang p/terraform p/github-actions"
@@ -230,17 +231,13 @@ jobs:
           SEMGREP_ENABLE_VERSION_CHECK: "0"
         run: |
           set -euo pipefail
-          args=()
+          args=(--config "$RUNNER_TEMP/semgrep-tools/rules")
           read -r -a configs <<< "$SEMGREP_CONFIGS"
           for config in "${configs[@]}"; do
             args+=(--config "$config")
           done
           if [ -d .semgrep ]; then
             args+=(--config .semgrep)
-          fi
-          if [ "${#args[@]}" -eq 0 ]; then
-            echo "::error::semgrep-configs is empty and there is no .semgrep directory."
-            exit 1
           fi
           read -r -a excluded <<< "$SEMGREP_EXCLUDE_RULES"
           for rule in ${excluded[@]+"${excluded[@]}"}; do

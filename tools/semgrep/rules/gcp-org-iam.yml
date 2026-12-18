@@ -1,0 +1,41 @@
+rules:
+  - id: gcp-org-iam-authoritative
+    languages: [hcl]
+    severity: WARNING
+    message: >-
+      $TYPE is authoritative over the IAM policy of a whole GCP organization. Applying it
+      strips every binding Terraform does not declare, including the hand-made break-glass
+      roles/resourcemanager.organizationAdmin binding (OWN-44). Use an additive
+      google_organization_iam_member for the role you need instead.
+    metadata:
+      category: security
+      references:
+        - SEC-64
+        - OWN-44
+    patterns:
+      - pattern: |
+          resource "$TYPE" $NAME {
+            ...
+          }
+      - metavariable-regex:
+          metavariable: $TYPE
+          regex: ^google_organization_iam_(policy|binding)$
+
+  - id: gcp-org-iam-member-organization-admin
+    languages: [hcl]
+    severity: WARNING
+    message: >-
+      This grants roles/resourcemanager.organizationAdmin on a whole GCP organization from
+      Terraform. The organization admin is a hand-made break-glass binding kept outside
+      Terraform (OWN-44); grant a narrower role here instead.
+    metadata:
+      category: security
+      references:
+        - SEC-64
+        - OWN-44
+    pattern: |
+      resource "google_organization_iam_member" $NAME {
+        ...
+        role = "roles/resourcemanager.organizationAdmin"
+        ...
+      }
