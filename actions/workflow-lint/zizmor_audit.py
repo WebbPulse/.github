@@ -2,10 +2,10 @@
 
 zizmor's configuration can only disable audits, not select them, so this script
 writes a configuration that disables every audit of the pinned zizmor release
-outside the chosen subset, keeping whatever the caller's own `zizmor.yml` says,
-and then keeps only findings from the chosen audits in case the pinned audit list
-has drifted. Findings print as warnings and a step summary table; they fail the
-run only when enforcement is on.
+outside the chosen subset, keeping only the per-finding `ignore` lists of the
+caller's own `zizmor.yml`, and then keeps only findings from the chosen audits in
+case the pinned audit list has drifted. Findings print as warnings and a step
+summary table; they fail the run only when enforcement is on.
 """
 
 from __future__ import annotations
@@ -40,6 +40,45 @@ DEPENDABOT_PATHS: Final = frozenset(
     {".github/dependabot.yml", ".github/dependabot.yaml"}
 )
 Severity = Literal["informational", "low", "medium", "high"]
+CallerRules = dict[str, dict[str, list[str]]]
+
+
+def escape_data(value: str) -> str:
+    """Escape a workflow command's message the way the Actions toolkit does.
+
+    Args:
+        value: The text to print after the command's `::`.
+
+    Returns:
+        The text with `%`, carriage returns and newlines percent-encoded, so it
+        cannot end the command or start another.
+    """
+    return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def escape_property(value: str) -> str:
+    """Escape a workflow command property value the way the Actions toolkit does.
+
+    Args:
+        value: The value of a property such as `file` or `title`.
+
+    Returns:
+        The value escaped as data, with `:` and `,` also percent-encoded so it
+        cannot end the property list or add a property.
+    """
+    return escape_data(value).replace(":", "%3A").replace(",", "%2C")
+
+
+def error_command(message: str) -> str:
+    """Format a message as an escaped `::error` workflow command.
+
+    Args:
+        message: The error text.
+
+    Returns:
+        The `::error::` workflow command.
+    """
+    return f"::error::{escape_data(message)}"
 
 
 class ZizmorError(Exception):
@@ -83,10 +122,15 @@ class ZizmorFinding:
             A `::warning` or `::error` workflow command.
         """
         level = "error" if enforce else "warning"
-        return (
-            f"::{level} file={self.path},line={self.line},title=zizmor {self.ident}::"
-            f"{self.description} ({self.severity})"
+        properties = ",".join(
+            (
+                f"file={escape_property(self.path)}",
+                f"line={self.line}",
+                f"title={escape_property(f'zizmor {self.ident}')}",
+            )
         )
+        message = escape_data(f"{self.description} ({self.severity})")
+        return f"::{level} {properties}::{message}"
 
 
 def parse_audits(raw: str) -> frozenset[str]:
@@ -114,15 +158,19 @@ def load_known_audits(path: Path) -> list[str]:
     return [line.strip() for line in lines if line.strip()]
 
 
-def load_caller_rules(root: Path) -> dict[str, dict[str, object]]:
-    """Read the `rules` of the caller's own zizmor configuration, if it has one.
+def load_caller_rules(root: Path) -> CallerRules:
+    """Read the `ignore` lists of the caller's own zizmor configuration.
+
+    Only per-finding `ignore` entries are kept. A caller's `disable` or `config`
+    settings are dropped, so a repository cannot switch off or loosen an audit
+    the shared workflow selected.
 
     Args:
         root: The repository root.
 
     Returns:
-        Each audit's rule settings keyed by audit name; empty when there is no
-        configuration or it holds no rules.
+        Each audit's `ignore` list keyed by audit name; empty when there is no
+        configuration or it ignores nothing.
     """
     for relative in CALLER_CONFIG_PATHS:
         candidate = root / relative
@@ -133,9 +181,10 @@ def load_caller_rules(root: Path) -> dict[str, dict[str, object]]:
         if not isinstance(rules, dict):
             return {}
         return {
-            str(name): {str(key): value for key, value in settings.items()}
+            str(name): {"ignore": [str(entry) for entry in ignore]}
             for name, settings in rules.items()
             if isinstance(settings, dict)
+            and isinstance(ignore := settings.get("ignore"), list)
         }
     return {}
 
@@ -143,20 +192,22 @@ def load_caller_rules(root: Path) -> dict[str, dict[str, object]]:
 def build_config(
     known: Sequence[str],
     selected: frozenset[str],
-    caller_rules: dict[str, dict[str, object]],
+    caller_rules: CallerRules,
 ) -> dict[str, dict[str, dict[str, object]]]:
     """Build a zizmor configuration that runs only the selected audits.
 
     Args:
         known: Every audit of the pinned zizmor release.
         selected: The audits to keep running.
-        caller_rules: The caller's own rule settings, kept as they are except
-            that unselected audits are disabled.
+        caller_rules: The caller's `ignore` lists, kept as they are.
 
     Returns:
         The configuration, ready to dump as YAML.
     """
-    rules = {name: dict(settings) for name, settings in caller_rules.items()}
+    rules: dict[str, dict[str, object]] = {
+        name: {"ignore": list(settings["ignore"])}
+        for name, settings in caller_rules.items()
+    }
     for audit in known:
         if audit not in selected:
             rules.setdefault(audit, {})["disable"] = True
@@ -401,7 +452,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Unknown zizmor audits: {', '.join(unknown)}. "
             f"Known audits: {', '.join(known)}."
         )
-        print(f"::error::{message}" if annotate else message)
+        print(error_command(message) if annotate else message)
         return 2
     config = build_config(known, selected, load_caller_rules(root))
     inputs = discover_inputs(root)
@@ -417,7 +468,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 key=lambda finding: (finding.path, finding.line, finding.ident),
             )
         except ZizmorError as error:
-            print(f"::error::{error}" if annotate else str(error))
+            print(error_command(str(error)) if annotate else str(error))
             return 2
     for finding in findings:
         print(finding.annotation(enforce=enforce) if annotate else finding.render())

@@ -3963,9 +3963,12 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
    `.github/dependabot.yml`. Its configuration can only disable audits, so the script
    writes a configuration that disables every audit in
    [`zizmor-audits.txt`](../../actions/workflow-lint/zizmor-audits.txt) (the pinned
-   release's full list) except the chosen ones, merged over the caller's own
-   `zizmor.yml` or `.github/zizmor.yml` so its ignore rules still apply, and then keeps
-   only findings from the chosen audits. An audit name not in that list fails the step,
+   release's full list) except the chosen ones, and then keeps only findings from the
+   chosen audits. From the caller's own `zizmor.yml` or `.github/zizmor.yml` it keeps
+   only each audit's `ignore` list, so finding-scoped suppressions still apply; a
+   caller's `disable` and `config` settings are dropped (PLAT-770), so a repository
+   cannot switch off or loosen an audit the workflow selected. Inline
+   `# zizmor: ignore[...]` comments still apply. An audit name not in that list fails the step,
    so a typo cannot silently audit nothing. A test checks the list against the pinned
    zizmor binary, so a version bump that adds or renames an audit fails CI until the list
    is updated.
@@ -3973,7 +3976,10 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
    zizmor is **report-only** by default (PLAT-726: new gates stay report-only until
    calibrated in CI): findings print as warning annotations and a step summary table and
    the job passes. Set `zizmor-enforce: true` to make them error annotations that fail
-   the job.
+   the job. Every annotation is escaped with the Actions toolkit's rules (since 3.139.0,
+   PLAT-770): `%`, carriage returns and newlines in the message, plus `:` and `,` in the
+   `file` and `title` properties, are percent-encoded, so a crafted file name or zizmor
+   message cannot inject a workflow command.
 
 The second and third checks run even when actionlint fails, so one run reports
 everything. Inside Actions each `workflow_lint.py` finding is an error annotation on its

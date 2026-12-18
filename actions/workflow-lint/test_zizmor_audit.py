@@ -202,11 +202,11 @@ def test_unknown_audit_fails_even_report_only(
     assert not (tmp_path / "args.json").exists()
 
 
-def test_build_config_disables_every_other_audit_and_keeps_caller_rules() -> None:
-    """Unselected audits are disabled; the caller's settings survive."""
-    caller = {
+def test_build_config_disables_every_other_audit_and_keeps_caller_ignores() -> None:
+    """Unselected audits are disabled; the caller's ignore lists survive."""
+    caller: zizmor_audit.CallerRules = {
         "template-injection": {"ignore": ["ci.yml:12"]},
-        "unpinned-uses": {"config": {"policies": {"*": "hash-pin"}}},
+        "unpinned-uses": {"ignore": ["deploy.yml"]},
     }
     config = zizmor_audit.build_config(
         ["template-injection", "unpinned-uses", "artipacked"],
@@ -216,10 +216,7 @@ def test_build_config_disables_every_other_audit_and_keeps_caller_rules() -> Non
     assert config == {
         "rules": {
             "template-injection": {"ignore": ["ci.yml:12"]},
-            "unpinned-uses": {
-                "config": {"policies": {"*": "hash-pin"}},
-                "disable": True,
-            },
+            "unpinned-uses": {"ignore": ["deploy.yml"], "disable": True},
             "artipacked": {"disable": True},
         }
     }
@@ -227,7 +224,7 @@ def test_build_config_disables_every_other_audit_and_keeps_caller_rules() -> Non
 
 
 def test_load_caller_rules_reads_github_zizmor_yml(tmp_path: Path) -> None:
-    """The caller's .github/zizmor.yml rules feed the generated config."""
+    """The caller's .github/zizmor.yml ignore lists feed the generated config."""
     (tmp_path / ".github").mkdir()
     (tmp_path / ".github" / "zizmor.yml").write_text(
         "rules:\n  template-injection:\n    ignore: [ci.yml]\n", encoding="utf-8"
@@ -236,6 +233,75 @@ def test_load_caller_rules_reads_github_zizmor_yml(tmp_path: Path) -> None:
         "template-injection": {"ignore": ["ci.yml"]}
     }
     assert zizmor_audit.load_caller_rules(tmp_path / "missing") == {}
+
+
+def test_caller_config_cannot_disable_or_loosen_a_selected_audit(
+    tmp_path: Path,
+) -> None:
+    """A caller's disable and config settings are dropped; only ignores survive."""
+    (tmp_path / "zizmor.yml").write_text(
+        yaml.safe_dump(
+            {
+                "rules": {
+                    "template-injection": {"disable": True},
+                    "unpinned-uses": {
+                        "config": {"policies": {"*": "any"}},
+                        "ignore": ["ci.yml:4"],
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    caller = zizmor_audit.load_caller_rules(tmp_path)
+    assert caller == {"unpinned-uses": {"ignore": ["ci.yml:4"]}}
+    config = zizmor_audit.build_config(
+        ["template-injection", "unpinned-uses"],
+        frozenset({"template-injection", "unpinned-uses"}),
+        caller,
+    )
+    assert config == {"rules": {"unpinned-uses": {"ignore": ["ci.yml:4"]}}}
+
+
+def test_annotation_escapes_workflow_commands() -> None:
+    """Path, title and message are escaped so they cannot inject commands."""
+    hostile = zizmor_audit.ZizmorFinding(
+        ident="template-injection",
+        severity="High",
+        description="50% bad\r\n::error file=x::owned, really: yes",
+        path=".github/workflows/a,b:c%d\n::warning::x.yml",
+        line=7,
+    )
+    assert hostile.annotation(enforce=False) == (
+        "::warning file=.github/workflows/a%2Cb%3Ac%25d%0A%3A%3Awarning%3A%3Ax.yml,"
+        "line=7,title=zizmor template-injection::"
+        "50%25 bad%0D%0A::error file=x::owned, really: yes (High)"
+    )
+    assert hostile.annotation(enforce=True).startswith("::error file=")
+
+
+def test_tool_errors_are_escaped(
+    tmp_path: Path,
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown audit name cannot smuggle a second workflow command."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    status = zizmor_audit.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--audits",
+            "bad%0A::warning::x",
+            "--zizmor",
+            str(tmp_path / "unused"),
+        ]
+    )
+    assert status == 2
+    output = capsys.readouterr().out
+    assert output.startswith("::error::Unknown zizmor audits: bad%250a::warning::x.")
+    assert output.count("\n") == 1
 
 
 def test_report_only_warns_and_passes(
