@@ -237,7 +237,12 @@ on:
           one to copy in. When it exists, the medians of the suite's runs, appended as JSON lines to
           PERF_RESULTS_PATH, are checked against it. Only the timings are gated; request and
           depth ceilings are reported only. A missing or unreadable file, or an empty value, is an
-          error unless page-budget-opt-out-reason is set; see require-page-budget.
+          error unless page-budget-opt-out-reason is set; see require-page-budget. An optional
+          top-level "cpu_benchmark_target_ms": <positive number> tells webbpulse-python's harness to
+          calibrate the DevTools CPU throttling rate on each navigation to the target divided by the
+          browser's measured benchmark time (clamped) instead of a fixed 4x, so timings do not swing
+          with the runner's CPU speed; the gate itself ignores the key. Results lines may carry
+          "cpu_benchmark_ms" and "cpu_rate", whose medians are reported and never gated.
         type: string
         required: false
         default: "page-budget.json"
@@ -1761,6 +1766,7 @@ jobs:
           TIMINGS = {"max_ready_ms": "ready_ms", "max_lcp_ms": "lcp_ms", "max_inp_ms": "inp_ms"}
           COUNTS = {"max_requests": "request_count", "max_depth": "waterfall_depth"}
           LABELS = {"ready_ms": "ready", "lcp_ms": "LCP", "inp_ms": "INP", "request_count": "request count", "waterfall_depth": "waterfall depth"}
+          CPU = ("cpu_benchmark_ms", "cpu_rate")
           DEFAULT_RUNS = 5
 
 
@@ -1801,11 +1807,12 @@ jobs:
               """Every reading the suite recorded for one page.
 
               Attributes:
-                  values: Each metric's readings, null readings left out.
+                  values: Each metric's readings, and each CPU calibration reading, null readings
+                      left out.
                   networks: The network profiles the page was measured under.
               """
 
-              values: dict[str, list[float]] = field(default_factory=lambda: {name: [] for name in LABELS})
+              values: dict[str, list[float]] = field(default_factory=lambda: {name: [] for name in (*LABELS, *CPU)})
               networks: set[str] = field(default_factory=set)
 
 
@@ -1936,8 +1943,8 @@ jobs:
                   where: The file and line, for error messages.
 
               Returns:
-                  The page's name, each metric's value or None when it was not measured, and the
-                  network profile the run used.
+                  The page's name, each metric's and CPU calibration reading's value or None when it
+                  was not measured, and the network profile the run used.
               """
               try:
                   report = json.loads(line)
@@ -1958,6 +1965,8 @@ jobs:
                   if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                       fail_config(f"{where} {count} must be a non-negative integer.")
                   metrics[count] = float(value)
+              for name in CPU:
+                  metrics[name] = timing(report, name, where)
               return page, metrics, network
 
 
@@ -2099,6 +2108,52 @@ jobs:
               return "| " + " | ".join(cells) + " |"
 
 
+          def p90(values: list[float]) -> float:
+              """Take the 90th percentile of a metric's readings.
+
+              Args:
+                  values: The readings, at least one.
+
+              Returns:
+                  The inclusive 90th percentile, or the single reading when there is only one.
+              """
+              if len(values) < 2:
+                  return values[0]
+              return statistics.quantiles(values, n=10, method="inclusive")[8]
+
+
+          def spread(values: list[float]) -> str:
+              """Format a metric's spread over the runs for the spread table.
+
+              Args:
+                  values: The readings.
+
+              Returns:
+                  The min / p50 / p90 / max of the readings, or a dash when there are none.
+              """
+              if not values:
+                  return "-"
+              return " / ".join(show(value) for value in (min(values), statistics.median(values), p90(values), max(values)))
+
+
+          def spread_row(page: str, readings: Readings | None) -> str:
+              """Build one page's spread table row, which is reported and never gated.
+
+              Args:
+                  page: The page's name.
+                  readings: The page's readings, or None when it was not measured.
+
+              Returns:
+                  The markdown table row.
+              """
+              if readings is None:
+                  return f"| {page} | 0 | - | - | - | - |"
+              cells = [page, str(len(readings.values["request_count"]))]
+              cells += [spread(readings.values[metric]) for metric in ("ready_ms", "lcp_ms")]
+              cells += [show(median(readings.values[name])) for name in CPU]
+              return "| " + " | ".join(cells) + " |"
+
+
           def measured_baseline(budget: Budget, results: dict[str, Readings]) -> str:
               """Write this run's timing medians as a "baseline" a caller can copy into the budget file.
 
@@ -2146,7 +2201,18 @@ jobs:
                   problems += page_problems
                   notes += page_notes
                   rows.append(row(page, thresholds, results.get(page), result))
-              rows += [row(page, {}, results[page], "no budget") for page in sorted(set(results) - set(budget.pages))]
+              unbudgeted = sorted(set(results) - set(budget.pages))
+              rows += [row(page, {}, results[page], "no budget") for page in unbudgeted]
+              spread_rows = [
+                  "| Page | Runs | Ready min / p50 / p90 / max | LCP min / p50 / p90 / max | CPU benchmark ms (median) | CPU throttle rate (median) |",
+                  "|---|---|---|---|---|---|",
+              ]
+              spread_rows += [spread_row(page, results.get(page)) for page in (*budget.pages, *unbudgeted)]
+              spread_legend = (
+                  "Spread over the runs, in ms, reported only. The CPU benchmark is the browser's unthrottled "
+                  "fixed-workload time measured before each navigation, and the throttle rate is the DevTools CPU "
+                  "rate applied to it."
+              )
               mode = "enforced" if enforce else "report-only, no CI baseline" if requested else "warn-only"
               summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
               legend = (
@@ -2164,8 +2230,11 @@ jobs:
               )
               if summary:
                   with Path(summary).open("a", encoding="utf-8") as handle:
-                      handle.write(f"\n### Page-load budget ({mode})\n\n{legend}\n\n" + "\n".join(rows) + "\n" + measured)
+                      handle.write(f"\n### Page-load budget ({mode})\n\n{legend}\n\n" + "\n".join(rows) + "\n")
+                      handle.write(f"\n{spread_legend}\n\n" + "\n".join(spread_rows) + "\n" + measured)
               print("\n".join(rows))
+              print("Spread over the runs:")
+              print("\n".join(spread_rows))
               print(f"Measured baseline:\n{snippet}")
               if requested and not enforce:
                   print(

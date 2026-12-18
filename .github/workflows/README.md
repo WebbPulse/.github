@@ -493,6 +493,7 @@ deprecated: it is accepted, has no effect, and prints a notice when set.
 | `max_inp_ms` | yes | Ceiling on the median interaction to next paint, in milliseconds. Optional. |
 | `max_requests` | no | Request count ceiling, shown next to the median and never enforced. |
 | `max_depth` | no | Waterfall depth ceiling, shown next to the median and never enforced. |
+| `cpu_benchmark_target_ms` | - | Top level, optional positive number, read by the webbpulse-python harness and ignored by the gate. When set, the harness calibrates the DevTools CPU throttling rate on each navigation to this target divided by the browser's measured benchmark time (clamped) instead of the fixed 4x, so timings do not swing with the runner's CPU speed. Since 3.146.0 (STUP-1184). |
 
 Every threshold is an optional positive integer, set from the page's staging baseline under
 the throttle profile below. Each product sets its own. Keys the gate does not read are
@@ -525,6 +526,8 @@ line per page per run:
 | `request_count` | integer | Requests the page made. Required. |
 | `waterfall_depth` | integer | Longest chain of dependent requests. Required. |
 | `network` | string | The throttle profile, `slow4g` or `none`. Shown in the summary. |
+| `cpu_benchmark_ms` | number or null | The browser's unthrottled fixed-workload benchmark time, measured right before the navigation. Optional; its median is reported and never gated. Since 3.146.0 (STUP-1184). |
+| `cpu_rate` | number or null | The DevTools CPU throttling rate applied to the navigation. Optional; its median is reported and never gated. Since 3.146.0 (STUP-1184). |
 
 Other fields the helper adds (`browser`, `duplicates`, `fan_outs`, `last_api_response_ms`,
 `critical_path`, `server_wait_ms`, `critical_wait_ms` and caller extras) are ignored. A line
@@ -533,7 +536,10 @@ that is not JSON, has no page, or has a mistyped field fails the step even while
 After the suite, even a failed one, the gate takes the median of each metric per page over
 every run, leaving out null samples, and writes one table row per page to the job summary:
 runs, network, then `median / threshold` for ready, LCP, INP, requests and depth, and a
-result. A page fails the gate when:
+result. A second table, "Spread over the runs", follows it with each page's run count, ready and
+LCP as `min / p50 / p90 / max` (p90 is the inclusive 90th percentile, the single reading for one
+run), and the medians of `cpu_benchmark_ms` and `cpu_rate`, a dash when absent. The spread is
+reported only (since 3.146.0, STUP-1184). A page fails the gate when:
 
 - a timing median is over its threshold;
 - the page has a timing threshold and was not measured at all, so deleting its test cannot
