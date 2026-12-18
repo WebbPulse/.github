@@ -65,6 +65,16 @@ on:
         type: string
         required: false
         default: "production"
+      read-only-signed-in:
+        description: >-
+          Let a read only run sign in as the durable e2e user for the tests marked
+          e2e_signed_in_read_only. Honoured only when the run is read only, github.ref is
+          refs/heads/main, the event is not a pull request or a fork's workflow_run, and the
+          job runs in the production Environment. The run still makes no mutations, and no
+          browser traces, videos, screenshots or storage state are uploaded.
+        type: boolean
+        required: false
+        default: false
       api-base-url:
         description: >-
           Base URL of the deployed API, for example https://api.staging.example.com.
@@ -466,6 +476,7 @@ jobs:
       sha: ${{ steps.decide.outputs.sha }}
       environment: ${{ steps.decide.outputs.environment }}
       read-only: ${{ steps.decide.outputs.read-only }}
+      read-only-signed-in: ${{ steps.signed-in.outputs.active }}
       failed: ${{ steps.decide.outputs.failed }}
     steps:
       - name: Reject a sha that is not on the dispatched branch
@@ -930,6 +941,47 @@ jobs:
           echo "::warning::The deploy workflows on ${SHA} did not all finish within $(( DEPLOY_ATTEMPTS * DEPLOY_POLL_SECONDS / 60 )) minutes. The e2e run that ${PENDING_NAME}'s completion triggers decides the check instead."
           emit false "$SHA" "$ENVIRONMENT"
 
+      - name: Decide whether a read-only run signs in
+        id: signed-in
+        if: inputs.read-only-signed-in
+        env:
+          READ_ONLY: ${{ steps.decide.outputs.read-only }}
+          ENVIRONMENT: ${{ steps.decide.outputs.environment }}
+          REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          TRIGGERING_EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          set -euo pipefail
+          if [ "$READ_ONLY" != "true" ]; then
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            echo "${ENVIRONMENT:-this environment} runs the full suite, so read-only-signed-in does not apply."
+            exit 0
+          fi
+          REASON=""
+          if [ "$REF" != "refs/heads/main" ]; then
+            REASON="github.ref is ${REF}, not refs/heads/main"
+          elif [[ "$EVENT_NAME" == pull_request* ]]; then
+            REASON="a ${EVENT_NAME} event never signs in"
+          elif [ "$EVENT_NAME" = "workflow_run" ] && [ "$HEAD_REPOSITORY" != "$REPOSITORY" ]; then
+            REASON="the triggering run came from ${HEAD_REPOSITORY:-an unknown repository}, not ${REPOSITORY}"
+          elif [ "$EVENT_NAME" = "workflow_run" ] && [[ "$TRIGGERING_EVENT" == pull_request* ]]; then
+            REASON="the triggering run was a ${TRIGGERING_EVENT} event"
+          elif [ "$EVENT_NAME" = "workflow_run" ] && [ "$HEAD_BRANCH" != "main" ]; then
+            REASON="the triggering run was on ${HEAD_BRANCH:-an unknown branch}, not main"
+          elif [ "$ENVIRONMENT" != "production" ]; then
+            REASON="the job runs in the ${ENVIRONMENT:-unnamed} Environment, not production"
+          fi
+          if [ -n "$REASON" ]; then
+            echo "active=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::read-only-signed-in is set, but this read-only run stays anonymous: ${REASON}."
+            exit 0
+          fi
+          echo "active=true" >> "$GITHUB_OUTPUT"
+          echo "This read-only run signs in as the durable e2e user for the tests marked e2e_signed_in_read_only."
+
       - name: Publish the failed deploy as the check run
         if: steps.decide.outputs.failed != ''
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -996,7 +1048,8 @@ jobs:
       E2E_BROWSER_CHANNEL: ${{ inputs.browser-channel }}
       E2E_HEADLESS: ${{ inputs.headless }}
       E2E_READ_ONLY: ${{ needs.gate.outputs.read-only }}
-      E2E_USER_EMAIL: ${{ needs.gate.outputs.read-only != 'true' && (inputs.user-email != '' && inputs.user-email || vars.E2E_USER_EMAIL) || '' }}
+      E2E_READ_ONLY_SIGNED_IN: ${{ needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true' && 'true' || 'false' }}
+      E2E_USER_EMAIL: ${{ (needs.gate.outputs.read-only != 'true' || needs.gate.outputs.read-only-signed-in == 'true') && (inputs.user-email != '' && inputs.user-email || vars.E2E_USER_EMAIL) || '' }}
       E2E_USER_PASSWORD: ${{ needs.gate.outputs.read-only != 'true' && (secrets.E2E_USER_PASSWORD != '' && secrets.E2E_USER_PASSWORD || secrets.e2e-user-password) || '' }}
       E2E_MINT_ENABLED: ${{ inputs.mint-enabled || (inputs.kms-key-id != '' && inputs.kms-key-id || vars.E2E_KMS_KEY_ID) != '' }}
       E2E_KMS_KEY_ID: ${{ inputs.kms-key-id != '' && inputs.kms-key-id || vars.E2E_KMS_KEY_ID }}
@@ -1232,10 +1285,17 @@ jobs:
         if: steps.deploy-recheck.outputs.yield != 'true'
         env:
           PRE_SUITE_COMMAND: ${{ inputs.pre-suite-command }}
+          SIGNED_IN_PASSWORD_SET: ${{ secrets.E2E_USER_PASSWORD != '' || secrets.e2e-user-password != '' }}
         run: |
           set -euo pipefail
           REQUIRED="E2E_API_BASE_URL E2E_WEB_BASE_URL ROLE_TO_ASSUME"
-          if [ "$E2E_READ_ONLY" != "true" ]; then
+          if [ "${E2E_READ_ONLY_SIGNED_IN:-false}" = "true" ]; then
+            REQUIRED="${REQUIRED} E2E_USER_EMAIL"
+            if [ "${SIGNED_IN_PASSWORD_SET:-false}" != "true" ]; then
+              echo "::error::The E2E_USER_PASSWORD secret resolved empty for the ${E2E_ENVIRONMENT} environment, and a signed-in read-only run needs it. Set it as an Environment secret on ${E2E_ENVIRONMENT}, or drop read-only-signed-in."
+              exit 1
+            fi
+          elif [ "$E2E_READ_ONLY" != "true" ]; then
             REQUIRED="${REQUIRED} E2E_USER_EMAIL"
             if [ -z "$PRE_SUITE_COMMAND" ]; then
               REQUIRED="${REQUIRED} E2E_USER_PASSWORD"
@@ -1253,7 +1313,9 @@ jobs:
             echo "::error::These values resolved empty for the ${E2E_ENVIRONMENT} environment:${MISSING}. Set them as Environment variables on ${E2E_ENVIRONMENT}, or pass them as explicit inputs. E2E_USER_PASSWORD is an Environment secret."
             exit 1
           fi
-          if [ "$E2E_READ_ONLY" = "true" ]; then
+          if [ "${E2E_READ_ONLY_SIGNED_IN:-false}" = "true" ]; then
+            echo "Every required value resolved for ${E2E_ENVIRONMENT}, which runs read-only signed in: the durable e2e user signs in for the tests marked e2e_signed_in_read_only, with no mutations."
+          elif [ "$E2E_READ_ONLY" = "true" ]; then
             echo "Every required value resolved for ${E2E_ENVIRONMENT}, which runs read-only: anonymous, no sign in and no mutations."
           else
             echo "Every required value resolved for ${E2E_ENVIRONMENT}."
@@ -1636,8 +1698,18 @@ jobs:
 
       - name: Check the pre-suite command resolved the e2e user
         if: steps.deploy-recheck.outputs.yield != 'true' && inputs.pre-suite-command != ''
+        env:
+          SIGNED_IN_PASSWORD_SET: ${{ secrets.E2E_USER_PASSWORD != '' || secrets.e2e-user-password != '' }}
         run: |
           set -euo pipefail
+          if [ "${E2E_READ_ONLY_SIGNED_IN:-false}" = "true" ]; then
+            if [ "${SIGNED_IN_PASSWORD_SET:-false}" != "true" ]; then
+              echo "::error::The E2E_USER_PASSWORD secret resolved empty for the ${E2E_ENVIRONMENT} environment, and a signed-in read-only run takes the password only from that secret, never from pre-suite-command."
+              exit 1
+            fi
+            echo "${E2E_ENVIRONMENT} runs read-only signed in, so the suite step takes the e2e user password from the E2E_USER_PASSWORD secret."
+            exit 0
+          fi
           if [ "$E2E_READ_ONLY" = "true" ]; then
             echo "${E2E_ENVIRONMENT} runs read-only, so no e2e user password is required."
             exit 0
@@ -1655,8 +1727,13 @@ jobs:
         env:
           E2E_DIRECTORY: ${{ inputs.e2e-directory }}
           PYTEST_ARGS: ${{ inputs.pytest-args }}
+          SIGNED_IN_READ_ONLY_PASSWORD: ${{ needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true' && (secrets.E2E_USER_PASSWORD != '' && secrets.E2E_USER_PASSWORD || secrets.e2e-user-password) || '' }}
         run: |
           set -euo pipefail
+          if [ "${E2E_READ_ONLY_SIGNED_IN:-false}" = "true" ]; then
+            export E2E_USER_PASSWORD="$SIGNED_IN_READ_ONLY_PASSWORD"
+          fi
+          unset SIGNED_IN_READ_ONLY_PASSWORD
           eval "set -- $PYTEST_ARGS"
           python -m pytest "$E2E_DIRECTORY" \
             -rs \
@@ -2121,7 +2198,7 @@ jobs:
           PY
 
       - name: Upload the browser artifacts
-        if: always() && steps.deploy-recheck.outputs.yield != 'true'
+        if: always() && steps.deploy-recheck.outputs.yield != 'true' && !(needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-browser-${{ needs.gate.outputs.environment }}
@@ -2279,7 +2356,8 @@ jobs:
             const xml = readJunit(junitPath);
             const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
             const suiteOutcome = process.env.SUITE_OUTCOME || "skipped";
-            const mode = process.env.MODE === "read-only" ? "read-only" : "full";
+            const signedIn = process.env.MODE === "read-only" && process.env.E2E_READ_ONLY_SIGNED_IN === "true";
+            const mode = process.env.MODE === "read-only" ? (signedIn ? "read-only, signed in" : "read-only") : "full";
             const jobStatus = process.env.JOB_STATUS;
             const suiteConclusion = jobStatus === "success" ? "success" : jobStatus === "cancelled" ? "cancelled" : "failure";
             const supersededBy = process.env.SUPERSEDED_BY || "";
@@ -2291,7 +2369,10 @@ jobs:
             lines.push("");
             lines.push(`Suite: ${suiteOutcome}. Mode: ${mode}.`);
             lines.push("");
-            if (mode === "read-only") {
+            if (signedIn) {
+              lines.push("This read-only run signed in as the durable e2e user on main in production: no mutations, only the signed-in tests marked e2e_signed_in_read_only ran, every other signed-in test was skipped, and no browser traces, videos, screenshots or storage state were uploaded.");
+              lines.push("");
+            } else if (mode === "read-only") {
               lines.push("A read-only run is anonymous: no sign in, no mutations, and every signed-in test is skipped.");
               lines.push("");
             }
