@@ -344,14 +344,38 @@ jobs:
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, action-tests]
     if: always()
     steps:
-      - name: Check out the repository
+      - name: Check out the all-needs-passed action
+        id: gate-checkout
+        continue-on-error: true
+        timeout-minutes: 3
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 1
+          sparse-checkout: actions/all-needs-passed
+          sparse-checkout-cone-mode: true
           persist-credentials: false
+
+      - name: Retry the all-needs-passed checkout
+        id: gate-checkout-retry
+        if: steps.gate-checkout.outcome != 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          sparse-checkout: actions/all-needs-passed
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      - name: Fail when the all-needs-passed action could not be checked out
+        if: steps.gate-checkout.outcome != 'success' && steps.gate-checkout-retry.outcome != 'success'
+        run: |
+          echo "::error::Both attempts to check out actions/all-needs-passed failed or timed out, so this gate cannot tell whether the upstream jobs passed. Re-run the failed jobs."
+          exit 1
 
       - name: Fail unless every upstream job passed
         uses: ./actions/all-needs-passed

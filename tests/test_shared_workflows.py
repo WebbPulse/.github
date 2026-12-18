@@ -1203,7 +1203,8 @@ def tooling_checkouts(name: str) -> list[tuple[list[dict[str, object]], int]]:
         name: The workflow file name under .github/workflows.
 
     Returns:
-        Each checkout as its job's steps and the checkout's index among them.
+        Each checkout as its job's steps and the checkout's index among them. The gate's retry
+        checkout repeats the first attempt's options and is left out.
     """
     found: list[tuple[list[dict[str, object]], int]] = []
     for job in workflow_jobs(name).values():
@@ -1213,6 +1214,7 @@ def tooling_checkouts(name: str) -> list[tuple[list[dict[str, object]], int]]:
             if (
                 isinstance(options, dict)
                 and options.get("repository") == "WebbPulse/.github"
+                and step.get("id") != "gate-checkout-retry"
             ):
                 found.append((steps, index))
     return found

@@ -3531,6 +3531,17 @@ nothing to fail. Input that is not a JSON object, or an `allow-skipped` other th
 the gate job is itself skipped when an upstream job fails, and a skipped required check
 counts as passing, so the caller must keep it.
 
+The `all-checks-passed` jobs of `python-ci.yml`, `typescript-ci.yml` and this repository's
+own `ci.yml` run the action from a checkout at `tooling-ref` rather than by `uses:` ref.
+Since 3.135.0 (PLAT-750) that checkout fetches one commit (`fetch-depth: 1`) and only
+`actions/all-needs-passed` (cone sparse checkout), and each attempt has its own
+`timeout-minutes: 3` with `continue-on-error`. When the first attempt fails or stalls, one
+retry runs; when both do, `Fail when the all-needs-passed action could not be checked out`
+prints an `::error::` and fails the job, so a missing action never passes the gate. The
+job timeout is 10 minutes, enough for both attempts. Before this a single checkout that
+stalled for five minutes used up the old 5-minute job timeout and cancelled the gate on a
+change whose upstream jobs had all passed.
+
 ### A skipped job on a changed area fails
 
 A job whose `if:` reads a path-filter output skips both when its area did not change,
