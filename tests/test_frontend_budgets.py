@@ -439,16 +439,46 @@ def test_a_caller_results_path_is_kept(tmp_path: Path) -> None:
     assert outcome.github_env.startswith("PERF_RESULTS_PATH=/x/perf.jsonl\n")
 
 
-def table_rows(summary: str) -> list[str]:
-    """Pick the page rows out of the gate's job summary.
+def summary_tables(summary: str) -> list[list[str]]:
+    """Split the gate's job summary into its Markdown tables.
 
     Args:
         summary: What the gate appended to GITHUB_STEP_SUMMARY.
 
     Returns:
-        The table's page rows in order, without the header and divider.
+        Each table's page rows in order, without its header and divider.
     """
-    return [line for line in summary.splitlines() if line.startswith("| ") and not line.startswith("| Page |")]
+    tables: list[list[str]] = []
+    for line in summary.splitlines():
+        if line.startswith("| Page |"):
+            tables.append([])
+        elif line.startswith("| ") and tables:
+            tables[-1].append(line)
+    return tables
+
+
+def table_rows(summary: str) -> list[str]:
+    """Pick the page rows out of the gate's medians table.
+
+    Args:
+        summary: What the gate appended to GITHUB_STEP_SUMMARY.
+
+    Returns:
+        The medians table's page rows in order, without the header and divider.
+    """
+    return summary_tables(summary)[0]
+
+
+def spread_rows(summary: str) -> list[str]:
+    """Pick the page rows out of the gate's spread table.
+
+    Args:
+        summary: What the gate appended to GITHUB_STEP_SUMMARY.
+
+    Returns:
+        The spread table's page rows in order, without the header and divider.
+    """
+    return summary_tables(summary)[1]
 
 def passing_results() -> list[dict[str, object]]:
     """Build three runs of both budgeted pages, all within their timing thresholds.
@@ -752,3 +782,126 @@ def test_the_inputs_document_the_ci_baseline(name: str) -> None:
     declared = inputs(name)
     assert '"baseline": {"run_id": <int>' in str(declared["page-budget-config"]["description"])
     assert "report-only" in str(declared["enforce-page-budget"]["description"])
+
+
+def calibrated(lines: list[dict[str, object]], benchmarks: list[float], rates: list[float]) -> list[dict[str, object]]:
+    """Add the harness's CPU calibration readings to each report line in turn.
+
+    Args:
+        lines: The report lines.
+        benchmarks: The cpu_benchmark_ms of each line, cycled.
+        rates: The cpu_rate of each line, cycled.
+
+    Returns:
+        The report lines with cpu_benchmark_ms and cpu_rate set.
+    """
+    return [
+        {**line, "cpu_benchmark_ms": benchmarks[index % len(benchmarks)], "cpu_rate": rates[index % len(rates)]}
+        for index, line in enumerate(lines)
+    ]
+
+
+@pytest.mark.parametrize("name", E2E_WORKFLOWS)
+def test_the_summary_reports_the_spread_over_the_runs(tmp_path: Path, name: str) -> None:
+    """Each page's ready and LCP spread is a second table under the medians, in budget order then unbudgeted."""
+    results = (
+        [report("home", number, ready, lcp) for number, (ready, lcp) in enumerate([(1400, 1000), (900, 1100), (1500, 1300)], start=1)]
+        + runs("board", [1000, 1200, 1100, 2000, 1300])
+        + runs("triage", [700])
+    )
+    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=results, enforce=False)
+    assert outcome.returncode == 0, outcome.output
+    assert "Spread over the runs" in outcome.summary
+    assert (
+        "| Page | Runs | Ready min / p50 / p90 / max | LCP min / p50 / p90 / max | CPU benchmark ms (median) | CPU throttle rate (median) |"
+        in outcome.summary
+    )
+    assert spread_rows(outcome.summary) == [
+        "| home | 3 | 900 / 1400 / 1480 / 1500 | 1000 / 1100 / 1260 / 1300 | - | - |",
+        "| board | 5 | 1000 / 1200 / 1720 / 2000 | 1200 / 1200 / 1200 / 1200 | - | - |",
+        "| triage | 1 | 700 / 700 / 700 / 700 | 1200 / 1200 / 1200 / 1200 | - | - |",
+    ]
+    assert "Spread over the runs:" in outcome.output
+    assert "| home | 3 | 900 / 1400 / 1480 / 1500 |" in outcome.output
+    assert table_rows(outcome.summary)[0].startswith("| home | 3 | slow4g | 1400 / 1500 |")
+
+
+def test_the_spread_lists_an_unmeasured_page_with_dashes(tmp_path: Path) -> None:
+    """A budgeted page the suite never measured shows zero runs and no spread."""
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=runs("home", [1000] * 3), enforce=False)
+    assert spread_rows(outcome.summary)[1] == "| board | 0 | - | - | - | - |"
+
+
+def test_the_spread_skips_null_samples(tmp_path: Path) -> None:
+    """A page with no LCP sample in any run shows a dash for its LCP spread."""
+    results = [report("home", number, 1000, None) for number in (1, 2, 3)] + runs("board", [1000] * 3)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=False)
+    assert spread_rows(outcome.summary)[0] == "| home | 3 | 1000 / 1000 / 1000 / 1000 | - | - | - |"
+
+
+@pytest.mark.parametrize("name", E2E_WORKFLOWS)
+def test_the_cpu_calibration_medians_are_reported_and_never_gated(tmp_path: Path, name: str) -> None:
+    """cpu_benchmark_ms and cpu_rate show as medians in the spread table and never fail an enforced gate."""
+    results = calibrated(passing_results(), [80, 120.5, 100], [4, 2.5, 3.5])
+    outcome = run_page_gate(tmp_path, name, budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "::warning::" not in outcome.output
+    assert spread_rows(outcome.summary)[0].endswith("| 100 | 3.5 |")
+    assert spread_rows(outcome.summary)[1].endswith("| 100 | 3.5 |")
+    assert table_rows(outcome.summary)[0] == "| home | 3 | slow4g | 1400 / 1500 | 1200 / 2500 | 100 / - | 10 / 10 | 3 / 3 | within |"
+
+
+def test_extreme_cpu_calibration_does_not_change_the_gate(tmp_path: Path) -> None:
+    """A slow benchmark or high rate never turns a breach into a pass or a pass into a breach."""
+    breach = runs("home", [1600, 1700, 1400]) + runs("board", [1000] * 3)
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=calibrated(breach, [9000], [20]), enforce=True)
+    assert outcome.returncode == 1
+    assert "::error::Page-load budget: home median ready 1600 ms is over its threshold of 1500 ms." in outcome.output
+    assert spread_rows(outcome.summary)[0].endswith("| 9000 | 20 |")
+
+
+def test_null_cpu_calibration_readings_are_left_out(tmp_path: Path) -> None:
+    """A null cpu_benchmark_ms or cpu_rate is allowed and does not count towards its median."""
+    lines = passing_results()
+    results = [{**line, "cpu_benchmark_ms": None, "cpu_rate": None} for line in lines[:1]] + calibrated(lines[1:], [50], [2])
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert spread_rows(outcome.summary)[0].endswith("| 50 | 2 |")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"cpu_benchmark_ms": "fast"},
+        {"cpu_benchmark_ms": -1},
+        {"cpu_benchmark_ms": True},
+        {"cpu_rate": "4x"},
+        {"cpu_rate": -0.5},
+        {"cpu_rate": False},
+        {"cpu_rate": [4]},
+    ],
+)
+@pytest.mark.parametrize("enforce", [False, True])
+def test_a_malformed_cpu_calibration_reading_always_fails(tmp_path: Path, extra: dict[str, object], enforce: bool) -> None:
+    """A mistyped CPU calibration reading is a harness bug and fails the step like any other field."""
+    results = [{**line, **extra} for line in passing_results()]
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=BUDGET, results=results, enforce=enforce)
+    assert outcome.returncode == 2
+    field_name = next(iter(extra))
+    assert f"::error::Page-load budget: {tmp_path / 'results.jsonl'} line 1 {field_name} must be a non-negative number or null." in outcome.output
+
+
+def test_the_cpu_benchmark_target_budget_key_is_ignored_by_the_gate(tmp_path: Path) -> None:
+    """cpu_benchmark_target_ms configures the harness, so the gate accepts it and gates as before."""
+    budget = {**BUDGET, "cpu_benchmark_target_ms": 100}
+    outcome = run_page_gate(tmp_path, "e2e.yml", budget=budget, results=passing_results(), enforce=True)
+    assert outcome.returncode == 0, outcome.output
+    assert "### Page-load budget (enforced)" in outcome.summary
+
+
+@pytest.mark.parametrize("name", E2E_WORKFLOWS)
+def test_the_inputs_document_the_cpu_calibration(name: str) -> None:
+    """Callers learn about cpu_benchmark_target_ms and the reported CPU fields from the input description."""
+    description = str(inputs(name)["page-budget-config"]["description"])
+    assert '"cpu_benchmark_target_ms": <positive number>' in description
+    assert '"cpu_benchmark_ms" and "cpu_rate"' in description
