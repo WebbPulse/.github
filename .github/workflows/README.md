@@ -615,6 +615,13 @@ a CodeArtifact token for the build, logs in to a second account's registry so a
 cross account base image can be pulled, skips a build whose tag already exists, and
 writes each build's digest to its own artifact so a matrix of calls can be collected.
 
+**The deployed commit.** Since PLAT-737 every build gets `DEPLOY_COMMIT_SHA=<github.sha>`
+as a build argument, ahead of the caller's `build-args`, so a caller's own value wins. It
+reaches the running container only through `ARG DEPLOY_COMMIT_SHA` and
+`ENV DEPLOY_COMMIT_SHA=$DEPLOY_COMMIT_SHA` in the final stage; put them late, after the
+dependency layers, because a changed argument invalidates every layer below it. See
+[The deployed commit in the image](#the-deployed-commit-in-the-image).
+
 **Why `provenance: false`.** When buildx attaches provenance or SBOM attestations it
 publishes an OCI image index (a manifest list) rather than a single image manifest.
 The [Lambda container image
@@ -1051,6 +1058,24 @@ image cache, build the images, assemble the function image map and drop the func
 do not exist yet, point each function at its new image, and smoke test each one. Two opt in
 jobs then deploy the functions the plane apply on the same commit created; see
 [Functions the plane apply creates](#functions-the-plane-apply-creates).
+
+### The deployed commit in the image
+
+Since PLAT-737. [`container-image.yml`](#container-imageyml), which builds every image here,
+passes `--build-arg DEPLOY_COMMIT_SHA=<github.sha>` ahead of the caller's `build-args`,
+and image tags are already `sha-<commit>`, so the stamp always names the commit the image
+was built from. A build arg reaches the running function only when the Dockerfile turns
+it into an environment variable, so each domain Dockerfile's final stage carries:
+
+```dockerfile
+ARG DEPLOY_COMMIT_SHA
+ENV DEPLOY_COMMIT_SHA=$DEPLOY_COMMIT_SHA
+```
+
+`/health` then reads it under the same contract as
+[`python-lambda-zip.yml`](#the-deployed-commit-in-the-zip): the environment variable first, then
+`$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`, otherwise `commit: null`. A Dockerfile without the
+lines builds exactly as before.
 
 ### The serial chain
 
@@ -1524,6 +1549,24 @@ only its `uses:` line. The packaging script lives in
 [`tools/python-lambda-zip`](../../tools/python-lambda-zip/build_lambda_zip.py) and is
 checked out at `tooling-ref`, the commit the caller pinned, like every other tool here.
 
+### The deployed commit in the zip
+
+Since PLAT-737. The build writes the commit it was built from, the full 40 character
+sha with no newline, to a file named `DEPLOY_COMMIT_SHA` at the zip root, so `/health`
+can report which commit is serving. The file sits in the Lambda task root, and the
+reader contract every backend follows is: the `DEPLOY_COMMIT_SHA` environment variable
+first, then `$LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA`, otherwise `commit: null`. A reader of
+`/health` treats a missing field, `null` and anything that is not a 40 character hex sha
+the same way: unknown, which is reported and never fails a check. The stamp is baked into the artifact rather than set on the function
+configuration so it needs no Terraform module change and cannot drift from the code
+that is actually running.
+
+The file is part of the content hash, so every commit produces its own key and a new
+Lambda version, even when the sources did not change. Excluding it from the hash would
+let a later commit reuse an older zip that names an older commit, which is the lie the
+stamp exists to prevent. A caller that prefers zip reuse over a truthful `/health`
+passes `stamp-commit: false`.
+
 ### Inputs
 
 | Input | Type | Default | Notes |
@@ -1545,6 +1588,7 @@ checked out at `tooling-ref`, the commit the caller pinned, like every other too
 | `uv-export-args` | string | `""` | Extra `uv export` arguments, one per line, for example `--extra=lambda`. |
 | `exclude-patterns` | string | `""` | Further fnmatch patterns, one per line, removed from the package. |
 | `compile-bytecode` | boolean | `true` | `false` ships sources only. |
+| `stamp-commit` | boolean | `true` | Writes `DEPLOY_COMMIT_SHA` at the zip root; see [The deployed commit in the zip](#the-deployed-commit-in-the-zip). `false` leaves it out. |
 | `import-check` | boolean | `true` | Import every target under `-X importtime`; the job summary lists the slowest imports. |
 | `import-env` | string | `""` | `KEY=VALUE` lines for the import check only. |
 | `importtime-top` | number | `25` | How many imports the summary lists. |

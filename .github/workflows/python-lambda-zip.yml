@@ -101,6 +101,15 @@ on:
         type: boolean
         required: false
         default: true
+      stamp-commit:
+        description: >-
+          Write the commit being built, the full 40 character sha, to a file named DEPLOY_COMMIT_SHA at
+          the package root, which a Lambda reads at $LAMBDA_TASK_ROOT/DEPLOY_COMMIT_SHA so /health can
+          report the deployed commit. The file is part of content-hash, so every commit gets its own
+          key. false leaves it out, and a commit whose package is unchanged reuses the existing key.
+        type: boolean
+        required: false
+        default: true
       import-check:
         description: "Import every import-targets module under python -X importtime and fail when any cannot be imported."
         type: boolean
@@ -433,6 +442,7 @@ jobs:
           UV_EXPORT_ARGS: ${{ inputs.uv-export-args }}
           EXCLUDE_PATTERNS: ${{ inputs.exclude-patterns }}
           COMPILE_BYTECODE: ${{ inputs.compile-bytecode }}
+          COMMIT_SHA: ${{ inputs.stamp-commit && github.sha || '' }}
         run: |
           set -euo pipefail
           "$PYTHON" .lambda-zip-tooling/tools/python-lambda-zip/build_lambda_zip.py build \
@@ -450,7 +460,8 @@ jobs:
             "--source=${SOURCE_PATHS}" \
             "--upgrade-package=${UPGRADE_PACKAGES}" \
             "--export-arg=${UV_EXPORT_ARGS}" \
-            "--exclude=${EXCLUDE_PATTERNS}"
+            "--exclude=${EXCLUDE_PATTERNS}" \
+            "--commit-sha=${COMMIT_SHA}"
 
       - name: Import every target under importtime
         if: inputs.import-check

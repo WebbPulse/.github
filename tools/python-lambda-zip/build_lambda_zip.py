@@ -25,6 +25,8 @@ TEST_DIRECTORY_NAMES = frozenset({"tests", "test"})
 ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 ZIP_COMPRESSLEVEL = 9
 MEBIBYTE = 1024 * 1024
+COMMIT_FILE = "DEPLOY_COMMIT_SHA"
+COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 HANDLER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+$")
 MODULE_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 EXECUTE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
@@ -983,6 +985,21 @@ def largest_top_level(stage: Path, count: int = 8) -> list[tuple[str, int]]:
     return sizes[:count]
 
 
+def stamp_commit(stage: Path, commit_sha: str) -> None:
+    """Write the commit being built to DEPLOY_COMMIT_SHA at the package root, for /health to report.
+
+    Args:
+        stage: The package directory.
+        commit_sha: The full lowercase 40 character commit sha.
+
+    Raises:
+        BuildError: The sha is not a full lowercase hex sha.
+    """
+    if not COMMIT_SHA.fullmatch(commit_sha):
+        raise BuildError(f"--commit-sha must be a full 40 character lowercase hex sha, got '{commit_sha}'.")
+    (stage / COMMIT_FILE).write_text(commit_sha, encoding="ascii")
+
+
 def build(args: argparse.Namespace) -> BuildResult:
     """Install, copy, strip, compile, size-check and zip one Lambda package.
 
@@ -1026,6 +1043,9 @@ def build(args: argparse.Namespace) -> BuildResult:
             check_module_source(stage, module)
     removed += strip_tree(stage, keep_aws_sdk, expand_lines(args.exclude))
     bytecode_files = compile_bytecode(stage, args.compile_python, args.python_version) if args.compile_bytecode == "true" else 0
+
+    if args.commit_sha:
+        stamp_commit(stage, args.commit_sha)
 
     files = collect_files(stage)
     if not files:
@@ -1238,6 +1258,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     build_parser.add_argument("--exclude", action="append", default=[])
     build_parser.add_argument("--compile-bytecode", choices=("true", "false"), default="true")
     build_parser.add_argument("--compile-python", default=sys.executable)
+    build_parser.add_argument("--commit-sha", default="")
 
     importtime_parser = commands.add_parser("importtime")
     importtime_parser.add_argument("--stage-dir", required=True)
