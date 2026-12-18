@@ -285,15 +285,15 @@ on:
         value: ${{ jobs.resolve-env.outputs.dependency-stamp }}
       function-image-map:
         description: "JSON object of every function name to its digest pinned image URI, before the existence filter."
-        value: ${{ jobs.image-map.outputs.function-image-map }}
+        value: ${{ jobs.deploy-images.outputs.function-image-map }}
       deployed-function-image-map:
         description: "The same map filtered to the functions that already exist, which is what was deployed."
-        value: ${{ jobs.image-map.outputs.deployed-function-image-map }}
+        value: ${{ jobs.deploy-images.outputs.deployed-function-image-map }}
       missing-function-image-map:
         description: >-
           The same map filtered to the functions that did not exist when the deploy started.
           Empty when the existence filter did not run.
-        value: ${{ jobs.image-map.outputs.missing-function-image-map }}
+        value: ${{ jobs.deploy-images.outputs.missing-function-image-map }}
       created-function-image-map:
         description: >-
           The functions from missing-function-image-map that the plane apply on this commit
@@ -648,38 +648,65 @@ jobs:
             echo "${REASON}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  warm-base-image:
-    name: Warm the base image cache
-    needs: resolve-env
-    if: >-
-      needs.resolve-env.outputs.any == 'true'
-      && inputs.warm-base-image
-      && needs.resolve-env.outputs.leg-count != '1'
-    permissions:
-      contents: read
-      id-token: write
-    uses: WebbPulse/.github/.github/workflows/base-image-cache.yml@v3
-    with:
-      environment: ${{ needs.resolve-env.outputs.name }}
-      aws-region: ${{ inputs.aws-region }}
-      dockerfile: ${{ inputs.dockerfile }}
-      platform: ${{ inputs.platform }}
-      additional-ecr-registries: ${{ inputs.additional-ecr-registries }}
-      runs-on: ${{ inputs.runs-on }}
-    secrets:
-      role-to-assume: ${{ needs.resolve-env.outputs.role-arn }}
+      - name: Warm the base image cache
+        id: warm
+        if: >-
+          steps.values.outputs.enabled == 'true'
+          && steps.affected.outputs.any == 'true'
+          && inputs.warm-base-image
+          && steps.matrix.outputs.leg-count != '1'
+        uses: WebbPulse/.github/actions/base-image-cache@v3
+        with:
+          dockerfile: ${{ inputs.dockerfile }}
+          platform: ${{ inputs.platform }}
+          aws-region: ${{ inputs.aws-region }}
+          role-to-assume: ${{ steps.values.outputs.role-arn }}
+          ecr-registries: ${{ inputs.additional-ecr-registries }}
+
+      - name: Write the warm up result to the summary
+        if: steps.warm.outcome == 'success'
+        env:
+          ENABLED: ${{ steps.warm.outputs.enabled }}
+          CACHE_KEY: ${{ steps.warm.outputs.cache-key }}
+          CACHE_HIT: ${{ steps.warm.outputs.cache-hit }}
+          BASE_IMAGE: ${{ steps.warm.outputs.base-image }}
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          if [ "$ENABLED" != "true" ]; then
+            echo "The base image cache does not apply to this Dockerfile and platform."
+            {
+              echo "## Base image cache"
+              echo
+              echo "The cache does not apply to this Dockerfile and platform, so the build matrix"
+              echo "resolves its \`FROM\` the way it did before the warm up existed."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$CACHE_HIT" = "true" ]; then
+            STATUS="already cached, nothing pulled"
+          else
+            STATUS="pulled once and saved, so the matrix legs restore it"
+          fi
+          echo "Base image: ${BASE_IMAGE}"
+          echo "Cache key:  ${CACHE_KEY}"
+          echo "Status:     ${STATUS}"
+          {
+            echo "## Base image cache"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Base image | \`${BASE_IMAGE}\` |"
+            echo "| Platform | \`${PLATFORM}\` |"
+            echo "| Cache key | \`${CACHE_KEY}\` |"
+            echo "| Status | ${STATUS} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build-images:
     name: Build and push domain images
-    needs: [resolve-env, warm-base-image]
-    # always() so a skipped warm up, which is a legitimate configuration rather than a
-    # failure, does not skip the matrix with it.
-    if: >-
-      always()
-      && needs.resolve-env.outputs.any == 'true'
-      && needs.resolve-env.result == 'success'
-      && needs.warm-base-image.result != 'failure'
-      && needs.warm-base-image.result != 'cancelled'
+    needs: resolve-env
+    if: needs.resolve-env.outputs.any == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -709,13 +736,16 @@ jobs:
     secrets:
       role-to-assume: ${{ needs.resolve-env.outputs.role-arn }}
 
-  image-map:
-    name: Assemble the function image map
+  deploy-images:
+    name: Deploy and smoke test the domain images
     needs: [resolve-env, build-images]
-    if: always() && needs.resolve-env.outputs.any == 'true' && needs.build-images.result != 'skipped'
+    if: "!cancelled() && needs.resolve-env.outputs.any == 'true' && needs.build-images.result != 'skipped'"
     runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     environment: ${{ needs.resolve-env.outputs.name }}
+    concurrency:
+      group: ${{ needs.resolve-env.outputs.deploy-enabled == 'true' && (inputs.concurrency-group != '' && inputs.concurrency-group || format('backend-image-deploy-{0}', needs.resolve-env.outputs.name)) || format('backend-image-map-{0}-{1}', github.run_id, github.run_attempt) }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -723,6 +753,7 @@ jobs:
       function-image-map: ${{ steps.map.outputs.function-image-map }}
       deployed-function-image-map: ${{ steps.filter.outputs.function-image-map }}
       missing-function-image-map: ${{ steps.filter.outputs.missing-function-image-map }}
+      update-outcome: ${{ steps.update.outcome }}
     steps:
       # A matrix of reusable workflow calls collapses to one `needs` entry whose outputs hold
       # whichever leg finished last, and a job with `uses:` cannot carry `steps:` to capture
@@ -814,8 +845,8 @@ jobs:
             echo
             echo "Affected domains: \`${DOMAINS}\`. ${REASON}"
             echo
-            echo "The map passed to \`lambda-image-deploy.yml\` as"
-            echo "\`function-image-map\`, filtered to the functions that exist."
+            echo "The functions below are deployed from this map, filtered to the"
+            echo "functions that exist."
             echo "Every value is pinned by digest, not by tag."
             echo
             echo '```json'
@@ -927,47 +958,110 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-  deploy-images:
-    name: Point each function at its new image
-    needs: [resolve-env, image-map]
-    if: >-
-      needs.image-map.result == 'success'
-      && needs.image-map.outputs.deployed-function-image-map != ''
-      && needs.image-map.outputs.deployed-function-image-map != '{}'
-    permissions:
-      contents: read
-      id-token: write
-    uses: WebbPulse/.github/.github/workflows/lambda-image-deploy.yml@v3
-    with:
-      environment: ${{ needs.resolve-env.outputs.name }}
-      aws-region: ${{ inputs.aws-region }}
-      function-image-map: ${{ needs.image-map.outputs.deployed-function-image-map }}
-      publish-version: ${{ inputs.publish-version }}
-      concurrency-group: ${{ inputs.concurrency-group != '' && inputs.concurrency-group || format('backend-image-deploy-{0}', needs.resolve-env.outputs.name) }}
-      runs-on: ${{ inputs.runs-on }}
-    secrets:
-      role-to-assume: ${{ needs.resolve-env.outputs.role-arn }}
+      - name: Update the function code
+        id: update
+        if: >-
+          steps.filter.outcome == 'success'
+          && steps.filter.outputs.function-image-map != ''
+          && steps.filter.outputs.function-image-map != '{}'
+        env:
+          TARGETS: ${{ steps.filter.outputs.function-image-map }}
+          PUBLISH_VERSION: ${{ inputs.publish-version }}
+        run: |
+          set -euo pipefail
+          LOG_DIR=$(mktemp -d)
+          FUNCTIONS=$(echo "$TARGETS" | python3 -c "import json,sys; print('\n'.join(json.load(sys.stdin)))")
 
-  smoke-domains:
-    name: Smoke test each domain function
-    needs: [resolve-env, image-map, deploy-images]
-    if: needs.deploy-images.result == 'success' && inputs.run-smoke
-    runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 15
-    environment: ${{ needs.resolve-env.outputs.name }}
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
-        with:
-          role-to-assume: ${{ needs.resolve-env.outputs.role-arn }}
-          aws-region: ${{ inputs.aws-region }}
+          update_one() {
+            FUNCTION=$1
+            IMAGE=$2
+            echo "Image: $IMAGE"
+
+            aws lambda wait function-updated-v2 --function-name "$FUNCTION"
+
+            PUBLISH_FLAG=()
+            if [ "$PUBLISH_VERSION" = "true" ]; then
+              PUBLISH_FLAG=(--publish)
+            fi
+
+            ATTEMPT=1
+            MAX_ATTEMPTS=6
+            while true; do
+              set +e
+              OUTPUT=$(aws lambda update-function-code \
+                --function-name "$FUNCTION" \
+                --image-uri "$IMAGE" \
+                "${PUBLISH_FLAG[@]}" \
+                --query '{Version: Version, CodeSha256: CodeSha256, LastModified: LastModified}' \
+                --output table 2>&1)
+              STATUS=$?
+              set -e
+
+              if [ "$STATUS" -eq 0 ]; then
+                echo "$OUTPUT"
+                break
+              fi
+
+              if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+                echo "$OUTPUT"
+                echo "update-function-code failed after $ATTEMPT attempts."
+                return 1
+              fi
+
+              case "$OUTPUT" in
+                *ResourceConflictException*)
+                  echo "Conflicting update in flight, attempt $ATTEMPT/$MAX_ATTEMPTS. Waiting and retrying."
+                  aws lambda wait function-updated-v2 --function-name "$FUNCTION" || true
+                  sleep $(( ATTEMPT * 5 ))
+                  ATTEMPT=$(( ATTEMPT + 1 ))
+                  ;;
+                *)
+                  echo "$OUTPUT"
+                  return 1
+                  ;;
+              esac
+            done
+
+            aws lambda wait function-updated-v2 --function-name "$FUNCTION"
+            echo "$FUNCTION is updated and active."
+          }
+
+          INDEX=0
+          PIDS=()
+          NAMES=()
+          while IFS= read -r FUNCTION; do
+            [ -n "$FUNCTION" ] || continue
+            IMAGE=$(echo "$TARGETS" | FN="$FUNCTION" python3 -c "import json,os,sys; print(json.load(sys.stdin)[os.environ['FN']])")
+            INDEX=$(( INDEX + 1 ))
+            update_one "$FUNCTION" "$IMAGE" > "$LOG_DIR/$INDEX.log" 2>&1 &
+            PIDS+=("$!")
+            NAMES+=("$FUNCTION")
+          done <<< "$FUNCTIONS"
+
+          FAILED=()
+          for I in "${!PIDS[@]}"; do
+            if ! wait "${PIDS[$I]}"; then
+              FAILED+=("${NAMES[$I]}")
+            fi
+          done
+
+          for I in "${!NAMES[@]}"; do
+            echo "::group::${NAMES[$I]}"
+            cat "$LOG_DIR/$(( I + 1 )).log"
+            echo "::endgroup::"
+          done
+
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "::error::Failed to update: ${FAILED[*]}"
+            exit 1
+          fi
+
+          echo "All ${#NAMES[@]} function(s) updated and active."
 
       - name: Probe each deployed domain function
+        if: steps.update.outcome == 'success' && inputs.run-smoke
         env:
-          FUNCTION_IMAGE_MAP: ${{ needs.image-map.outputs.deployed-function-image-map }}
+          FUNCTION_IMAGE_MAP: ${{ steps.filter.outputs.function-image-map }}
           SMOKE_EXCLUDE_SUFFIX: ${{ inputs.smoke-exclude-suffix }}
           SMOKE_USER_AGENT: ${{ inputs.smoke-user-agent != '' && inputs.smoke-user-agent || format('{0}-deploy-smoke', github.event.repository.name) }}
         run: |
@@ -1071,16 +1165,16 @@ jobs:
   # re-probes the missing functions and hands the ones that now exist to deploy-new-functions.
   new-functions:
     name: Wait for the plane to create the missing functions
-    needs: [resolve-env, image-map, deploy-images]
+    needs: [resolve-env, deploy-images]
     if: >-
       always()
       && inputs.plane-check-name != ''
       && ((needs.resolve-env.outputs.name == inputs.production-environment && inputs.plane-workspace-production) || (needs.resolve-env.outputs.name != inputs.production-environment && inputs.plane-workspace-staging) || '') != ''
-      && needs.image-map.result == 'success'
-      && needs.image-map.outputs.missing-function-image-map != ''
-      && needs.image-map.outputs.missing-function-image-map != '{}'
-      && needs.deploy-images.result != 'failure'
       && needs.deploy-images.result != 'cancelled'
+      && needs.deploy-images.outputs.missing-function-image-map != ''
+      && needs.deploy-images.outputs.missing-function-image-map != '{}'
+      && needs.deploy-images.outputs.update-outcome != 'failure'
+      && needs.deploy-images.outputs.update-outcome != 'cancelled'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 75
     environment: ${{ needs.resolve-env.outputs.name }}
@@ -1174,7 +1268,7 @@ jobs:
       - name: Keep the functions the apply created
         id: filter
         env:
-          MISSING_FUNCTION_IMAGE_MAP: ${{ needs.image-map.outputs.missing-function-image-map }}
+          MISSING_FUNCTION_IMAGE_MAP: ${{ needs.deploy-images.outputs.missing-function-image-map }}
         run: |
           set -euo pipefail
 
