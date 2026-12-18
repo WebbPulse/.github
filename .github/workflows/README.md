@@ -4899,20 +4899,25 @@ job fails without merging; the `plan` and `release` jobs still run.
 
 ## Merging: auto-merge on green
 
-Every repository in the organisation has `allow_auto_merge` and `delete_branch_on_merge`
-turned on. The intended flow is to queue the merge when the pull request is opened and let
-CI decide:
+Every repository in the organisation has `allow_auto_merge` turned on, and none turns on
+`delete_branch_on_merge`, because it deletes `staging` on every release. The intended flow is
+to queue the merge when the pull request is opened and let CI decide. The merge method depends
+on the pull request:
 
 ```bash
-# Every repository except WebbPulse-Portfolio
-gh pr merge <number> --auto --squash
+# Feature pull requests into staging, and library pull requests into main: squash
+gh pr merge <number> --auto --squash --delete-branch
 
-# WebbPulse-Portfolio, which keeps merge commits
+# Release pull requests, staging into main: a merge commit, never deleting staging
 gh pr merge <number> --auto --merge
 ```
 
 GitHub then merges the pull request by itself the moment every required check is green and
-the branch is mergeable, and deletes the branch afterwards.
+the branch is mergeable. With `--delete-branch` it deletes the feature branch afterwards.
+
+In a repository with a `staging` branch, the `main` ruleset allows only merge commits
+(PLAT-488), so `--squash` on a release pull request is refused; a squashed release would
+leave `staging` and `main` diverged anyway.
 
 **Auto-merge is only as safe as the required checks.** With none required, "mergeable" means
 nothing more than the absence of a conflict, so auto-merge would merge a pull request whose
