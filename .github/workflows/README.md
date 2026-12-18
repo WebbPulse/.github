@@ -2175,6 +2175,25 @@ frontend requests need minted CloudFront signed cookies. `gate-signing-key-ssm-p
 signing key is read from SSM by the suite so the PEM never reaches the workflow. All three are
 empty in production, which has no gate.
 
+**The gate key pair id comes from SSM.** Since 3.137.0 (PLAT-763). After the access gate's
+key rotated, the suite read the new signing key from SSM but the old key pair id from the
+hand-set `E2E_GATE_KEY_PAIR_ID`, so CloudFront refused every gated request. The
+staging-access-gate module now publishes the id as a String parameter, `signing-key-pair-id`,
+next to `signing-private-key`. Once the role is assumed, the suite job reads it from the same
+prefix as `gate-signing-key-ssm-parameter` and exports it as `E2E_GATE_KEY_PAIR_ID`, and the
+ZAP baseline mints its cookies with the same id:
+
+- The parameter holds a CloudFront public key id (uppercase letters and digits, 12 to 32
+  characters): the run uses it. When `gate-key-pair-id` or the variable names a different
+  key, a notice says the variable is stale.
+- The parameter is missing, unreadable, or not shaped like a key id: the run falls back to
+  `gate-key-pair-id` or `E2E_GATE_KEY_PAIR_ID`, with a notice to bump the module.
+- Neither yields a valid id: the step fails before the suite starts.
+
+With no `gate-signing-key-ssm-parameter`, as in production, the step does nothing. The step
+reads only the id, never the private key: the suite still reads the key with boto3, and the
+ZAP baseline as before.
+
 **The check run is always published** once the suite job runs, unless a push run yields to a
 deploy that appeared during the Terraform wait. The last step runs under `if: always()` with
 `checks: write` and creates a check named `check-name` on the `sha` input, defaulting to the
@@ -2200,7 +2219,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `access-log-group` | string | `""` | Empty reads `vars.E2E_ACCESS_LOG_GROUP`. |
 | `gate-ssm-parameter` | string | `""` | Empty reads `vars.E2E_GATE_SSM_PARAMETER`. |
 | `gate-signing-key-ssm-parameter` | string | `""` | Empty reads `vars.E2E_GATE_SIGNING_KEY_SSM_PARAMETER`. |
-| `gate-key-pair-id` | string | `""` | Empty reads `vars.E2E_GATE_KEY_PAIR_ID`. |
+| `gate-key-pair-id` | string | `""` | Empty reads `vars.E2E_GATE_KEY_PAIR_ID`. Since 3.137.0 (PLAT-763) only a fallback for a gate whose module does not publish `signing-key-pair-id` yet. See the gate key pair id note above the table. |
 | `gate-cookie-domain` | string | `""` | Empty reads `vars.E2E_GATE_COOKIE_DOMAIN`. |
 | `user-email` | string | `""` | Durable e2e user. Empty reads `vars.E2E_USER_EMAIL`. |
 | `working-directory` | string | `.` | Python project root with `pyproject.toml` and `uv.lock`. |
@@ -2620,7 +2639,7 @@ variables and pass no value inputs at all.
 | `CODEARTIFACT_DOMAIN_OWNER` | with `codeartifact-domain` | with `codeartifact-domain` |
 | `E2E_GATE_SSM_PARAMETER` | required | unset |
 | `E2E_GATE_SIGNING_KEY_SSM_PARAMETER` | required | unset |
-| `E2E_GATE_KEY_PAIR_ID` | required | unset |
+| `E2E_GATE_KEY_PAIR_ID` | fallback, until the gate module publishes `signing-key-pair-id` | unset |
 | `E2E_GATE_COOKIE_DOMAIN` | required | unset |
 | `E2E_KMS_KEY_ID` | required | unset |
 

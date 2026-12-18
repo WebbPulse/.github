@@ -980,6 +980,7 @@ jobs:
       owned: ${{ steps.deploy-recheck.outputs.yield != 'true' }}
       superseded: ${{ steps.supersede.outputs.by != '' }}
       zap-check-run-id: ${{ steps.publish.outputs.held-check-run-id }}
+      gate-key-pair-id: ${{ steps.gate-key-id.outputs.key-pair-id }}
     env:
       E2E_ENVIRONMENT: ${{ needs.gate.outputs.environment }}
       E2E_API_BASE_URL: ${{ inputs.api-base-url != '' && inputs.api-base-url || vars.E2E_API_BASE_URL }}
@@ -1357,6 +1358,52 @@ jobs:
         with:
           role-to-assume: ${{ env.ROLE_TO_ASSUME }}
           aws-region: ${{ inputs.aws-region }}
+
+      - name: Resolve the access gate key pair id
+        id: gate-key-id
+        if: steps.deploy-recheck.outputs.yield != 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$E2E_GATE_SIGNING_KEY_SSM_PARAMETER" ]; then
+            echo "No access gate signing key parameter is set, so there is no gate key pair id to resolve."
+            exit 0
+          fi
+          ID_SHAPE='^[A-Z0-9]{12,32}$'
+          KEY_ID_PARAMETER=""
+          SSM_ID=""
+          if [[ "$E2E_GATE_SIGNING_KEY_SSM_PARAMETER" == */* ]]; then
+            KEY_ID_PARAMETER="${E2E_GATE_SIGNING_KEY_SSM_PARAMETER%/*}/signing-key-pair-id"
+            SSM_ID=$(aws ssm get-parameters \
+              --names "$KEY_ID_PARAMETER" \
+              --query 'Parameters[0].Value' \
+              --output text 2>/dev/null || true)
+          fi
+          if [ "$SSM_ID" = "None" ]; then
+            SSM_ID=""
+          fi
+          if [ -n "$SSM_ID" ] && ! [[ "$SSM_ID" =~ $ID_SHAPE ]]; then
+            echo "::warning::${KEY_ID_PARAMETER} holds something that is not a CloudFront public key id, so this run ignores it."
+            SSM_ID=""
+          fi
+
+          if [ -n "$SSM_ID" ]; then
+            KEY_PAIR_ID="$SSM_ID"
+            if [ -n "$E2E_GATE_KEY_PAIR_ID" ] && [ "$E2E_GATE_KEY_PAIR_ID" != "$SSM_ID" ]; then
+              echo "::notice::${KEY_ID_PARAMETER} holds ${SSM_ID}, the key the gate signs with now, but E2E_GATE_KEY_PAIR_ID names another key. This run uses ${SSM_ID}; delete the stale variable."
+            else
+              echo "Read the access gate key pair id ${SSM_ID} from ${KEY_ID_PARAMETER}."
+            fi
+          else
+            KEY_PAIR_ID="$E2E_GATE_KEY_PAIR_ID"
+            echo "::notice::The access gate publishes no key pair id next to its signing key${KEY_ID_PARAMETER:+ at ${KEY_ID_PARAMETER}}, so this run uses E2E_GATE_KEY_PAIR_ID, which goes stale on every key rotation. Bump the staging-access-gate module to the release that publishes signing-key-pair-id (PLAT-763)."
+          fi
+
+          if ! [[ "$KEY_PAIR_ID" =~ $ID_SHAPE ]]; then
+            echo "::error::No CloudFront public key id resolved for the access gate: the gate publishes none and E2E_GATE_KEY_PAIR_ID is empty or not shaped like one. Bump the staging-access-gate module so it publishes signing-key-pair-id, or set the variable to the gate's current public key id."
+            exit 1
+          fi
+          echo "E2E_GATE_KEY_PAIR_ID=${KEY_PAIR_ID}" >> "$GITHUB_ENV"
+          echo "key-pair-id=${KEY_PAIR_ID}" >> "$GITHUB_OUTPUT"
 
       - name: Resolve the live alias tooling ref
         id: tooling-ref
@@ -2345,7 +2392,7 @@ jobs:
       ZAP_SPIDER_MINUTES: ${{ inputs.zap-spider-minutes }}
       ZAP_IMAGE_REF: ${{ inputs.zap-image }}
       GATE_SIGNING_KEY_SSM_PARAMETER: ${{ inputs.gate-signing-key-ssm-parameter != '' && inputs.gate-signing-key-ssm-parameter || vars.E2E_GATE_SIGNING_KEY_SSM_PARAMETER }}
-      GATE_KEY_PAIR_ID: ${{ inputs.gate-key-pair-id != '' && inputs.gate-key-pair-id || vars.E2E_GATE_KEY_PAIR_ID }}
+      GATE_KEY_PAIR_ID: ${{ needs.e2e.outputs.gate-key-pair-id != '' && needs.e2e.outputs.gate-key-pair-id || (inputs.gate-key-pair-id != '' && inputs.gate-key-pair-id || vars.E2E_GATE_KEY_PAIR_ID) }}
       GATE_COOKIE_DOMAIN: ${{ inputs.gate-cookie-domain != '' && inputs.gate-cookie-domain || vars.E2E_GATE_COOKIE_DOMAIN }}
       GATE_SESSION_SECONDS: "3600"
       ROLE_TO_ASSUME: ${{ secrets.role-to-assume != '' && secrets.role-to-assume || vars.AWS_DEPLOY_ROLE_ARN }}
