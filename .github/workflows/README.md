@@ -2167,7 +2167,7 @@ summary say `read-only`, so a reader of the production check knows what was veri
 
 **Signed-in read-only on main.** Since 3.143.0 (PLAT-752). `read-only-signed-in: true` lets
 a read-only production run sign in as the durable e2e user for the tests marked
-`e2e_signed_in_read_only` (webbpulse-python 0.215.0 or later), and still make no mutations.
+`e2e_signed_in_read_only` (webbpulse-python 0.206.0 or later), and still make no mutations.
 It is honoured only when all of these hold: the gate decided the run is read only,
 `github.ref` is `refs/heads/main`, the event is not `pull_request` or `pull_request_target`,
 a `workflow_run` trigger came from this repository's `main` and not from a pull request, and
