@@ -2351,3 +2351,194 @@ def test_publish_explains_an_enforced_deploy_check_failure(tmp_path: Path) -> No
     )
     assert check["conclusion"] == "failure"
     assert "The deploy check failed, so the suite never started: backend is old." in json.dumps(check)
+
+
+GATE_SIGNING_KEY = "/example/staging/access-gate/signing-private-key"
+GATE_KEY_ID_PARAMETER = "/example/staging/access-gate/signing-key-pair-id"
+CURRENT_KEY_ID = "K2JCJMDEHXQW5F"
+STALE_KEY_ID = "K1ABCDEFGHIJKL"
+
+GATE_KEY_ID_AWS = """\
+import os
+import sys
+
+with open(os.environ["AWS_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(" ".join(sys.argv[1:]) + "\\n")
+answer = os.environ["SSM_ANSWER"]
+if answer == "<denied>":
+    sys.stderr.write("An error occurred (AccessDeniedException)\\n")
+    sys.exit(254)
+sys.stdout.write(answer + "\\n")
+"""
+
+
+@dataclass
+class GateKeyId:
+    """The finished gate key pair id step.
+
+    Attributes:
+        process: The finished bash process.
+        exported: The variables it wrote to GITHUB_ENV.
+        outputs: The step outputs it wrote.
+        aws: Each aws invocation's arguments.
+    """
+
+    process: subprocess.CompletedProcess[str]
+    exported: dict[str, str]
+    outputs: dict[str, str]
+    aws: list[str]
+
+    @property
+    def log(self) -> str:
+        """Return the step's combined output.
+
+        Returns:
+            Stdout followed by stderr.
+        """
+        return self.process.stdout + self.process.stderr
+
+
+def run_gate_key_id(tmp_path: Path, ssm_answer: str, **env: str) -> GateKeyId:
+    """Run the step that resolves the access gate key pair id, with aws stubbed.
+
+    Args:
+        tmp_path: A scratch directory.
+        ssm_answer: What the stubbed get-parameters prints: a value, ``None`` for a missing
+            parameter, or ``<denied>`` for a refused call.
+        **env: Step environment overrides.
+
+    Returns:
+        The finished step.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    stub = tmp_path / "aws.py"
+    stub.write_text(GATE_KEY_ID_AWS, encoding="utf-8")
+    aws = tools / "aws"
+    aws.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "$@"\n', encoding="utf-8")
+    aws.chmod(0o755)
+    bash = shutil.which("bash")
+    assert bash is not None
+    (tools / "bash").symlink_to(bash)
+    github_env = tmp_path / "env"
+    github_env.write_text("", encoding="utf-8")
+    output = tmp_path / "output"
+    output.write_text("", encoding="utf-8")
+    aws_log = tmp_path / "aws.log"
+    aws_log.write_text("", encoding="utf-8")
+    script = suite_step("Resolve the access gate key pair id")["run"]
+    assert isinstance(script, str)
+    environment = {
+        "PATH": str(tools),
+        "GITHUB_ENV": str(github_env),
+        "GITHUB_OUTPUT": str(output),
+        "AWS_LOG": str(aws_log),
+        "SSM_ANSWER": ssm_answer,
+        "E2E_GATE_SIGNING_KEY_SSM_PARAMETER": GATE_SIGNING_KEY,
+        "E2E_GATE_KEY_PAIR_ID": "",
+        **env,
+    }
+    process = subprocess.run(  # noqa: S603
+        [str(tools / "bash"), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+    def pairs(path: Path) -> dict[str, str]:
+        return dict(line.split("=", 1) for line in path.read_text(encoding="utf-8").splitlines() if "=" in line)
+
+    return GateKeyId(
+        process=process,
+        exported=pairs(github_env),
+        outputs=pairs(output),
+        aws=aws_log.read_text(encoding="utf-8").splitlines(),
+    )
+
+
+def test_gate_key_id_comes_from_ssm_next_to_the_signing_key(tmp_path: Path) -> None:
+    """The id the gate module publishes beside the signing key is the one the suite uses."""
+    result = run_gate_key_id(tmp_path, CURRENT_KEY_ID)
+    assert result.process.returncode == 0, result.log
+    assert result.aws == [f"ssm get-parameters --names {GATE_KEY_ID_PARAMETER} --query Parameters[0].Value --output text"]
+    assert result.exported == {"E2E_GATE_KEY_PAIR_ID": CURRENT_KEY_ID}
+    assert result.outputs == {"key-pair-id": CURRENT_KEY_ID}
+    assert "::notice::" not in result.log
+
+
+def test_gate_key_id_from_ssm_wins_over_a_stale_variable(tmp_path: Path) -> None:
+    """After a rotation the variable is stale: SSM wins and a notice names the drift."""
+    result = run_gate_key_id(tmp_path, CURRENT_KEY_ID, E2E_GATE_KEY_PAIR_ID=STALE_KEY_ID)
+    assert result.process.returncode == 0, result.log
+    assert result.exported == {"E2E_GATE_KEY_PAIR_ID": CURRENT_KEY_ID}
+    assert f"::notice::{GATE_KEY_ID_PARAMETER} holds {CURRENT_KEY_ID}" in result.log
+    assert "delete the stale variable" in result.log
+
+
+def test_gate_key_id_matching_variable_is_quiet(tmp_path: Path) -> None:
+    """A variable that agrees with SSM raises no notice."""
+    result = run_gate_key_id(tmp_path, CURRENT_KEY_ID, E2E_GATE_KEY_PAIR_ID=CURRENT_KEY_ID)
+    assert result.process.returncode == 0, result.log
+    assert result.exported == {"E2E_GATE_KEY_PAIR_ID": CURRENT_KEY_ID}
+    assert "::notice::" not in result.log
+
+
+@pytest.mark.parametrize("answer", ["None", "<denied>"])
+def test_gate_key_id_falls_back_to_the_variable_with_a_bump_notice(tmp_path: Path, answer: str) -> None:
+    """A gate module that does not publish the id yet keeps working on the variable."""
+    result = run_gate_key_id(tmp_path, answer, E2E_GATE_KEY_PAIR_ID=STALE_KEY_ID)
+    assert result.process.returncode == 0, result.log
+    assert result.exported == {"E2E_GATE_KEY_PAIR_ID": STALE_KEY_ID}
+    assert "::notice::The access gate publishes no key pair id" in result.log
+    assert "Bump the staging-access-gate module" in result.log
+
+
+@pytest.mark.parametrize("answer", ["k2jcjmdehxqw5f", "K2J", "K2JCJ MDEHXQW5F", "K2JCJMDEHXQW5F\nE2E_INJECTED=1"])
+def test_gate_key_id_ignores_a_malformed_ssm_value(tmp_path: Path, answer: str) -> None:
+    """Anything not shaped like a CloudFront public key id is ignored and never exported."""
+    result = run_gate_key_id(tmp_path, answer, E2E_GATE_KEY_PAIR_ID=CURRENT_KEY_ID)
+    assert result.process.returncode == 0, result.log
+    assert result.exported == {"E2E_GATE_KEY_PAIR_ID": CURRENT_KEY_ID}
+    assert "is not a CloudFront public key id" in result.log
+
+
+@pytest.mark.parametrize("variable", ["", "not-a-key-id", "K2JCJMDEHXQW5F\nE2E_INJECTED=1"])
+def test_gate_key_id_fails_when_nothing_valid_resolves(tmp_path: Path, variable: str) -> None:
+    """With no published id and no usable variable the step fails before the suite."""
+    result = run_gate_key_id(tmp_path, "None", E2E_GATE_KEY_PAIR_ID=variable)
+    assert result.process.returncode == 1
+    assert "::error::No CloudFront public key id resolved for the access gate" in result.log
+    assert result.exported == {}
+    assert result.outputs == {}
+
+
+def test_gate_key_id_does_nothing_without_a_gate(tmp_path: Path) -> None:
+    """Production has no gate signing key, so nothing is read or exported."""
+    result = run_gate_key_id(tmp_path, CURRENT_KEY_ID, E2E_GATE_SIGNING_KEY_SSM_PARAMETER="")
+    assert result.process.returncode == 0, result.log
+    assert result.aws == []
+    assert result.exported == {}
+    assert result.outputs == {}
+
+
+def test_gate_key_id_resolves_after_the_role_and_before_the_suite() -> None:
+    """The step runs with the assumed role, before anything that mints gate cookies, and feeds ZAP."""
+    steps = suite_job()["steps"]
+    assert isinstance(steps, list)
+    names = [step.get("name") for step in steps if isinstance(step, dict)]
+    position = names.index("Resolve the access gate key pair id")
+    assert names.index("Configure AWS credentials") < position
+    assert position < names.index("Run the pre-suite command") < names.index("Run the suite")
+    step = suite_step("Resolve the access gate key pair id")
+    assert step["id"] == "gate-key-id"
+    assert "${{" not in str(step["run"])
+    outputs = suite_job()["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["gate-key-pair-id"] == "${{ steps.gate-key-id.outputs.key-pair-id }}"
+    declared = zap_job()["env"]
+    assert isinstance(declared, dict)
+    assert str(declared["GATE_KEY_PAIR_ID"]).startswith(
+        "${{ needs.e2e.outputs.gate-key-pair-id != '' && needs.e2e.outputs.gate-key-pair-id ||"
+    )
