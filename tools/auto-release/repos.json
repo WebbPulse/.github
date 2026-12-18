@@ -1,10 +1,10 @@
 {
   "repositories": [
-    {"repository": "WebbPulse/Standupless", "team": "STUP", "tracking_issue": "STUP-960", "auto_merge": true, "frozen": true, "staging_workspace": "Standupless-staging", "production_workspace": "Standupless", "plan_allowlist": []},
+    {"repository": "WebbPulse/Standupless", "team": "STUP", "tracking_issue": "STUP-960", "auto_merge": true, "staging_workspace": "Standupless-staging", "production_workspace": "Standupless", "plan_allowlist": []},
     {"repository": "WebbPulse/CarModPicker", "team": "CAR", "tracking_issue": "CAR-102", "auto_merge": true, "staging_workspace": "CarModPicker-staging", "production_workspace": "CarModPicker", "plan_allowlist": []},
     {"repository": "WebbPulse/WebbPulse-Portfolio", "team": "PORT", "tracking_issue": "PORT-75", "auto_merge": true, "staging_workspace": "WebbPulse-Portfolio-staging", "production_workspace": "WebbPulse-Portfolio", "plan_allowlist": []},
     {"repository": "WebbPulse/WebbPulse-Site", "team": "WEB", "tracking_issue": "WEB-35", "auto_merge": true, "staging_workspace": "WebbPulse-Site-staging", "production_workspace": "WebbPulse-Site", "plan_allowlist": []},
-    {"repository": "WebbPulse/WebbPulse-Terraform", "team": "TF", "tracking_issue": "TF-284", "auto_merge": true, "frozen": true, "staging_workspace": "WebbPulse-Terraform-staging", "production_workspace": "WebbPulse-Terraform", "plan_allowlist": []},
+    {"repository": "WebbPulse/WebbPulse-Terraform", "team": "TF", "tracking_issue": "TF-284", "auto_merge": true, "staging_workspace": "WebbPulse-Terraform-staging", "production_workspace": "WebbPulse-Terraform", "plan_allowlist": []},
     {"repository": "WebbPulse/Omnissiah", "team": "OMNI", "tracking_issue": "OMNI-265", "auto_merge": true, "plan_allowlist": []},
     {"repository": "WebbPulse/Flagvane", "team": "FLAG", "tracking_issue": "FLAG-44", "auto_merge": true, "staging_workspace": "Flagvane-staging", "production_workspace": "Flagvane", "plan_allowlist": []},
     {"repository": "WebbPulse/Watchlamp", "team": "UPTM", "tracking_issue": "UPTM-51", "auto_merge": true, "staging_workspace": "Watchlamp-staging", "production_workspace": "Watchlamp", "plan_allowlist": []},
