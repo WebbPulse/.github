@@ -60,10 +60,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ format('release-tag-{0}', github.repository) }}
-  cancel-in-progress: false
-
 jobs:
   detect:
     name: Detect the release
@@ -173,11 +169,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: ${{ inputs.environment }}
+    concurrency:
+      group: ${{ format('release-tag-{0}', github.repository) }}
+      cancel-in-progress: false
     permissions:
       contents: read
     outputs:
       result: ${{ steps.tag.outputs.result || needs.detect.outputs.result }}
     steps:
+      - name: Check the default branch still points at the release commit
+        id: head
+        if: needs.detect.outputs.result == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ needs.detect.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          HEAD=$(gh api "repos/${REPOSITORY}/git/ref/heads/${DEFAULT_BRANCH}" | jq -r '.object.sha')
+          if [ "$HEAD" != "$SHA" ]; then
+            echo "::error::PLAT-781: ${DEFAULT_BRANCH} moved past ${SHA} to ${HEAD} before ${TAG} was tagged. The release App cannot tag a commit that is no longer the head of ${DEFAULT_BRANCH} once later commits change workflow files, so this run stops instead of retrying. Cut the release again in a new release commit, or record ${TAG} as deliberately skipped."
+            exit 1
+          fi
+          echo "${DEFAULT_BRANCH} is still at ${SHA}; tagging ${TAG}."
+
       - name: Check the release tag App credentials
         id: credentials
         env:

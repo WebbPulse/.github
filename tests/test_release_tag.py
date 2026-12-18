@@ -709,13 +709,94 @@ def test_writes_use_only_the_app_token() -> None:
     for step_id in ("tag", "major", "release"):
         assert step("tag", step_id)["env"]["GH_TOKEN"] == "${{ steps.token.outputs.token }}"
     assert step("detect", "detect")["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert step("tag", "head")["env"]["GH_TOKEN"] == "${{ github.token }}"
+
+
+def tag_group() -> str:
+    """Return the concurrency group of the tagging job.
+
+    Returns:
+        The group expression.
+    """
+    group = workflow()["jobs"]["tag"]["concurrency"]["group"]
+    assert isinstance(group, str)
+    return group
 
 
 def test_runs_queue_instead_of_cancelling() -> None:
-    """Two release pushes in a row both finish, one after the other."""
-    concurrency = workflow()["concurrency"]
+    """Two release pushes in a row both tag, one after the other, per repository."""
+    document = workflow()
+    concurrency = document["jobs"]["tag"]["concurrency"]
     assert concurrency["cancel-in-progress"] is False
-    assert "release-tag-" in concurrency["group"]
+    assert concurrency["group"] == "${{ format('release-tag-{0}', github.repository) }}"
+    assert "concurrency" not in document
+    assert "concurrency" not in document["jobs"]["detect"]
+
+
+def test_the_tag_group_never_matches_a_caller_group() -> None:
+    """No caller holds the tagging job's group, so the queued job cannot deadlock."""
+    blocks = re.findall(r"```yaml\n(.*?)```", README.read_text(encoding="utf-8"), re.DOTALL)
+    callers = [
+        yaml.safe_load(CALLER.read_text(encoding="utf-8")),
+        yaml.safe_load((WORKFLOWS / "auto-release.yml").read_text(encoding="utf-8")),
+        *(yaml.safe_load(block) for block in blocks if "release-tag.yml@v3" in block),
+    ]
+    for document in callers:
+        assert document["concurrency"]["group"] != tag_group()
+        assert "release-tag-" not in document["concurrency"]["group"]
+
+
+def head(tmp_path: Path, branch_sha: str) -> Result:
+    """Run the default branch head check with main at a given commit.
+
+    Args:
+        tmp_path: A scratch directory.
+        branch_sha: The commit main points at.
+
+    Returns:
+        The finished step.
+    """
+    fixture = {
+        f"GET repos/{REPO}/git/ref/heads/main": {
+            "ref": "refs/heads/main",
+            "object": {"type": "commit", "sha": branch_sha},
+        }
+    }
+    return run_step(
+        tmp_path, "tag", "head", fixture, TAG="v0.51.0", DEFAULT_BRANCH="main"
+    )
+
+
+def test_a_release_still_at_the_head_of_main_is_tagged(tmp_path: Path) -> None:
+    """The check passes when main still points at the release commit."""
+    result = head(tmp_path, SHA)
+
+    assert result.process.returncode == 0, result.log
+    assert result.requested() == [f"GET repos/{REPO}/git/ref/heads/main"]
+    assert "::error::" not in result.log
+
+
+def test_a_release_main_has_moved_past_fails_clearly(tmp_path: Path) -> None:
+    """When main moved on, the run fails naming PLAT-781 and writes nothing."""
+    result = head(tmp_path, OTHER)
+
+    assert result.process.returncode == 1
+    assert "::error::PLAT-781: main moved past " + SHA in result.log
+    assert "Cut the release again" in result.log
+    assert "deliberately skipped" in result.log
+    assert all(key.startswith("GET ") for key in result.requested())
+
+
+def test_the_head_check_runs_first_and_only_for_a_new_tag() -> None:
+    """The check precedes the token, and an already-tagged rerun skips it."""
+    steps = workflow()["jobs"]["tag"]["steps"]
+    ids = [entry.get("id") for entry in steps]
+    assert ids.index("head") == 0
+    assert ids.index("head") < ids.index("token") < ids.index("tag")
+    check = step("tag", "head")
+    assert check["if"] == "needs.detect.outputs.result == 'release'"
+    assert check["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert check["env"]["DEFAULT_BRANCH"] == "${{ github.event.repository.default_branch }}"
 
 
 def test_this_repository_tags_its_own_releases_and_moves_v3() -> None:
@@ -723,7 +804,7 @@ def test_this_repository_tags_its_own_releases_and_moves_v3() -> None:
     document = yaml.safe_load(CALLER.read_text(encoding="utf-8"))
     assert document[True] == {"push": {"branches": ["main"]}}
     assert document["permissions"] == {"contents": "read"}
-    assert document["concurrency"]["group"] != workflow()["concurrency"]["group"]
+    assert document["concurrency"]["group"] != tag_group()
     job = document["jobs"]["release-tag"]
     assert job["uses"] == "./.github/workflows/release-tag.yml"
     assert job["with"] == {"major-tag": True}
