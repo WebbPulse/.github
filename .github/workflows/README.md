@@ -4881,6 +4881,81 @@ merging a `, release X.Y.Z` pull request tags `vX.Y.Z` and moves `v3`.
 
 ---
 
+## `release-freeze.yml`
+
+Since 3.141.0 (PLAT-726). Freezes `staging` while a release is in its final gates, and
+only then. A release freeze exists only while a ready release pull request is open: a
+non-draft pull request into `production-branch` whose head is `staging-branch` or a
+`release/*` branch of the same repository. Opening it starts the freeze; merging or
+closing it ends it. There is no hand-declared freeze.
+
+The `freeze` job runs on a pull request into `staging-branch` and skips on any other
+event. It makes one call to list the open pull requests into `production-branch`, and one
+check runs call for each ready release among them, so it stays inside the REST budget
+(PLAT-318). For each release it reads the newest `e2e (staging)` check run from GitHub
+Actions on the release head:
+
+| Release pull requests | `e2e (staging)` on the release head | Verdict |
+| --- | --- | --- |
+| None open, or only drafts, hotfixes or fork heads | not read | not frozen |
+| One or more open | finished on every one, any conclusion | not frozen |
+| One or more open | queued, in progress or missing on any one | frozen, naming it |
+
+A release whose e2e went red is closed and reopened once fixed, never held open, so a
+finished e2e lifts the freeze whatever its conclusion.
+
+The check is **report-only by default**, as every new gate is until CI has calibrated it.
+Report-only, a freeze is a warning annotation and a step summary line, and the job
+passes; so does an API error. With `enforce: true` a freeze fails the job, and so does a
+freeze that could not be read, so an enforced check never passes on a call it did not
+make. The job uses the read-only `GITHUB_TOKEN`, so it runs on fork pull requests too.
+
+Nothing re-triggers the check when the release pull request merges or closes, or when its
+e2e finishes. The failure names the release and says to re-run the job then; a new push
+to the pull request re-runs it too.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `enforce` | boolean | `false` | Fail on a freeze or an unreadable freeze. Off, only report. |
+| `staging-branch` | string | `staging` | Pull requests into it are judged; release heads may be it. |
+| `production-branch` | string | `main` | The branch release pull requests target. |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/release-freeze` runs. Empty uses `job.workflow_sha`. |
+| `runs-on` | string | `ubuntu-latest` | |
+
+The output `frozen` is `true` or `false`, and empty when the freeze could not be read.
+
+### The caller
+
+Call it from `ci.yml` and list it in `all-checks-passed`'s `needs:`. The job skips on
+pull requests into `main`, and `all-needs-passed` treats a skipped job as passing. Grant
+`pull-requests: read` and `checks: read`. Add `enforce: true` once the check has run
+report-only long enough to trust.
+
+```yaml
+jobs:
+  release-freeze:
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    uses: WebbPulse/.github/.github/workflows/release-freeze.yml@v3
+
+  all-checks-passed:
+    needs: [python-ci, release-freeze]
+```
+
+To enforce:
+
+```yaml
+    uses: WebbPulse/.github/.github/workflows/release-freeze.yml@v3
+    with:
+      enforce: true
+```
+
+---
+
 ## `auto-release.yml`
 
 Since 3.73.0 (PLAT-378). Every night, promotes each product's last known good `staging`

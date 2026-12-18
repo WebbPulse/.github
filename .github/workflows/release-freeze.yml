@@ -1,0 +1,101 @@
+name: Release Freeze
+
+on:
+  workflow_call:
+    inputs:
+      enforce:
+        description: >-
+          Fail the check while staging is frozen, or when the freeze cannot be read. Off, the
+          default, the check reports a freeze as a warning and passes, as every new gate does
+          until CI has calibrated it.
+        type: boolean
+        required: false
+        default: false
+      staging-branch:
+        description: "The staging branch. Only pull requests into it are judged; any other event skips the job."
+        type: string
+        required: false
+        default: staging
+      production-branch:
+        description: "The production branch that release pull requests target."
+        type: string
+        required: false
+        default: main
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose tools/release-freeze the job checks out and runs.
+          Empty, the default, uses the commit this workflow was called at (job.workflow_sha).
+          On WebbPulse/.github itself the commit under test is used instead.
+        type: string
+        required: false
+        default: ""
+      runs-on:
+        description: "Runner label."
+        type: string
+        required: false
+        default: ubuntu-latest
+    outputs:
+      frozen:
+        description: "`true` while a ready release pull request awaits `e2e (staging)`, `false` when not, empty when the freeze could not be read."
+        value: ${{ jobs.freeze.outputs.frozen }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('release-freeze-{0}-{1}', github.workflow, github.ref) }}
+  cancel-in-progress: true
+
+jobs:
+  freeze:
+    name: release freeze
+    if: >-
+      github.event_name == 'pull_request'
+      && github.event.pull_request.base.ref == inputs.staging-branch
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      frozen: ${{ steps.judge.outputs.frozen }}
+    steps:
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the release freeze tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .release-freeze-tooling
+          sparse-checkout: tools/release-freeze
+          persist-credentials: false
+
+      - name: Judge the release freeze
+        id: judge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          STAGING_BRANCH: ${{ inputs.staging-branch }}
+          PRODUCTION_BRANCH: ${{ inputs.production-branch }}
+          ENFORCE: ${{ inputs.enforce }}
+        run: |
+          set -euo pipefail
+          args=(--repository "$REPOSITORY" --staging-branch "$STAGING_BRANCH" --production-branch "$PRODUCTION_BRANCH")
+          if [ "$ENFORCE" = "true" ]; then
+            args+=(--enforce)
+          fi
+          python3 .release-freeze-tooling/tools/release-freeze/release_freeze.py "${args[@]}"
