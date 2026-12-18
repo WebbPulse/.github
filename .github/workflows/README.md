@@ -4783,7 +4783,12 @@ installation token triggers `push: tags` workflows, which is intended: a library
    `already-tagged` and the run only finishes what is missing: the major tag and the
    GitHub release. If it points anywhere else, the run fails: a release tag never moves.
 4. Otherwise the App creates an annotated tag object, message `vX.Y.Z`, and the
-   `refs/tags/vX.Y.Z` ref.
+   `refs/tags/vX.Y.Z` ref. Since 3.140.0 (PLAT-781) the tagging job first reads the
+   default branch with the read-only token and fails with an error naming PLAT-781 when it
+   has moved past the release commit: the App has no Workflows permission, so GitHub
+   refuses a tag on a commit whose workflow files no longer match the branch. Cut the
+   release again in a new release commit, or record the version as deliberately skipped.
+   An `already-tagged` rerun skips this check.
 5. With `major-tag: true` it also points `vMAJOR`, such as `v3`, at a new annotated tag
    object for the same commit, creating it or force-updating it. It only moves forward: a
    `vMAJOR` at a commit the release does not descend from is left alone with a warning, so
@@ -4796,7 +4801,11 @@ installation token triggers `push: tags` workflows, which is intended: a library
 
 The detection runs in its own job with only the default read token, outside any
 Environment, so an ordinary push to `main` records no deployment and never exposes the key.
-Every tag and release write uses the App token; the default token only reads.
+Every tag and release write uses the App token; the default token only reads. Since
+3.140.0 (PLAT-781) the tagging job holds the `release-tag-OWNER/REPO` concurrency group with
+`cancel-in-progress: false`, so release runs in one repository queue rather than overlap.
+A caller's own concurrency group must not use that name, or the queued job waits on its own
+caller.
 
 ### Where the App key lives
 
