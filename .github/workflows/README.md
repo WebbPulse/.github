@@ -2147,6 +2147,9 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
 | `api-base-url` | string | `""` | Empty reads `vars.E2E_API_BASE_URL`. |
+| `health-path` | string | `"/health"` | Path under the API base URL whose JSON body carries the deployed commit as `commit`. See [Deploy check](#deploy-check). Since 3.132.0 (PLAT-737) |
+| `backend-deploy-workflow` | string | `""` | The listed deploy that ships the backend. An older backend commit passes the deploy check only when this workflow's newest run on the branch deployed exactly that commit. Empty flags every mismatch. Since 3.132.0 (PLAT-737) |
+| `enforce-deploy-sha` | boolean | `false` | Fail before the suite when the deploy check has a finding. False reports it only. Since 3.132.0 (PLAT-737) |
 | `web-base-url` | string | `""` | Empty reads `vars.E2E_WEB_BASE_URL`. |
 | `aws-region` | string | `us-west-2` | |
 | `api-id` | string | `""` | API Gateway v2 api id. Empty reads `vars.E2E_API_ID`. |
@@ -2474,6 +2477,31 @@ with the input off keep the per-commit gate.
 - If GitHub refuses the branch's run listing, a `workflow_run` run falls back to the
   per-commit wait and a push run owns the suite with a warning, so a check is never skipped
   for lack of an answer. A refused branch lookup treats the run's commit as the head.
+
+### Deploy check
+
+Since 3.132.0 (PLAT-737). On 2026-12-17 a Standupless release's frontend went live while its
+backend deploy was still waiting on a Terraform apply, so the new SPA called the old API. The
+suite job therefore checks, before the suite starts, that the environment holds the commit it
+verifies:
+
+- **The backend's commit.** It reads `api-base-url` plus `health-path` and compares the JSON
+  body's `commit` field, the full 40 character sha the backend was built from, with the
+  verified commit. A backend that reports an older commit is a finding, unless
+  `backend-deploy-workflow` is set, the reported commit is an ancestor of the verified one, and
+  that workflow's newest run on the branch deployed exactly the reported commit: then the
+  backend had nothing newer to ship.
+- **Pending deploys.** Any listed `deploy-workflows` run on the verified commit that has not
+  completed is a finding.
+- A `commit` that is missing, null, or anything but a 40 character lowercase hex sha means
+  unknown, and passes with a notice, as does a `/health` that does not answer. The
+  suite's reachability tests judge an unreachable backend.
+
+The check lands report-only, per PLAT-726: findings are warnings, go to the job summary, and
+are named in the `e2e (<environment>)` check run, whose conclusion they do not change. With
+`enforce-deploy-sha: true` a finding fails the step, the suite never starts, and the check run
+is a failure that names it. Turn it on once the product's `/health` reports `commit` and a few
+staging runs show no false findings.
 
 ### Waiting on Terraform runs
 

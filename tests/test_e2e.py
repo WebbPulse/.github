@@ -2102,3 +2102,252 @@ def test_browser_artifacts_upload_on_green_runs_the_suite_owned() -> None:
     assert isinstance(with_block, dict)
     assert with_block["if-no-files-found"] == "ignore"
     assert with_block["retention-days"] == 7
+
+
+DEPLOY_CHECK_GH = """\
+import json
+import subprocess
+import sys
+
+fixture = json.load(open(sys.argv[1], encoding="utf-8"))
+args = sys.argv[2:]
+path = args[1]
+body = next((value for prefix, value in fixture.items() if path.startswith(prefix)), None)
+if body is None:
+    sys.stderr.write(f"HTTP 404: {path}\\n")
+    sys.exit(1)
+text = json.dumps(body)
+if "--jq" in args:
+    expression = args[args.index("--jq") + 1]
+    text = subprocess.run(["jq", "-r", expression], input=text, capture_output=True, text=True, check=True).stdout
+sys.stdout.write(text)
+"""
+
+PENDING_ON_TARGET = f"repos/WebbPulse/Example/actions/runs?head_sha={SHA}"
+BACKEND_ON_BRANCH = "repos/WebbPulse/Example/actions/runs?branch=staging"
+
+
+@dataclass
+class DeployCheck:
+    """The finished deploy check step.
+
+    Attributes:
+        process: The finished bash process.
+        outputs: The step outputs it wrote.
+    """
+
+    process: subprocess.CompletedProcess[str]
+    outputs: dict[str, str]
+
+    @property
+    def log(self) -> str:
+        """Return the step's combined output.
+
+        Returns:
+            Stdout followed by stderr.
+        """
+        return self.process.stdout + self.process.stderr
+
+
+def run_deploy_check(
+    tmp_path: Path,
+    health: object | None,
+    fixture: dict[str, object] | None = None,
+    **env: str,
+) -> DeployCheck:
+    """Run the step that checks the backend serves the verified commit.
+
+    Args:
+        tmp_path: A scratch directory.
+        health: The JSON body /health answers with, or None for a backend that does not answer.
+        fixture: API path prefixes mapped to the body each answers with.
+        **env: Step environment overrides.
+
+    Returns:
+        The finished step.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    fixture_file = tmp_path / "fixture.json"
+    fixture_file.write_text(json.dumps(fixture or {PENDING_ON_TARGET: runs()}), encoding="utf-8")
+    stub = tmp_path / "gh.py"
+    stub.write_text(DEPLOY_CHECK_GH, encoding="utf-8")
+    gh = tools / "gh"
+    gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{stub}" "{fixture_file}" "$@"\n', encoding="utf-8")
+    gh.chmod(0o755)
+    curl = tools / "curl"
+    if health is None:
+        curl.write_text("#!/bin/sh\necho 'curl: (7) Failed to connect'\nexit 7\n", encoding="utf-8")
+    else:
+        body = tmp_path / "health.json"
+        body.write_text(json.dumps(health), encoding="utf-8")
+        curl.write_text(f'#!/bin/sh\ncat "{body}"\n', encoding="utf-8")
+    curl.chmod(0o755)
+    for binary in ("jq", "bash", "cat", "printf"):
+        found = shutil.which(binary)
+        if found:
+            (tools / binary).symlink_to(found)
+    output = tmp_path / "output"
+    output.write_text("", encoding="utf-8")
+    step = suite_step("Check the backend serves the verified commit")
+    script = step["run"]
+    assert isinstance(script, str)
+    declared = step["env"]
+    assert isinstance(declared, dict)
+    environment = {
+        "PATH": str(tools),
+        "GITHUB_OUTPUT": str(output),
+        "GH_TOKEN": "token",
+        "REPOSITORY": "WebbPulse/Example",
+        "BRANCH": "staging",
+        "DEPLOY_WORKFLOWS": NAMES,
+        "HEALTH_PATH": "/health",
+        "BACKEND_DEPLOY_WORKFLOW": "",
+        "ENFORCE": "false",
+        "E2E_API_BASE_URL": "https://api.staging.example.com/",
+        "TARGET_SHA": SHA,
+        **env,
+    }
+    assert set(declared) <= set(environment)
+    process = subprocess.run(  # noqa: S603
+        [str(tools / "bash"), "-c", script],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    outputs = dict(
+        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line
+    )
+    return DeployCheck(process=process, outputs=outputs)
+
+
+def test_deploy_check_passes_when_the_backend_serves_the_verified_commit(tmp_path: Path) -> None:
+    """A matching commit with nothing pending reports no findings."""
+    check = run_deploy_check(tmp_path, {"status": "ok", "commit": SHA})
+    assert check.process.returncode == 0, check.log
+    assert check.outputs == {"findings": ""}
+    assert "serves the verified commit" in check.log
+
+
+def test_deploy_check_reports_an_older_backend_without_failing(tmp_path: Path) -> None:
+    """Report-only: a mismatch warns and is passed to the check run, and the suite still runs."""
+    check = run_deploy_check(tmp_path, {"commit": OTHER_SHA})
+    assert check.process.returncode == 0, check.log
+    expected = f"The backend at https://api.staging.example.com/health serves commit {OTHER_SHA}, not the verified commit {SHA}."
+    assert check.outputs["findings"] == expected
+    assert f"::warning::{expected} Report-only until enforce-deploy-sha is set (PLAT-726)." in check.log
+
+
+def test_deploy_check_fails_an_older_backend_when_enforced(tmp_path: Path) -> None:
+    """With enforce-deploy-sha a mismatch fails the step before the suite starts."""
+    check = run_deploy_check(tmp_path, {"commit": OTHER_SHA}, ENFORCE="true")
+    assert check.process.returncode == 1
+    assert f"::error::The backend at https://api.staging.example.com/health serves commit {OTHER_SHA}" in check.log
+
+
+@pytest.mark.parametrize("health", [{"status": "ok"}, {"commit": None}, {"commit": 7}, {"commit": "abc"}, {"commit": "C" * 40}, {"commit": "c" * 39}, {"commit": ""}, ["not", "an", "object"], "plain text"])
+def test_deploy_check_passes_and_says_so_when_health_has_no_commit(tmp_path: Path, health: object) -> None:
+    """A backend that does not report its commit yet passes, even enforced, with a notice."""
+    check = run_deploy_check(tmp_path, health, ENFORCE="true")
+    assert check.process.returncode == 0, check.log
+    assert check.outputs == {"findings": ""}
+    assert "reports no 40 character lowercase hex commit" in check.log
+
+
+def test_deploy_check_leaves_an_unreachable_backend_to_the_suite(tmp_path: Path) -> None:
+    """A /health that does not answer is noted, and the suite's reachability tests judge it."""
+    check = run_deploy_check(tmp_path, None, ENFORCE="true")
+    assert check.process.returncode == 0, check.log
+    assert "did not answer" in check.log
+
+
+def test_deploy_check_flags_a_deploy_still_pending_on_the_commit(tmp_path: Path) -> None:
+    """A listed deploy not yet completed on the verified commit is a finding; unlisted workflows are not."""
+    pending = deployed("Frontend Deploy", None, run_id=9, finished="2026-12-09T10:00:00Z") | {"head_sha": SHA}
+    other = deployed("Lint", None, run_id=10, finished="2026-12-09T10:00:00Z") | {"head_sha": SHA}
+    check = run_deploy_check(tmp_path, {"commit": SHA}, {PENDING_ON_TARGET: runs(pending, other)})
+    assert check.process.returncode == 0, check.log
+    assert check.outputs["findings"] == (
+        "Frontend Deploy run 9 is still in_progress on ccccccc, so the environment may not hold the verified commit yet."
+    )
+
+
+def test_deploy_check_fails_on_a_pending_deploy_when_enforced(tmp_path: Path) -> None:
+    """Enforced, a pending deploy fails the step even when the backend already serves the commit."""
+    pending = deployed("Deploy Backend", None, run_id=9, finished="2026-12-09T10:00:00Z") | {"head_sha": SHA}
+    check = run_deploy_check(tmp_path, {"commit": SHA}, {PENDING_ON_TARGET: runs(pending)}, ENFORCE="true")
+    assert check.process.returncode == 1
+    assert "::error::Deploy Backend run 9 is still in_progress" in check.log
+
+
+def test_deploy_check_accepts_a_backend_that_had_nothing_newer_to_ship(tmp_path: Path) -> None:
+    """An ancestor commit passes when the backend deploy's newest run on the branch deployed exactly it."""
+    backend = deployed("Deploy Backend", "success", run_id=4, finished="2026-12-09T10:00:00Z") | {
+        "head_sha": OTHER_SHA,
+        "created_at": "2026-12-09T09:50:00Z",
+    }
+    fixture: dict[str, object] = {
+        PENDING_ON_TARGET: runs(),
+        f"repos/WebbPulse/Example/compare/{OTHER_SHA}...{SHA}": {"status": "ahead"},
+        BACKEND_ON_BRANCH: runs(backend),
+    }
+    check = run_deploy_check(
+        tmp_path, {"commit": OTHER_SHA}, fixture, ENFORCE="true", BACKEND_DEPLOY_WORKFLOW="Deploy Backend"
+    )
+    assert check.process.returncode == 0, check.log
+    assert check.outputs == {"findings": ""}
+    assert "had nothing newer to ship" in check.log
+
+
+def test_deploy_check_flags_an_ancestor_when_the_backend_deployed_since(tmp_path: Path) -> None:
+    """An ancestor commit is still a finding when a newer backend run exists, as in the 2026-12-17 incident."""
+    old = deployed("Deploy Backend", "success", run_id=4, finished="2026-12-09T10:00:00Z") | {
+        "head_sha": OTHER_SHA,
+        "created_at": "2026-12-09T09:50:00Z",
+    }
+    running = deployed("Deploy Backend", None, run_id=5, finished="2026-12-09T10:30:00Z") | {
+        "head_sha": SHA,
+        "created_at": "2026-12-09T10:20:00Z",
+    }
+    fixture: dict[str, object] = {
+        PENDING_ON_TARGET: runs(),
+        f"repos/WebbPulse/Example/compare/{OTHER_SHA}...{SHA}": {"status": "ahead"},
+        BACKEND_ON_BRANCH: runs(running, old),
+    }
+    check = run_deploy_check(tmp_path, {"commit": OTHER_SHA}, fixture, BACKEND_DEPLOY_WORKFLOW="Deploy Backend")
+    assert check.process.returncode == 0, check.log
+    assert f"serves commit {OTHER_SHA}" in check.outputs["findings"]
+
+
+def test_deploy_check_runs_before_the_suite_and_only_for_an_owning_run() -> None:
+    """The step sits before the checkout, so an enforced failure skips the suite, and a yielding push skips it."""
+    steps = suite_job()["steps"]
+    assert isinstance(steps, list)
+    names = [step["name"] for step in steps if isinstance(step, dict)]
+    assert names.index("Check the backend serves the verified commit") < names.index("Run the suite")
+    step = suite_step("Check the backend serves the verified commit")
+    assert step["id"] == "deploy-sha"
+    assert step["if"] == "steps.deploy-recheck.outputs.yield != 'true'"
+    triggers = load_workflow()[True]
+    assert isinstance(triggers, dict)
+    declared = triggers["workflow_call"]["inputs"]
+    assert declared["enforce-deploy-sha"]["default"] is False
+    assert declared["health-path"]["default"] == "/health"
+
+
+def test_publish_names_report_only_deploy_findings(tmp_path: Path) -> None:
+    """Report-only findings reach the check run's summary without changing its conclusion."""
+    check = publish_check(tmp_path, JOB_STATUS="success", SUITE_OUTCOME="success", DEPLOY_SHA_FINDINGS="backend is old.")
+    assert check["conclusion"] == "success"
+    assert "Deploy check (report-only): backend is old." in json.dumps(check)
+
+
+def test_publish_explains_an_enforced_deploy_check_failure(tmp_path: Path) -> None:
+    """An enforced failure says the suite never started and names the finding."""
+    check = publish_check(
+        tmp_path, DEPLOY_SHA_OUTCOME="failure", DEPLOY_SHA_FINDINGS="backend is old.", SUITE_OUTCOME="skipped"
+    )
+    assert check["conclusion"] == "failure"
+    assert "The deploy check failed, so the suite never started: backend is old." in json.dumps(check)

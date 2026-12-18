@@ -72,6 +72,30 @@ on:
         type: string
         required: false
         default: ""
+      health-path:
+        description: >-
+          Path under the API base URL whose JSON body carries the deployed commit as a 40
+          character `commit` field. The deploy check compares it with the verified commit.
+        type: string
+        required: false
+        default: "/health"
+      backend-deploy-workflow:
+        description: >-
+          Name of the listed deploy workflow that ships the backend. When the backend reports an
+          older commit, the deploy check accepts it only if this workflow's newest run on the
+          branch deployed exactly that commit, meaning the backend had nothing newer to ship.
+          Empty flags every mismatch.
+        type: string
+        required: false
+        default: ""
+      enforce-deploy-sha:
+        description: >-
+          Fail the run, before the suite starts, when the deploy check finds the backend serving
+          another commit or a listed deploy still pending on the verified commit. False reports
+          the findings as warnings and in the check run, and lets the suite run.
+        type: boolean
+        required: false
+        default: false
       web-base-url:
         description: "Base URL of the deployed web origin. Empty reads the environment variable E2E_WEB_BASE_URL."
         type: string
@@ -1234,6 +1258,83 @@ jobs:
             echo "Every required value resolved for ${E2E_ENVIRONMENT}."
           fi
 
+      - name: Check the backend serves the verified commit
+        id: deploy-sha
+        if: steps.deploy-recheck.outputs.yield != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
+          HEALTH_PATH: ${{ inputs.health-path }}
+          BACKEND_DEPLOY_WORKFLOW: ${{ inputs.backend-deploy-workflow }}
+          ENFORCE: ${{ inputs.enforce-deploy-sha }}
+        run: |
+          set -euo pipefail
+
+          FINDINGS=()
+          URL="${E2E_API_BASE_URL%/}${HEALTH_PATH}"
+
+          backend_skipped_since() {
+            local deployed="$1" newest
+            [ -n "$BACKEND_DEPLOY_WORKFLOW" ] || return 1
+            [ "$(gh api "repos/${REPOSITORY}/compare/${deployed}...${TARGET_SHA}" --jq '.status' 2>/dev/null || true)" = "ahead" ] || return 1
+            newest=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&per_page=100" 2>/dev/null \
+              | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" \
+                '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
+            [ "$newest" = "${deployed} completed success" ]
+          }
+
+          if BODY=$(curl --silent --show-error --fail --max-time 15 --retry 2 "$URL" 2>&1); then
+            DEPLOYED=$(jq -r 'if type == "object" and (.commit | type) == "string" and (.commit | test("^[0-9a-f]{40}$")) then .commit else "" end' <<< "$BODY" 2>/dev/null || true)
+            if [ -z "$DEPLOYED" ]; then
+              echo "::notice::${URL} reports no 40 character lowercase hex commit, so this run cannot tell which commit the backend serves. The check passes; add the field to compare it with ${TARGET_SHA}."
+            elif [ "$DEPLOYED" = "$TARGET_SHA" ]; then
+              echo "The backend at ${URL} serves the verified commit ${TARGET_SHA}."
+            elif backend_skipped_since "$DEPLOYED"; then
+              echo "The backend serves ${DEPLOYED}, an ancestor of ${TARGET_SHA}, and ${BACKEND_DEPLOY_WORKFLOW}'s newest run on ${BRANCH} deployed exactly that commit, so the backend had nothing newer to ship."
+            else
+              FINDINGS+=("The backend at ${URL} serves commit ${DEPLOYED}, not the verified commit ${TARGET_SHA}.")
+            fi
+          else
+            echo "::notice::${URL} did not answer (${BODY}), so this run cannot tell which commit the backend serves. The suite's own reachability tests judge the backend."
+          fi
+
+          if [ -n "$DEPLOY_WORKFLOWS" ]; then
+            if LISTING=$(gh api "repos/${REPOSITORY}/actions/runs?head_sha=${TARGET_SHA}&per_page=100" 2>/dev/null); then
+              mapfile -t PENDING < <(jq -r --arg names "$DEPLOY_WORKFLOWS" \
+                '($names | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))) as $listed
+                 | .workflow_runs[] | select(.name as $n | $listed | index($n)) | select(.status != "completed")
+                 | "\(.name) run \(.id) is still \(.status) on \(.head_sha[0:7])"' <<< "$LISTING")
+              for LINE in "${PENDING[@]}"; do
+                FINDINGS+=("${LINE}, so the environment may not hold the verified commit yet.")
+              done
+            else
+              echo "::notice::GitHub did not list the deploy runs on ${TARGET_SHA}, so pending deploys were not checked."
+            fi
+          fi
+
+          if [ "${#FINDINGS[@]}" -eq 0 ]; then
+            echo "findings=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          JOINED=$(printf '%s ' "${FINDINGS[@]}")
+          echo "findings=${JOINED% }" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Deploy check"
+            echo
+            printf -- '- %s\n' "${FINDINGS[@]}"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ "$ENFORCE" = "true" ]; then
+            for FINDING in "${FINDINGS[@]}"; do
+              echo "::error::${FINDING}"
+            done
+            exit 1
+          fi
+          for FINDING in "${FINDINGS[@]}"; do
+            echo "::warning::${FINDING} Report-only until enforce-deploy-sha is set (PLAT-726)."
+          done
+
       - name: Check out the deployed commit
         if: steps.deploy-recheck.outputs.yield != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2063,6 +2164,8 @@ jobs:
           PRE_SUITE_OUTCOME: ${{ steps.pre-suite.outcome }}
           TERRAFORM_OUTCOME: ${{ steps.terraform.outcome }}
           LIVE_ALIAS_OUTCOME: ${{ steps.live-alias.outcome }}
+          DEPLOY_SHA_OUTCOME: ${{ steps.deploy-sha.outcome }}
+          DEPLOY_SHA_FINDINGS: ${{ steps.deploy-sha.outputs.findings }}
           JOB_STATUS: ${{ job.status }}
           SUPERSEDED_BY: ${{ steps.supersede.outputs.by }}
           SUPERSEDING_DEPLOY: ${{ steps.supersede.outputs.deploy }}
@@ -2151,6 +2254,14 @@ jobs:
 
             if (process.env.TERRAFORM_OUTCOME === "failure") {
               lines.push("The Terraform wait failed: a workspace run on this commit did not succeed, or the wait timed out. The suite never started. The job log names the workspace run.");
+              lines.push("");
+            }
+
+            if (process.env.DEPLOY_SHA_OUTCOME === "failure") {
+              lines.push(`The deploy check failed, so the suite never started: ${process.env.DEPLOY_SHA_FINDINGS || "the job log names the finding."}`);
+              lines.push("");
+            } else if (process.env.DEPLOY_SHA_FINDINGS) {
+              lines.push(`Deploy check (report-only): ${process.env.DEPLOY_SHA_FINDINGS}`);
               lines.push("");
             }
 
