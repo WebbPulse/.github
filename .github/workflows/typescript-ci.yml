@@ -351,6 +351,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
+
 
       - name: Audit dependencies for vulnerabilities
         if: inputs.audit-level != ''
@@ -510,6 +514,16 @@ jobs:
               ;;
           esac
 
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/typescript-ci-tooling-action" ]; then
+            rm -rf .typescript-ci-tooling
+            mv "$RUNNER_TEMP/typescript-ci-tooling-action" .typescript-ci-tooling
+          fi
+
   playwright:
     name: ${{ inputs.playwright-shards == 1 && 'Playwright end to end tests' || format('Playwright end to end tests (shard {0} of {1})', matrix.shard, inputs.playwright-shards) }}
     if: inputs.run-playwright
@@ -594,6 +608,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
+
 
       - name: Set up uv for the end to end server
         if: inputs.playwright-uv-project != ''
@@ -658,6 +676,16 @@ jobs:
           path: ${{ runner.temp }}/playwright-blobs/
           retention-days: 1
           if-no-files-found: ignore
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/typescript-ci-tooling-action" ]; then
+            rm -rf .typescript-ci-tooling
+            mv "$RUNNER_TEMP/typescript-ci-tooling-action" .typescript-ci-tooling
+          fi
 
   playwright-report:
     name: Playwright report
@@ -740,6 +768,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
+
 
       - name: Plan the merge
         id: plan
@@ -773,6 +805,16 @@ jobs:
           path: ${{ inputs.working-directory }}/playwright-report/
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/typescript-ci-tooling-action" ]; then
+            rm -rf .typescript-ci-tooling
+            mv "$RUNNER_TEMP/typescript-ci-tooling-action" .typescript-ci-tooling
+          fi
 
   property-tests:
     name: Property tests
@@ -839,6 +881,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
+
 
       - name: Resolve the property test settings
         env:
@@ -853,6 +899,16 @@ jobs:
         env:
           PROPERTY_TESTS_COMMAND: ${{ inputs.property_tests_command }}
         run: eval "$PROPERTY_TESTS_COMMAND"
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/typescript-ci-tooling-action" ]; then
+            rm -rf .typescript-ci-tooling
+            mv "$RUNNER_TEMP/typescript-ci-tooling-action" .typescript-ci-tooling
+          fi
 
   vitest-shards:
     name: Unit tests (shard ${{ matrix.shard }} of ${{ inputs.vitest-shards }})
@@ -925,6 +981,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
+
 
       - name: Plan the shard
         id: plan
@@ -954,6 +1014,16 @@ jobs:
           path: ${{ runner.temp }}/vitest-blobs/
           retention-days: 1
           if-no-files-found: error
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/typescript-ci-tooling-action" ]; then
+            rm -rf .typescript-ci-tooling
+            mv "$RUNNER_TEMP/typescript-ci-tooling-action" .typescript-ci-tooling
+          fi
 
   vitest-report:
     name: Unit test report
@@ -1022,6 +1092,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
+
 
       - name: Plan the merge
         id: plan
@@ -1061,6 +1135,16 @@ jobs:
             --min-lines "$MIN_LINES" \
             --min-branches "$MIN_BRANCHES" \
             --title "TypeScript unit test coverage"
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/typescript-ci-tooling-action" ]; then
+            rm -rf .typescript-ci-tooling
+            mv "$RUNNER_TEMP/typescript-ci-tooling-action" .typescript-ci-tooling
+          fi
 
   all-checks-passed:
     name: all-checks-passed

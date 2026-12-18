@@ -546,6 +546,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
+
 
       - name: Ruff check
         if: inputs.ruff-target != ''
@@ -575,6 +579,16 @@ jobs:
             eval "$command"
             echo "::endgroup::"
           done <<< "$LINT_COMMANDS"
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/python-ci-tooling-action" ]; then
+            rm -rf .python-ci-tooling
+            mv "$RUNNER_TEMP/python-ci-tooling-action" .python-ci-tooling
+          fi
 
   typecheck:
     name: Type check
@@ -631,11 +645,25 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
+
 
       - name: Type check
         env:
           TYPECHECK_COMMAND: ${{ inputs.typecheck-command }}
         run: eval "$TYPECHECK_COMMAND"
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/python-ci-tooling-action" ]; then
+            rm -rf .python-ci-tooling
+            mv "$RUNNER_TEMP/python-ci-tooling-action" .python-ci-tooling
+          fi
 
   security:
     name: Security
@@ -692,6 +720,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
+
 
       - name: Security scans
         env:
@@ -704,6 +736,16 @@ jobs:
             eval "$command"
             echo "::endgroup::"
           done <<< "$SECURITY_COMMANDS"
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/python-ci-tooling-action" ]; then
+            rm -rf .python-ci-tooling
+            mv "$RUNNER_TEMP/python-ci-tooling-action" .python-ci-tooling
+          fi
 
   domain-tests:
     name: Tests (${{ matrix.title }})
@@ -772,6 +814,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
+
 
       - name: Apply the test environment
         env:
@@ -873,6 +919,16 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/python-ci-tooling-action" ]; then
+            rm -rf .python-ci-tooling
+            mv "$RUNNER_TEMP/python-ci-tooling-action" .python-ci-tooling
+          fi
+
   shared-tests:
     name: Tests (${{ matrix.title }})
     needs: discover
@@ -940,6 +996,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
+
 
       - name: Apply the test environment
         env:
@@ -1070,6 +1130,16 @@ jobs:
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.data
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/python-ci-tooling-action" ]; then
+            rm -rf .python-ci-tooling
+            mv "$RUNNER_TEMP/python-ci-tooling-action" .python-ci-tooling
+          fi
 
   test-durations:
     name: Test durations
@@ -1337,6 +1407,10 @@ jobs:
           codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
+      - name: Move the CI tooling out of the workspace
+        working-directory: ${{ github.workspace }}
+        run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
+
 
       - name: Apply the test environment
         env:
@@ -1397,6 +1471,16 @@ jobs:
           fi
           exit "$status"
 
+      - name: Put the CI tooling back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/python-ci-tooling-action" ]; then
+            rm -rf .python-ci-tooling
+            mv "$RUNNER_TEMP/python-ci-tooling-action" .python-ci-tooling
+          fi
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
@@ -1404,6 +1488,25 @@ jobs:
     needs: [discover, lint, typecheck, security, domain-tests, shared-tests, coverage-gate, property-tests]
     if: always() && inputs.summary-job
     steps:
+      - name: Add the caller's changed areas to the needs document
+        id: needs
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          REQUIRED_WHEN_CHANGED: ${{ inputs.required-when-changed }}
+          CHANGED_AREAS: ${{ inputs.changed-areas }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REQUIRED_WHEN_CHANGED//[[:space:]]/}" ]; then
+            echo "json=$(printf '%s' "$NEEDS_JSON" | jq -c .)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! printf '%s' "$CHANGED_AREAS" | jq -e 'type == "object"' >/dev/null 2>&1; then
+            echo "::error::required-when-changed is set, so changed-areas must be a JSON object. Pass the caller's changes job outputs serialised with toJSON."
+            exit 1
+          fi
+          echo "json=$(jq -cn --argjson needs "$NEEDS_JSON" --argjson areas "$CHANGED_AREAS" '$needs + {changes: {result: "success", outputs: $areas}}')" >> "$GITHUB_OUTPUT"
+
       - name: Resolve the tooling ref
         id: tooling-ref
         shell: bash
@@ -1425,25 +1528,6 @@ jobs:
           path: .python-ci-tooling
           sparse-checkout: actions/all-needs-passed
           persist-credentials: false
-
-      - name: Add the caller's changed areas to the needs document
-        id: needs
-        shell: bash
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-          REQUIRED_WHEN_CHANGED: ${{ inputs.required-when-changed }}
-          CHANGED_AREAS: ${{ inputs.changed-areas }}
-        run: |
-          set -euo pipefail
-          if [ -z "${REQUIRED_WHEN_CHANGED//[[:space:]]/}" ]; then
-            echo "json=$(printf '%s' "$NEEDS_JSON" | jq -c .)" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! printf '%s' "$CHANGED_AREAS" | jq -e 'type == "object"' >/dev/null 2>&1; then
-            echo "::error::required-when-changed is set, so changed-areas must be a JSON object. Pass the caller's changes job outputs serialised with toJSON."
-            exit 1
-          fi
-          echo "json=$(jq -cn --argjson needs "$NEEDS_JSON" --argjson areas "$CHANGED_AREAS" '$needs + {changes: {result: "success", outputs: $areas}}')" >> "$GITHUB_OUTPUT"
 
       - name: Fail unless every upstream job passed
         uses: ./.python-ci-tooling/actions/all-needs-passed
