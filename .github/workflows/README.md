@@ -5490,6 +5490,38 @@ jobs:
         deploy-site.yml
 ```
 
+---
+
+## `auto-release-enrollment.yml`
+
+Since 3.167.0 (PLAT-894). Reports every product that should be in auto-release and is
+not. It runs on each push to `main` and on dispatch, is report-only, and never fails for
+a product it flags. Only a malformed `repos.json` fails it.
+
+A product is a public, unarchived repository, not a fork, with both a `staging` and a
+`production` GitHub Environment, which WebbPulse-Platform vends. Each one belongs in
+`repositories` in [`tools/auto-release/repos.json`](../../tools/auto-release/repos.json),
+or in `excluded` with a `reason`. Only this check reads `excluded`: listing a configured
+repository there hides it from the report and changes nothing about how the other stages
+treat it. The check refuses an exclusion with no reason, or one listed twice.
+
+Each product gets a line in the job summary and an annotation:
+
+| Status | Meaning |
+| --- | --- |
+| `live` | Configured with `auto_merge` on, both workspace names seen, and a workflow on `main` calls `promote.yml@v3`. |
+| `not-enrolled` | Has both Environments and a `staging` branch, but no `repos.json` entry. |
+| `not-live` | Configured with `auto_merge` off or `"dry-run"`. |
+| `unknown-workspace` | A workspace is not named, or has not planned on the last 30 commits of `main` (production) or `staging`. The production plan gate passes when the named workspace did not plan, so a misspelled name goes unnoticed there. |
+| `no-promote-caller` | No workflow on `main` calls `promote.yml@v3`. |
+| `missing-environments` | Configured, but missing an Environment or the `staging` branch. |
+| `no-staging-branch` | Has both Environments but no `staging` branch, and no `repos.json` entry. |
+| `excluded` | Kept out on purpose, with its reason. |
+| `discovery-failed` | A GitHub read failed for this repository, or for the list of them (`<owner>/*`). The others are still judged, but a rate limit refusal stops the run's reads. |
+
+The workflow reads with its own read-only `GITHUB_TOKEN` and holds no secret; the job
+summary and the annotations are the whole report.
+
 ## Merging: auto-merge on green
 
 Every repository in the organisation has `allow_auto_merge` turned on, and none turns on
