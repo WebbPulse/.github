@@ -2511,12 +2511,20 @@ def test_promote_reports_a_held_release_and_cuts_no_new_one(
     ids=["workflow-file", "diff-too-large"],
 )
 def test_promote_holds_a_due_release_that_changes_a_workflow_instead_of_opening_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: tuple[str, ...], named: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    files: tuple[str, ...],
+    named: str,
 ) -> None:
     """The repository's own token cannot merge workflow changes, so none is opened."""
     api = FakeGitHub(responses() | green(NEW) | diff(NEW, *files))
 
     code, values, text = promote(tmp_path, monkeypatch, api)
+
+    warning = capsys.readouterr().out
+    expected = f"::warning::{REPO}: release of {NEW[:7]} not opened, held by workflow-changes."
+    assert expected in warning
 
     assert code == 0
     assert values["result"] == "held"

@@ -2641,6 +2641,12 @@ def _promote(
         for gate in promotion.merge.gates:
             state = "pass" if gate.passed else "FAIL"
             sys.stdout.write(f"  {gate.name}: {state}. {gate.detail}\n")
+    if promotion.opening is not None and promotion.decision is not None:
+        sha = (promotion.decision.sha or "")[:7]
+        sys.stdout.write(
+            f"::warning::{promotion.repository}: release of {sha} not opened, held by "
+            f"{promotion.opening.name}. {promotion.opening.detail}\n"
+        )
     if promotion.decision is not None:
         for verdict in promotion.decision.left_behind:
             sys.stdout.write(f"  left behind {verdict.sha[:7]}: {'; '.join(verdict.reasons)}\n")
