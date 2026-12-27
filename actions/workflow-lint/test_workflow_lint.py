@@ -1173,3 +1173,135 @@ def test_this_repository_passes() -> None:
     """The org repository's own workflows and actions meet the standard they enforce."""
     root = Path(__file__).resolve().parents[2]
     assert workflow_lint.main(["--repo-root", str(root)]) == 0
+
+
+ARTIFACT_WORKFLOW = """\
+name: Tests
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TOKEN: ${{{{ secrets.EXAMPLE }}}}
+      PLAIN: value
+    steps:
+      - name: Example
+        {step}
+"""
+UPLOAD_STEP = f"uses: actions/upload-artifact@{SHA} # v7.0.2"
+
+
+def artifact_repo(root: Path, step: str) -> Path:
+    """Create a repository with one workflow whose one step is given.
+
+    Args:
+        root: Where to create it.
+        step: The step's keys after its name, indented by eight spaces.
+
+    Returns:
+        The repository root.
+    """
+    text = ARTIFACT_WORKFLOW.format(step=step)
+    return make_repo(root, {".github/workflows/test.yml": text})
+
+
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [
+        (UPLOAD_STEP, "nothing has scanned"),
+        ("run: set -x", "traces its commands"),
+        ("run: |\n          set -euxo pipefail\n          make", "traces its commands"),
+        ("run: set -o xtrace", "traces its commands"),
+        ("run: bash -x script.sh", "traces its commands"),
+        ("shell: bash -x {0}\n        run: make", "traces its commands"),
+        ('run: echo "$TOKEN"', "prints a variable"),
+        ('run: true && printf "%s" "${TOKEN:0:4}"', "prints a variable"),
+        ('run: echo "a > b $TOKEN"', "prints a variable"),
+        ('run: echo "$TOKEN" >&2', "prints a variable"),
+        ("run: echo ${{ github.token }}", "prints a variable"),
+        (
+            'run: echo "$OWN"\n        env:\n          OWN: ${{ github.token }}',
+            "prints a variable",
+        ),
+        ("run: pytest --showlocals", "shows local variables"),
+        ("run: pytest \\\n          -l tests", "shows local variables"),
+        ("run: python -m pytest --tb=long", "shows local variables"),
+        (
+            "uses: ./local\n        with:\n          pytest-args: --tb auto",
+            "shows local variables",
+        ),
+    ],
+)
+def test_steps_that_can_leak_credentials_warn_until_enforced(
+    tmp_path: Path, lint: Lint, step: str, expected: str
+) -> None:
+    """Each leak is one warning, and one error once the gate is enforced."""
+    root = artifact_repo(tmp_path, step)
+    status, lines = lint(root)
+    assert (status, len(lines)) == (0, 1), lines
+    assert "warning: " in lines[0]
+    assert expected in lines[0]
+    status, lines = lint(root, "--enforce-artifact-uploads", "true")
+    assert (status, len(lines)) == (1, 1)
+    assert "warning: " not in lines[0]
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "uses: ./actions/scanned-upload",
+        "run: set -euo pipefail",
+        'run: echo "::add-mask::$TOKEN"',
+        'run: echo "$TOKEN" | docker login --password-stdin',
+        'run: echo "token=$TOKEN" >> "$GITHUB_OUTPUT"',
+        'run: echo "$PLAIN $TOKEN_COUNT ${TOKEN:+set}"',
+        "run: pytest --tb=short -q tests",
+        "run: ls -l && pytest --tb short",
+    ],
+)
+def test_safe_steps_pass(tmp_path: Path, lint: Lint, step: str) -> None:
+    """Masking, pipes, files, other variables and short tracebacks are accepted."""
+    if step.startswith("run: ls"):
+        step = "run: |\n          ls -l\n          pytest --tb short"
+    assert lint(artifact_repo(tmp_path, step)) == (0, [])
+
+
+def test_a_direct_upload_needs_an_exact_allowlist_entry(
+    tmp_path: Path, lint: Lint
+) -> None:
+    """The repository, the file and the step name must all match."""
+    allowlist = tmp_path / "uploads.toml"
+    allowlist.write_text(
+        '[[upload]]\nrepository = "WebbPulse/example"\nfile = ".github/workflows/test.yml"\n'
+        'step = "Example"\nreason = "Counts only."\n',
+        encoding="utf-8",
+    )
+    root = artifact_repo(tmp_path / "repo", UPLOAD_STEP)
+    options = ("--upload-allowlist", str(allowlist), "--repository")
+    assert lint(root, *options, "webbpulse/Example") == (0, [])
+    assert len(lint(root, *options, "WebbPulse/other")[1]) == 1
+
+
+def test_an_upload_entry_without_a_reason_fails_the_run(
+    tmp_path: Path, lint: Lint
+) -> None:
+    """An exception nobody explained is not an exception."""
+    allowlist = tmp_path / "uploads.toml"
+    allowlist.write_text(
+        '[[upload]]\nrepository = "a/b"\nfile = "c"\nstep = "d"\n', encoding="utf-8"
+    )
+    root = artifact_repo(tmp_path / "repo", UPLOAD_STEP)
+    status, lines = lint(root, "--upload-allowlist", str(allowlist))
+    assert status == 1
+    assert "needs a non-empty `reason`" in lines[0]
+
+
+def test_every_shipped_upload_exception_names_a_real_step() -> None:
+    """An entry whose step was renamed or removed must go."""
+    root = Path(__file__).resolve().parents[2]
+    for entry in workflow_lint.load_uploads(workflow_lint.DEFAULT_UPLOAD_ALLOWLIST):
+        assert f"name: {entry.step}" in (root / entry.file).read_text(encoding="utf-8")

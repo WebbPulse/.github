@@ -222,6 +222,7 @@ def test_a_symlink_fails(workspace: Path) -> None:
 def test_only_a_successful_scrub_allows_an_upload(name: str, outcome: str, *, uploads: bool) -> None:
     """A scrub that failed, was cancelled or never ran blocks both uploads."""
     context = {
+        "steps.tooling.outcome": "success",
         "steps.scrub.outcome": outcome,
         "steps.deploy-recheck.outputs.yield": "",
         "needs.gate.outputs.read-only": "false",
@@ -235,8 +236,9 @@ def test_the_scrub_runs_after_the_suite_and_before_every_upload() -> None:
     steps = suite_job()["steps"]
     assert isinstance(steps, list)
     names = [step.get("name") for step in steps]
-    uploads = [index for index, step in enumerate(steps) if "upload-artifact" in str(step.get("uses", ""))]
+    uploads = [index for index, step in enumerate(steps) if "upload" in str(step.get("uses", ""))]
     assert [names[index] for index in uploads] == list(UPLOADS)
+    assert {steps[index]["uses"] for index in uploads} == {"./.live-alias-tooling/actions/scanned-upload"}
     assert names.index("Run the suite") < names.index(STEP) < min(uploads)
     step = suite_step(STEP)
     assert str(step["if"]).startswith("always() && ")
@@ -244,7 +246,32 @@ def test_the_scrub_runs_after_the_suite_and_before_every_upload() -> None:
     assert "${{" not in str(step["run"])
     checkout = suite_step("Check out the live alias and artifact scrub tools")["with"]
     assert isinstance(checkout, dict)
-    assert "tools/e2e-artifact-scrub" in str(checkout["sparse-checkout"]).split()
+    assert {"tools/e2e-artifact-scrub", "actions/scanned-upload"} <= set(str(checkout["sparse-checkout"]).split())
+
+
+@pytest.mark.parametrize("name", UPLOADS)
+@pytest.mark.parametrize("outcome", ["failure", "skipped", "cancelled", ""])
+def test_nothing_uploads_without_the_scanner(name: str, outcome: str) -> None:
+    """When the tools were never checked out there is no scan, so there is no upload."""
+    context = {
+        "steps.tooling.outcome": outcome,
+        "steps.scrub.outcome": "success",
+        "steps.deploy-recheck.outputs.yield": "",
+        "needs.gate.outputs.read-only": "false",
+        "needs.gate.outputs.read-only-signed-in": "",
+    }
+    assert not evaluate(str(suite_step(name)["if"]), context)
+
+
+@pytest.mark.parametrize("name", UPLOADS)
+def test_the_scan_is_given_names_and_never_values(name: str) -> None:
+    """The scan's input can only ever hold variable names, and it starts report-only."""
+    options = suite_step(name)["with"]
+    assert isinstance(options, dict)
+    assert "secrets." not in str(options)
+    assert "enforce" not in options
+    for variable in ("E2E_USER_PASSWORD", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        assert f"env.{variable} != '' && '{variable}' || ''" in str(options["known-secret-env"])
 
 
 def test_a_failed_scrub_is_explained_without_naming_tests(tmp_path: Path) -> None:
@@ -261,3 +288,19 @@ def test_a_failed_scrub_is_explained_without_naming_tests(tmp_path: Path) -> Non
     assert isinstance(output, dict)
     assert "The artifact scrub failed" in output["summary"]
     assert VALUE not in output["summary"]
+
+
+@pytest.mark.parametrize(("clean", "named"), [("true", True), ("", False)])
+def test_failed_tests_are_named_only_after_a_clean_scan(tmp_path: Path, clean: str, *, named: bool) -> None:
+    """A report the scan withheld is not quoted in the public check, which says so."""
+    junit = tmp_path / "e2e-results.xml"
+    junit.write_text(
+        '<testsuite tests="1" failures="1" errors="0" skipped="0">'
+        '<testcase classname="c" name="some-id"><failure message="m">x</failure></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    check = publish_check(tmp_path, JUNIT_PATH=str(junit), SCRUB_OUTCOME="success", JUNIT_SCAN_CLEAN=clean)
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert ("some-id" in output["summary"]) is named
+    assert ("credential scan withheld" in output["summary"]) is not named

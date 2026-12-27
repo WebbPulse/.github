@@ -125,6 +125,6 @@ def test_failed_tests_are_named_after_a_successful_scrub(tmp_path: Path) -> None
         '<testcase classname="c" name="scrubbed-id"><failure message="m">x</failure></testcase></testsuite>',
         encoding="utf-8",
     )
-    output = publish_check(tmp_path, JUNIT_PATH=str(junit), SCRUB_OUTCOME="success")["output"]
+    output = publish_check(tmp_path, JUNIT_PATH=str(junit), SCRUB_OUTCOME="success", JUNIT_SCAN_CLEAN="true")["output"]
     assert isinstance(output, dict)
     assert "scrubbed-id" in output["summary"]

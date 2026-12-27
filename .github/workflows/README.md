@@ -2346,7 +2346,14 @@ uploads, `Scrub the access gate value from the artifacts` replaces the value wit
 then reads every file again. It prints counts only. If the value cannot be read, a file cannot
 be processed or the second scan still finds the value, the job fails, its check cannot pass
 and neither artifact is uploaded. Without a gate parameter it does nothing. It covers the gate
-value only, not passwords, tokens or the signed gate cookies (PLAT-998).
+value only (PLAT-998).
+
+**The artifacts are scanned before upload.** Both uploads then go through
+[`actions/scanned-upload`](#actionsscanned-upload), which looks for passwords, tokens, signed
+cookies and signed URLs, and for the job's own password and AWS credentials by value. On a hit
+that artifact is not uploaded, a warning names the rule, and the job's result does not change.
+When the junit report is withheld, the check run says so and does not name the failed tests.
+Since 3.185.0 (PLAT-1014).
 
 **The gate cookie inputs.** The staging web origin sits behind the access gate, so browser and
 frontend requests need minted CloudFront signed cookies. `gate-signing-key-ssm-parameter`,
@@ -3804,6 +3811,54 @@ set `working-directory` themselves, since a composite step ignores the job's
 
 ---
 
+## `actions/scanned-upload`
+
+Every upload of test output (junit XML, traces, screenshots, coverage, HTML reports) goes
+through this composite action instead of `actions/upload-artifact`. It copies the files to a
+private directory, scans the copy, opening zip, tar, gzip, bzip2 and xz files, uploads that
+copy and deletes it. On any hit, or on any file it cannot read or finish scanning, it uploads
+nothing. The warning and the job summary name the file, the rule and the count, never the
+match, its length or a hash. Since 3.185.0 (PLAT-1014).
+
+```yaml
+- name: Upload the test report
+  if: always()
+  uses: WebbPulse/.github/actions/scanned-upload@v3
+  env:
+    TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+  with:
+    name: test-report
+    path: |
+      junit.xml
+      test-results
+    known-secret-env: TEST_USER_PASSWORD
+```
+
+| Input | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | The artifact's name. |
+| `path` | required | Files, directories and globs, one per line. Exclusions are not supported. |
+| `known-secret-env` | `""` | Names, never values, of environment variables that hold the job's secrets. Their values are searched for as they are and in base64, URL, HTML and JSON spellings. A named variable that is unset or empty fails the job. |
+| `enforce` | `"false"` | Whether withholding the artifact also fails the job. The artifact is withheld either way. |
+| `retention-days` | `"7"` | Days to keep the artifact. |
+| `if-no-files-found` | `"warn"` | `warn`, `error` or `ignore`. |
+| `overwrite` | `"false"` | Whether to replace an artifact of the same name. |
+
+The output `clean` is `true` when the scan passed and empty when the artifact was withheld.
+
+A token with no name beside it is found by its shape in a URL fragment (`/invites#<token>`)
+and after a route such as `/reset-password/` or `/invite/`. In any other path segment it looks
+the same as an id, so it is found only when its variable is in `known-secret-env`.
+
+The scan cannot read text inside a screenshot or video. Mask a credential the job mints or
+fetches with `::add-mask::` immediately after capturing it; that covers the log, and naming its
+variable in `known-secret-env` covers the artifacts.
+
+`credential_names.py` is a copy of webbpulse's own definitions at a recorded commit. CI fails
+when the copy differs from that commit and warns when webbpulse's `main` has moved on.
+
+---
+
 ## `actions/all-needs-passed`
 
 A composite action that is the body of every repository's required `all-checks-passed`
@@ -4267,6 +4322,14 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
      caller grants, and the caller is checked in its own repository);
    - a job with `steps:` that declares no `timeout-minutes`. A job that calls a reusable
      workflow cannot carry one and is not checked.
+
+   It also warns, without failing the job, about what can put a credential in an artifact or
+   a log (since 3.185.0, PLAT-1014): a step that calls `actions/upload-artifact` directly
+   instead of [`actions/scanned-upload`](#actionsscanned-upload), unless
+   [`upload-allowlist.toml`](../../actions/workflow-lint/upload-allowlist.toml) names the
+   step and the reason; a script that traces its commands (`set -x`) or prints a variable
+   that holds a secret; and a pytest flag that shows local variables or long tracebacks.
+   The action's `enforce-artifact-uploads` input turns these into errors.
 
 3. Optionally, when `zizmor-audits` names any audits, runs **zizmor 1.33.1** (PLAT-228),
    installed with `pip --require-hashes` from

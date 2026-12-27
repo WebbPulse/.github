@@ -9,7 +9,10 @@ description: >-
   every job that runs steps declares `timeout-minutes`. It also reports any job that
   holds `checks: write` or `statuses: write` without an entry in
   check-grant-allowlist.toml, and any job or workflow named like a required check
-  outside its canonical place, as warnings until `enforce-check-grants` is on. Optionally runs a chosen subset of
+  outside its canonical place, as warnings until `enforce-check-grants` is on. It
+  reports direct `actions/upload-artifact` steps without an entry in
+  upload-allowlist.toml, and scripts and pytest flags that would log a credential, as
+  warnings until `enforce-artifact-uploads` is on. Optionally runs a chosen subset of
   zizmor's audits, report-only unless enforced. Run it from the repository root after
   a checkout.
 
@@ -34,6 +37,14 @@ inputs:
       the action's check-grant-allowlist.toml, or a job or workflow named
       `all-checks-passed` or `e2e (staging)` outside its canonical place, fails the
       job. "false", the default, reports them as warning annotations and passes.
+    required: false
+    default: "false"
+  enforce-artifact-uploads:
+    description: >-
+      Whether a direct `actions/upload-artifact` step without an entry in the action's
+      upload-allowlist.toml, a script that traces its commands or prints a secret, or
+      a pytest flag that shows local variables or long tracebacks fails the job.
+      "false", the default, reports them as warning annotations and passes.
     required: false
     default: "false"
   zizmor-audits:
@@ -112,6 +123,7 @@ runs:
         WORKFLOW_LINT_SHARED_HISTORY: ${{ steps.shared-history.outputs.directory }}
         WORKFLOW_LINT_ENFORCE_SHARED_SHA: ${{ inputs.enforce-shared-sha }}
         WORKFLOW_LINT_ENFORCE_CHECK_GRANTS: ${{ inputs.enforce-check-grants }}
+        WORKFLOW_LINT_ENFORCE_ARTIFACT_UPLOADS: ${{ inputs.enforce-artifact-uploads }}
       run: |
         set -euo pipefail
         history=()
@@ -124,6 +136,7 @@ runs:
           --enforce-shared-sha "$WORKFLOW_LINT_ENFORCE_SHARED_SHA" \
           --repository "$GITHUB_REPOSITORY" \
           --enforce-check-grants "$WORKFLOW_LINT_ENFORCE_CHECK_GRANTS" \
+          --enforce-artifact-uploads "$WORKFLOW_LINT_ENFORCE_ARTIFACT_UPLOADS" \
           "${history[@]}"
 
     - name: Install zizmor

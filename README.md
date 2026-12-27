@@ -27,6 +27,8 @@ names live here. Every one of those values arrives from the calling repository a
   version, or the run id on a fresh-dependencies run;
   [`actions/workflow-lint`](actions/workflow-lint/action.yml), which runs actionlint and
   enforces SHA-pinned actions, top-level permissions and job timeouts;
+  [`actions/scanned-upload`](actions/scanned-upload/action.yml), which uploads test output
+  as an artifact only after scanning it for credentials;
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
   unhashed lockfiles, floating installs, undigested images and unlocked Terraform;
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every
