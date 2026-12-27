@@ -187,7 +187,10 @@ workflow's `Discover domains` job. Discover then clones with full history, check
 `actions/affected-domains` at `tooling-ref`, runs it with `base-from-event: "true"`, `head:
 ${{ github.sha }}` and `mode: ci`, the inputs every product's `affected` job passed, and
 uses its `domains` as the filter and its `shared` to gate the `shared` shard. The caller's
-chain `changes` then `affected` then `discover` loses one job and one runner start:
+chain `changes` then `affected` then `discover` loses one job and one runner start. Since 3.157.0 (PLAT-875), a `push` passes `base-from-event: "false"` instead, so
+every push to `staging` or `main` runs every domain: the full suite gates the branch and
+records the durations that size later shards.
+The caller's change looks like this:
 
 ```yaml
   backend:

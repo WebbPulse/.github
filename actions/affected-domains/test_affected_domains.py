@@ -753,6 +753,22 @@ def test_a_push_event_base_narrows_the_diff(repo):
     assert result["base"] == base
 
 
+def test_a_workflow_only_push_with_the_event_base_off_runs_every_domain_and_shard(repo):
+    """A push that changes only a workflow still tests everything when the base is off.
+
+    python-ci passes base-from-event false on push, so a staging commit whose backend
+    tests were all skipped can never carry a green all-checks-passed.
+    """
+    base, head = commit(repo, {".github/workflows/ci.yml": "on: push\n"})
+    narrowed = run(repo, "", head, event=("push", {"before": base}))
+    assert json.loads(narrowed["domains"]) == []
+    full = run(repo, "", head, event=("push", {"before": base}), base_from_event="false")
+    assert full["all"] == "true"
+    assert full["shared"] == "true"
+    assert json.loads(full["domains"]) == ["alpha", "beta"]
+    assert full["base"] == ""
+
+
 def test_a_merge_group_event_base_narrows_the_diff(repo):
     """A merge group names its base as base_sha."""
     base, head = commit(repo, {"backend/app/domains/beta/router.py": "ROUTES = [6]\n"})
