@@ -12,8 +12,10 @@ itself, trusting nothing from the plan stage, then creates each missing tag with
 Release App token. A tag is created only when all of these hold:
 
 - the commit is the current head of Flagvane's `main`;
-- it is the merge commit of a merged `staging` to `main` pull request from Flagvane
+- it is the merge commit of a merged release pull request into `main` from Flagvane
   itself, and its second parent is that pull request's head;
+- that pull request's branch is `staging`, or the `release/<UTC date>-<short sha>` snapshot
+  auto-release cuts, named for its own head, and that head is contained in `staging`;
 - `all-checks-passed`, reported by GitHub Actions, succeeded on that head;
 - the SDK version in the manifest at that commit is a strict `MAJOR.MINOR.PATCH`;
 - no ref of that tag name exists yet.
@@ -51,6 +53,8 @@ HTTP_NOT_FOUND = 404
 MERGE_PARENTS = 2
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
+SNAPSHOT_BRANCH = re.compile(r"release/[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9a-f]{7,40})")
+CONTAINED_STATUSES = frozenset({"ahead", "identical"})
 
 
 @dataclass(frozen=True)
@@ -308,8 +312,42 @@ def main_head(reader: GitHubReader) -> str:
     return _sha(target.get("sha"), "the main ref's sha")
 
 
+def is_release_branch(ref: JsonValue, head: str) -> bool:
+    """Decide whether a pull request's branch is one a release merges from.
+
+    Args:
+        ref: The pull request's head branch name.
+        head: The pull request's head sha.
+
+    Returns:
+        True for `staging`, and for a `release/<UTC date>-<short sha>` snapshot whose short
+        sha is the start of its own head.
+    """
+    if ref == STAGING:
+        return True
+    snapshot = SNAPSHOT_BRANCH.fullmatch(ref) if isinstance(ref, str) else None
+    return snapshot is not None and head.startswith(snapshot.group(1))
+
+
+def require_on_staging(reader: GitHubReader, sha: str) -> None:
+    """Confirm a release head is contained in Flagvane's `staging`.
+
+    Args:
+        reader: The API reader.
+        sha: The merged pull request's head.
+
+    Raises:
+        RefusalError: When `staging` does not contain the commit.
+    """
+    comparison = _as_dict(reader.get(f"repos/{REPOSITORY}/compare/{sha}...{STAGING}"), "the comparison")
+    status = comparison.get("status")
+    if status not in CONTAINED_STATUSES:
+        message = f"{sha} is not contained in {STAGING}: the comparison is {status}"
+        raise RefusalError(message)
+
+
 def release_head(reader: GitHubReader, sha: str) -> str:
-    """Confirm a commit is the merge of a merged `staging` to `main` pull request.
+    """Confirm a commit is the merge of a merged release pull request into `main`.
 
     Args:
         reader: The API reader.
@@ -336,14 +374,15 @@ def release_head(reader: GitHubReader, sha: str) -> str:
         head_name = _as_dict(head_repo, "a head repository").get("full_name") if head_repo else None
         if (
             base.get("ref") == MAIN
-            and head.get("ref") == STAGING
+            and is_release_branch(head.get("ref"), second_parent)
             and head_name == REPOSITORY
             and pull.get("merged_at") is not None
             and pull.get("merge_commit_sha") == sha
             and head.get("sha") == second_parent
         ):
+            require_on_staging(reader, second_parent)
             return second_parent
-    message = f"{sha} is not the merge commit of a merged {STAGING} to {MAIN} pull request"
+    message = f"{sha} is not the merge commit of a merged release pull request into {MAIN}"
     raise RefusalError(message)
 
 

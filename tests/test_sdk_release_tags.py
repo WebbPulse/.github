@@ -121,6 +121,7 @@ def release(
     check_app: str = "github-actions",
     head_ref: str = "staging",
     second_parent: str = STAGING_HEAD,
+    staging_status: str = "ahead",
 ) -> dict[str, object]:
     """Build the API state of a staging to main release merge on Flagvane.
 
@@ -131,6 +132,7 @@ def release(
         check_app: The slug of the App that reported all-checks-passed.
         head_ref: The merged pull request's head branch.
         second_parent: The merge commit's second parent.
+        staging_status: How `staging` compares with the pull request's head.
 
     Returns:
         Path mapped to the body served.
@@ -152,6 +154,7 @@ def release(
                 "merge_commit_sha": MERGE,
             }
         ],
+        f"{REPO}/compare/{STAGING_HEAD}...staging": {"status": staging_status},
         f"{REPO}/commits/{STAGING_HEAD}/check-runs?check_name=all-checks-passed&filter=latest": {
             "check_runs": [
                 {
@@ -176,6 +179,13 @@ def test_a_green_release_merge_gets_each_missing_tag_at_main() -> None:
     ]
 
 
+@pytest.mark.parametrize("staging_status", ["ahead", "identical"])
+def test_an_auto_release_snapshot_merge_is_tagged(staging_status: str) -> None:
+    """Auto-release merges a dated snapshot branch of staging, not staging itself."""
+    github = FakeGitHub(release(head_ref="release/2026-12-27-3333333", staging_status=staging_status))
+    assert tagger.create_tags(github, github).tags == ("v-py-0.2.0", "v-ts-0.2.0")
+
+
 def test_only_the_sdk_whose_version_moved_is_tagged() -> None:
     """An SDK whose version is already tagged is left alone."""
     github = FakeGitHub(release(ts="0.1.0"))
@@ -198,6 +208,11 @@ def test_nothing_to_tag_needs_no_release_merge() -> None:
         ({"conclusion": "failure"}, "did not succeed"),
         ({"check_app": "someone-else"}, "has not run"),
         ({"head_ref": "tw/feature"}, "not the merge commit"),
+        ({"head_ref": "release/2026-12-27-4444444"}, "not the merge commit"),
+        ({"head_ref": "release/3333333"}, "not the merge commit"),
+        ({"head_ref": "release/2026-12-27-3333333/x"}, "not the merge commit"),
+        ({"head_ref": "release/2026-12-27-3333333", "staging_status": "diverged"}, "not contained in staging"),
+        ({"staging_status": "behind"}, "not contained in staging"),
         ({"second_parent": OTHER}, "not the merge commit"),
     ],
 )
