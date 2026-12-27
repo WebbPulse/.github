@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -14,8 +16,19 @@ import workflow_lint
 
 SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"
 DIGEST = "sha256:" + "a" * 64
+ABSENT_SHA = "f" * 40
+GIT_IDENTITY = (
+    "-c",
+    "user.name=CI",
+    "-c",
+    "user.email=ci@webbpulse.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "tag.gpgsign=false",
+)
 
-CLEAN_WORKFLOW = f"""\
+CLEAN_TEMPLATE = """\
 name: CI
 on:
   pull_request:
@@ -26,12 +39,137 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@{SHA} # v7.0.1
+      - uses: actions/checkout@{sha} # v7.0.1
       - uses: ./local-action
-      - uses: WebbPulse/.github/actions/affected-domains@v3
+      - uses: WebbPulse/.github/actions/affected-domains@{released} # v3.71.0
   call:
-    uses: WebbPulse/.github/.github/workflows/python-ci.yml@v3
+    uses: WebbPulse/.github/.github/workflows/python-ci.yml@{released} # v3.71.0
 """
+
+
+@dataclass(frozen=True)
+class SharedCommits:
+    """A stand-in WebbPulse/.github history and the commits a test can pin.
+
+    Attributes:
+        git_dir: The repository holding `main` and the release tags.
+        released: A commit on main tagged `v3.71.0`.
+        unreleased: A later commit on main that no tag names.
+        side: A commit only on another branch, tagged `v3.72.0`, as a fork commit
+            would look once fetched.
+    """
+
+    git_dir: Path
+    released: str
+    unreleased: str
+    side: str
+
+
+Lint = Callable[..., tuple[int, list[str]]]
+
+
+def git(root: Path, *arguments: str) -> str:
+    """Run git with a fixed identity in a repository.
+
+    Args:
+        root: The repository.
+        *arguments: The git subcommand and its arguments.
+
+    Returns:
+        The command's standard output, stripped.
+    """
+    return subprocess.run(  # noqa: S603
+        ["git", *GIT_IDENTITY, *arguments],  # noqa: S607
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def commit(root: Path, name: str) -> str:
+    """Add a file and commit it.
+
+    Args:
+        root: The repository.
+        name: The file to create, which is also the commit message.
+
+    Returns:
+        The new commit's SHA.
+    """
+    (root / name).write_text(name, encoding="utf-8")
+    git(root, "add", name)
+    git(root, "commit", "-q", "-m", name)
+    return git(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture(scope="session")
+def shared(tmp_path_factory: pytest.TempPathFactory) -> SharedCommits:
+    """Build a shared history with a released, an unreleased and a side-branch commit.
+
+    Args:
+        tmp_path_factory: pytest's session temporary directories.
+
+    Returns:
+        The history and its commits.
+    """
+    root = tmp_path_factory.mktemp("shared")
+    git(root, "init", "-q", "-b", "main")
+    released = commit(root, "released")
+    git(root, "tag", "-a", "-m", "v3.71.0", "v3.71.0")
+    unreleased = commit(root, "unreleased")
+    git(root, "checkout", "-q", "-b", "fork", released)
+    side = commit(root, "side")
+    git(root, "tag", "v3.72.0")
+    git(root, "checkout", "-q", "main")
+    return SharedCommits(root, released, unreleased, side)
+
+
+@pytest.fixture
+def clean_workflow(shared: SharedCommits) -> str:
+    """Return a workflow that meets every rule, pinning the released shared commit.
+
+    Args:
+        shared: The shared history.
+
+    Returns:
+        The workflow text.
+    """
+    return CLEAN_TEMPLATE.format(sha=SHA, released=shared.released)
+
+
+@pytest.fixture
+def lint(shared: SharedCommits, capsys: pytest.CaptureFixture[str]) -> Lint:
+    """Give tests a runner for the linter's entrypoint against the shared history.
+
+    Args:
+        shared: The shared history passed as --shared-history.
+        capsys: pytest's output capture.
+
+    Returns:
+        A callable taking the repository root and further arguments, returning the
+        exit status and the printed finding lines, summary excluded.
+    """
+
+    def run(root: Path, *extra: str, history: bool = True) -> tuple[int, list[str]]:
+        """Run the linter and collect its findings.
+
+        Args:
+            root: The repository root.
+            *extra: Further command line arguments.
+            history: Whether to pass the shared history.
+
+        Returns:
+            The exit status and the printed finding lines, summary excluded.
+        """
+        arguments = ["--repo-root", str(root), *extra]
+        if history:
+            arguments += ["--shared-history", str(shared.git_dir)]
+        status = workflow_lint.main(arguments)
+        lines = capsys.readouterr().out.splitlines()
+        return status, [line for line in lines if not line.startswith("Checked ")]
+
+    return run
 
 
 def make_repo(root: Path, files: dict[str, str]) -> Path:
@@ -53,24 +191,6 @@ def make_repo(root: Path, files: dict[str, str]) -> Path:
     return root
 
 
-def run(
-    root: Path, capsys: pytest.CaptureFixture[str], *extra: str
-) -> tuple[int, list[str]]:
-    """Run the linter's entrypoint against a repository.
-
-    Args:
-        root: The repository root.
-        capsys: pytest's output capture.
-        *extra: Further command line arguments.
-
-    Returns:
-        The exit status and the printed finding lines, summary excluded.
-    """
-    status = workflow_lint.main(["--repo-root", str(root), *extra])
-    lines = capsys.readouterr().out.splitlines()
-    return status, [line for line in lines if not line.startswith("Checked ")]
-
-
 @pytest.fixture(autouse=True)
 def plain_output(monkeypatch: pytest.MonkeyPatch) -> None:
     """Print findings as plain lines, even when the suite itself runs in Actions.
@@ -81,12 +201,10 @@ def plain_output(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
 
 
-def test_clean_workflow_passes(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_clean_workflow_passes(tmp_path: Path, lint: Lint, clean_workflow: str) -> None:
     """A SHA pin, a local path and a trusted-owner tag all pass."""
-    root = make_repo(tmp_path, {".github/workflows/ci.yml": CLEAN_WORKFLOW})
-    assert run(root, capsys) == (0, [])
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": clean_workflow})
+    assert lint(root) == (0, [])
 
 
 @pytest.mark.parametrize(
@@ -102,12 +220,12 @@ def test_clean_workflow_passes(
     ],
 )
 def test_unpinned_reference_fails(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], reference: str
+    tmp_path: Path, lint: Lint, clean_workflow: str, reference: str
 ) -> None:
     """A tag, branch, short SHA, missing ref or undigested image is reported on its line."""
-    workflow = CLEAN_WORKFLOW.replace(f"actions/checkout@{SHA} # v7.0.1", reference)
+    workflow = clean_workflow.replace(f"actions/checkout@{SHA} # v7.0.1", reference)
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert len(lines) == 1
     assert lines[0].startswith(".github/workflows/ci.yml:11: ")
@@ -115,26 +233,26 @@ def test_unpinned_reference_fails(
 
 
 def test_digest_pinned_image_passes(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str
 ) -> None:
     """A docker image pinned by digest passes."""
-    workflow = CLEAN_WORKFLOW.replace(
+    workflow = clean_workflow.replace(
         f"actions/checkout@{SHA}", f"docker://alpine@{DIGEST}"
     )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    assert run(root, capsys) == (0, [])
+    assert lint(root) == (0, [])
 
 
 def test_unpinned_reusable_workflow_call_fails(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str, shared: SharedCommits
 ) -> None:
     """A job-level `uses:` of another owner's reusable workflow must be SHA pinned too."""
-    workflow = CLEAN_WORKFLOW.replace(
-        "WebbPulse/.github/.github/workflows/python-ci.yml@v3",
+    workflow = clean_workflow.replace(
+        f"WebbPulse/.github/.github/workflows/python-ci.yml@{shared.released} # v3.71.0",
         "octo/ci/.github/workflows/x.yml@v2",
     )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert lines == [
         ".github/workflows/ci.yml:15: `octo/ci/.github/workflows/x.yml@v2` must be pinned to a full 40 character commit SHA, with the version in a trailing comment"
@@ -142,103 +260,333 @@ def test_unpinned_reusable_workflow_call_fails(
 
 
 def test_trusted_owners_are_configurable_and_case_insensitive(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str, shared: SharedCommits
 ) -> None:
     """An owner passed in --trusted-owners may use tags, and WebbPulse then may not."""
-    workflow = CLEAN_WORKFLOW.replace(f"actions/checkout@{SHA}", "Octo-Org/tool@v1")
+    workflow = clean_workflow.replace(
+        f"actions/checkout@{SHA}", "Octo-Org/tool@v1"
+    ).replace(
+        f"WebbPulse/.github/actions/affected-domains@{shared.released}",
+        "WebbPulse/tools/actions/x@v1",
+    )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    status, lines = run(root, capsys, "--trusted-owners", "octo-org, other")
+    status, lines = lint(root, "--trusted-owners", "octo-org, other")
     assert status == 1
     assert [line.split(": ", 1)[0] for line in lines] == [
         ".github/workflows/ci.yml:13",
-        ".github/workflows/ci.yml:15",
+    ]
+
+
+def floating(workflow: str, shared: SharedCommits) -> str:
+    """Move a clean workflow's shared references back to the floating `@v3`.
+
+    Args:
+        workflow: The clean workflow.
+        shared: The shared history whose released commit the workflow pins.
+
+    Returns:
+        The workflow with both shared references at `@v3`.
+    """
+    return workflow.replace(f"@{shared.released} # v3.71.0", "@v3")
+
+
+def test_floating_v3_warns_while_the_requirement_is_report_only(
+    tmp_path: Path, lint: Lint, clean_workflow: str, shared: SharedCommits
+) -> None:
+    """`@v3` is still accepted, as a warning on each line, and the run passes."""
+    workflow = floating(clean_workflow, shared)
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
+    status, lines = lint(root)
+    assert status == 0
+    assert lines == [
+        f".github/workflows/ci.yml:13: warning: `WebbPulse/.github/actions/affected-domains@v3` floats on `@v3`; pin it to {workflow_lint.PIN_FORMAT}",
+        f".github/workflows/ci.yml:15: warning: `WebbPulse/.github/.github/workflows/python-ci.yml@v3` floats on `@v3`; pin it to {workflow_lint.PIN_FORMAT}",
+    ]
+
+
+def test_floating_v3_fails_once_the_requirement_is_enforced(
+    tmp_path: Path, lint: Lint, clean_workflow: str, shared: SharedCommits
+) -> None:
+    """With --enforce-shared-sha, `@v3` is an error and the run fails."""
+    workflow = floating(clean_workflow, shared)
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
+    status, lines = lint(root, "--enforce-shared-sha", "true")
+    assert status == 1
+    assert [line.split(": ", 2)[:2] for line in lines] == [
+        [
+            ".github/workflows/ci.yml:13",
+            "`WebbPulse/.github/actions/affected-domains@v3` floats on `@v3`; pin it to a full 40 character commit SHA on WebbPulse/.github main, with its release tag in a trailing comment (`@<sha> # vX.Y.Z`)",
+        ],
+        [
+            ".github/workflows/ci.yml:15",
+            "`WebbPulse/.github/.github/workflows/python-ci.yml@v3` floats on `@v3`; pin it to a full 40 character commit SHA on WebbPulse/.github main, with its release tag in a trailing comment (`@<sha> # vX.Y.Z`)",
+        ],
     ]
 
 
 @pytest.mark.parametrize(
-    ("original", "replacement", "line"),
+    ("pin", "expected"),
     [
         (
-            "WebbPulse/.github/.github/workflows/python-ci.yml@v3",
-            f"WebbPulse/.github/.github/workflows/python-ci.yml@{SHA} # v3.71.0",
-            15,
+            "{unreleased} # v3.71.0",
+            "is commented `# v3.71.0`, but that release tag does not name this commit",
         ),
         (
-            "WebbPulse/.github/.github/workflows/python-ci.yml@v3",
-            "WebbPulse/.github/.github/workflows/python-ci.yml@v3.107.0",
-            15,
+            "{side} # v3.72.0",
+            "is not a commit on WebbPulse/.github main; a SHA from another branch or a fork resolves on GitHub but was never released",
         ),
         (
-            "WebbPulse/.github/actions/affected-domains@v3",
-            "webbpulse/.GitHub/actions/affected-domains@main",
-            13,
+            f"{ABSENT_SHA} # v3.71.0",
+            "is not a commit on WebbPulse/.github main; a SHA from another branch or a fork resolves on GitHub but was never released",
         ),
         (
-            "WebbPulse/.github/actions/affected-domains@v3",
-            "WebbPulse/.github/actions/affected-domains@v2",
-            13,
+            "{released}",
+            "needs its release tag in a trailing `# vX.Y.Z` comment",
         ),
+        (
+            "{released} # pinned",
+            "needs its release tag in a trailing `# vX.Y.Z` comment",
+        ),
+        (
+            "{short} # v3.71.0",
+            f"must pin WebbPulse/.github to {workflow_lint.PIN_FORMAT}",
+        ),
+        ("v3.71.0", f"must pin WebbPulse/.github to {workflow_lint.PIN_FORMAT}"),
+        ("main", f"must pin WebbPulse/.github to {workflow_lint.PIN_FORMAT}"),
+        ("v2", f"must pin WebbPulse/.github to {workflow_lint.PIN_FORMAT}"),
     ],
 )
-def test_shared_repository_reference_not_at_v3_fails(
+def test_shared_pin_that_is_not_a_released_main_commit_fails(
+    *,
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    original: str,
-    replacement: str,
-    line: int,
+    lint: Lint,
+    clean_workflow: str,
+    shared: SharedCommits,
+    pin: str,
+    expected: str,
 ) -> None:
-    """A WebbPulse/.github action or workflow pinned to a SHA, another tag or a branch is reported."""
-    workflow = CLEAN_WORKFLOW.replace(original, replacement)
+    """Unreleased, side-branch, absent, short, uncommented and non-v3 refs fail even report-only."""
+    rendered = pin.format(
+        unreleased=shared.unreleased,
+        side=shared.side,
+        released=shared.released,
+        short=shared.released[:7],
+    )
+    workflow = clean_workflow.replace(
+        f"python-ci.yml@{shared.released} # v3.71.0", f"python-ci.yml@{rendered}"
+    )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    status, lines = run(root, capsys)
-    reference = replacement.split(" #", 1)[0]
+    status, lines = lint(root)
+    reference = (
+        "WebbPulse/.github/.github/workflows/python-ci.yml@"
+        + rendered.split(" #", 1)[0]
+    )
+    assert status == 1
+    assert lines == [f".github/workflows/ci.yml:15: `{reference}` {expected}"]
+
+
+def test_shared_repository_match_is_case_insensitive(
+    tmp_path: Path, lint: Lint, clean_workflow: str, shared: SharedCommits
+) -> None:
+    """Any spelling of WebbPulse/.github gets the shared pin rule."""
+    workflow = clean_workflow.replace(
+        "WebbPulse/.github/actions/affected-domains", "webbpulse/.GitHub/actions/x"
+    ).replace(f"x@{shared.released} # v3.71.0", "x@main")
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
+    status, lines = lint(root)
     assert status == 1
     assert lines == [
-        f".github/workflows/ci.yml:{line}: `{reference}` must call WebbPulse/.github at `@v3`; a SHA or other tag misses every shared check added since it was cut"
+        f".github/workflows/ci.yml:13: `webbpulse/.GitHub/actions/x@main` must pin WebbPulse/.github to {workflow_lint.PIN_FORMAT}"
+    ]
+
+
+def test_shared_pin_cannot_be_verified_without_the_history(
+    tmp_path: Path, lint: Lint, clean_workflow: str, shared: SharedCommits
+) -> None:
+    """Without --shared-history a SHA pin fails closed instead of passing unverified."""
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": clean_workflow})
+    status, lines = lint(root, history=False)
+    assert status == 1
+    assert lines == [
+        f".github/workflows/ci.yml:{line}: `WebbPulse/.github/{target}@{shared.released}` cannot be verified: pass --shared-history with a fetch of WebbPulse/.github main to prove the commit is on main"
+        for line, target in (
+            (13, "actions/affected-domains"),
+            (15, ".github/workflows/python-ci.yml"),
+        )
     ]
 
 
 def test_shared_repository_pin_is_checked_in_composite_actions(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, shared: SharedCommits
 ) -> None:
-    """A composite action step that pins a WebbPulse/.github action off v3 is reported."""
+    """A composite action step pinning a WebbPulse/.github action off main is reported."""
     action = f"""\
 name: Example
 runs:
   using: composite
   steps:
-    - uses: WebbPulse/.github/actions/workflow-lint@{SHA} # v3.89.0
+    - uses: WebbPulse/.github/actions/workflow-lint@{shared.released} # v3.71.0
+    - uses: WebbPulse/.github/actions/workflow-lint@{shared.side} # v3.72.0
 """
     root = make_repo(tmp_path, {"actions/example/action.yml": action})
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert lines == [
-        f"actions/example/action.yml:5: `WebbPulse/.github/actions/workflow-lint@{SHA}` must call WebbPulse/.github at `@v3`; a SHA or other tag misses every shared check added since it was cut"
+        f"actions/example/action.yml:6: `WebbPulse/.github/actions/workflow-lint@{shared.side}` is not a commit on WebbPulse/.github main; a SHA from another branch or a fork resolves on GitHub but was never released"
     ]
 
 
 def test_shared_repository_rule_ignores_lookalike_repositories(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str, shared: SharedCommits
 ) -> None:
     """Another WebbPulse repository, or a repository merely named like `.github`, keeps its own pin rules."""
-    workflow = CLEAN_WORKFLOW.replace(
-        "WebbPulse/.github/actions/affected-domains@v3",
+    workflow = clean_workflow.replace(
+        f"WebbPulse/.github/actions/affected-domains@{shared.released} # v3.71.0",
         f"WebbPulse/.github-extras/actions/x@{SHA} # v1.0.0",
     ).replace(
         f"actions/checkout@{SHA} # v7.0.1",
         f"octo/.github/actions/x@{SHA} # v1.0.0",
     )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    assert run(root, capsys) == (0, [])
+    assert lint(root) == (0, [])
+
+
+TOOLING_CALLER = """\
+name: CI
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  call:
+    uses: {uses}
+    with:
+      tooling-ref: {tooling_ref}
+"""
+
+
+@pytest.mark.parametrize(
+    ("tooling_ref", "warning"),
+    [
+        ('""', None),
+        ("${{{{ github.sha }}}}", None),
+        ("{released}", None),
+        ("{unreleased}", None),
+        (
+            "{side}",
+            "`tooling-ref: {side}` is not a commit on WebbPulse/.github main; a SHA from another branch or a fork resolves on GitHub but was never released",
+        ),
+        (
+            "v3",
+            "`tooling-ref: v3` must be a full 40 character commit SHA on WebbPulse/.github main",
+        ),
+        (
+            "{short}",
+            "`tooling-ref: {short}` must be a full 40 character commit SHA on WebbPulse/.github main",
+        ),
+    ],
+)
+def test_passed_tooling_ref_must_be_a_main_commit(
+    tmp_path: Path,
+    lint: Lint,
+    shared: SharedCommits,
+    tooling_ref: str,
+    warning: str | None,
+) -> None:
+    """A literal tooling-ref passed to a shared workflow must be a full SHA on main; expressions pass."""
+    values = {
+        "released": shared.released,
+        "unreleased": shared.unreleased,
+        "side": shared.side,
+        "short": shared.released[:7],
+    }
+    text = TOOLING_CALLER.format(
+        uses=f"WebbPulse/.github/.github/workflows/standards.yml@{shared.released} # v3.71.0",
+        tooling_ref=tooling_ref.format(**values),
+    )
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    expected = (
+        []
+        if warning is None
+        else [f".github/workflows/ci.yml:9: warning: {warning.format(**values)}"]
+    )
+    assert lint(root) == (0, expected)
+
+
+def test_tooling_ref_fails_once_the_requirement_is_enforced(
+    tmp_path: Path, lint: Lint
+) -> None:
+    """With --enforce-shared-sha a floating tooling-ref is an error."""
+    text = TOOLING_CALLER.format(
+        uses="WebbPulse/.github/.github/workflows/standards.yml@v3",
+        tooling_ref="main",
+    )
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    status, lines = lint(root, "--enforce-shared-sha", "true")
+    assert status == 1
+    assert lines[1] == (
+        ".github/workflows/ci.yml:9: `tooling-ref: main` must be a full 40 character commit SHA on WebbPulse/.github main"
+    )
+
+
+def test_tooling_ref_passed_to_another_repository_is_ignored(
+    tmp_path: Path, lint: Lint
+) -> None:
+    """Only WebbPulse/.github workflows read tooling-ref, so other callers are left alone."""
+    text = TOOLING_CALLER.format(
+        uses=f"octo/ci/.github/workflows/x.yml@{SHA} # v1.0.0", tooling_ref="main"
+    )
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": text})
+    assert lint(root) == (0, [])
+
+
+def test_tooling_ref_defaults_must_be_main_commits(
+    tmp_path: Path, lint: Lint, shared: SharedCommits
+) -> None:
+    """A tooling-ref default in a reusable workflow or an action is held to the same rule."""
+    workflow = f"""\
+name: Reusable
+on:
+  workflow_call:
+    inputs:
+      tooling-ref:
+        type: string
+        default: {shared.side}
+jobs: {{}}
+"""
+    action = """\
+name: Example
+inputs:
+  tooling-ref:
+    default: v3
+runs:
+  using: composite
+  steps: []
+"""
+    clean_default = workflow.replace(shared.side, '""')
+    root = make_repo(
+        tmp_path,
+        {
+            ".github/workflows/reusable.yml": workflow,
+            ".github/workflows/clean.yml": clean_default,
+            "actions/example/action.yml": action,
+        },
+    )
+    assert lint(root) == (
+        0,
+        [
+            f".github/workflows/reusable.yml:7: warning: `tooling-ref: {shared.side}` is not a commit on WebbPulse/.github main; a SHA from another branch or a fork resolves on GitHub but was never released",
+            "actions/example/action.yml:4: warning: `tooling-ref: v3` must be a full 40 character commit SHA on WebbPulse/.github main",
+        ],
+    )
 
 
 def test_job_with_steps_needs_timeout(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str
 ) -> None:
     """A steps job without `timeout-minutes` is reported; a reusable-workflow call job is not."""
-    workflow = CLEAN_WORKFLOW.replace("    timeout-minutes: 10\n", "")
+    workflow = clean_workflow.replace("    timeout-minutes: 10\n", "")
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert lines == [
         ".github/workflows/ci.yml:7: job `build` runs steps but declares no `timeout-minutes`"
@@ -246,23 +594,23 @@ def test_job_with_steps_needs_timeout(
 
 
 def test_expression_timeout_is_accepted(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str
 ) -> None:
     """A timeout taken from an input expression counts as declared."""
-    workflow = CLEAN_WORKFLOW.replace(
+    workflow = clean_workflow.replace(
         "timeout-minutes: 10", "timeout-minutes: ${{ inputs.timeout }}"
     )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    assert run(root, capsys) == (0, [])
+    assert lint(root) == (0, [])
 
 
 def test_missing_top_level_permissions_fails(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str
 ) -> None:
     """A workflow with neither top-level nor per-job permissions is reported."""
-    workflow = CLEAN_WORKFLOW.replace("permissions:\n  contents: read\n", "")
+    workflow = clean_workflow.replace("permissions:\n  contents: read\n", "")
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert len(lines) == 1
     assert lines[0].startswith(
@@ -271,11 +619,11 @@ def test_missing_top_level_permissions_fails(
 
 
 def test_per_job_permissions_satisfy_the_rule(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str
 ) -> None:
     """When every job declares its own permissions, the top-level block may be omitted."""
     workflow = (
-        CLEAN_WORKFLOW.replace("permissions:\n  contents: read\n", "")
+        clean_workflow.replace("permissions:\n  contents: read\n", "")
         .replace(
             "    runs-on: ubuntu-latest\n",
             "    runs-on: ubuntu-latest\n    permissions: {}\n",
@@ -283,7 +631,7 @@ def test_per_job_permissions_satisfy_the_rule(
         .replace("  call:\n", "  call:\n    permissions:\n      contents: read\n")
     )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    assert run(root, capsys) == (0, [])
+    assert lint(root) == (0, [])
 
 
 @pytest.mark.parametrize(
@@ -295,29 +643,29 @@ def test_per_job_permissions_satisfy_the_rule(
     ],
 )
 def test_reusable_only_workflow_is_bounded_by_its_caller(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], trigger: str
+    tmp_path: Path, lint: Lint, clean_workflow: str, trigger: str
 ) -> None:
     """A workflow whose only trigger is workflow_call needs no top-level permissions."""
-    workflow = CLEAN_WORKFLOW.replace("on:\n  pull_request:\n", trigger).replace(
+    workflow = clean_workflow.replace("on:\n  pull_request:\n", trigger).replace(
         "permissions:\n  contents: read\n", ""
     )
     root = make_repo(tmp_path, {".github/workflows/reusable.yml": workflow})
-    assert run(root, capsys) == (0, [])
+    assert lint(root) == (0, [])
 
 
 def test_reusable_workflow_with_another_trigger_needs_permissions(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str
 ) -> None:
     """workflow_call alongside any other trigger does not earn the exemption."""
-    workflow = CLEAN_WORKFLOW.replace(
+    workflow = clean_workflow.replace(
         "on:\n  pull_request:\n", "on: [workflow_call, workflow_dispatch]\n"
     ).replace("permissions:\n  contents: read\n", "")
     root = make_repo(tmp_path, {".github/workflows/reusable.yml": workflow})
-    assert run(root, capsys)[0] == 1
+    assert lint(root)[0] == 1
 
 
 def test_composite_action_pins_are_checked_without_structure_rules(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint
 ) -> None:
     """A composite action's step pins are checked anywhere in the tree; it needs no permissions or timeouts."""
     action = f"""\
@@ -331,7 +679,7 @@ runs:
     root = make_repo(
         tmp_path, {"actions/example/action.yml": action, "action.yaml": action}
     )
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert lines == [
         "action.yaml:6: `actions/cache@v4` must be pinned to a full 40 character commit SHA, with the version in a trailing comment",
@@ -340,13 +688,13 @@ runs:
 
 
 def test_untracked_and_nested_files_are_ignored(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, lint: Lint, clean_workflow: str
 ) -> None:
     """Only tracked files count, and only YAML directly under .github/workflows is a workflow."""
     root = make_repo(
         tmp_path,
         {
-            ".github/workflows/ci.yml": CLEAN_WORKFLOW,
+            ".github/workflows/ci.yml": clean_workflow,
             ".github/workflows/templates/bad.yml": "jobs:\n  x:\n    steps: []\n",
             "docs/workflow.yml": "jobs:\n  x:\n    steps: []\n",
         },
@@ -354,36 +702,52 @@ def test_untracked_and_nested_files_are_ignored(
     (root / ".github/workflows/untracked.yml").write_text(
         "jobs:\n  x:\n    steps: []\n", encoding="utf-8"
     )
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert (status, lines) == (0, [])
 
 
-def test_invalid_yaml_is_reported(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_invalid_yaml_is_reported(tmp_path: Path, lint: Lint) -> None:
     """A file that does not parse is a finding on the line the parser stopped at."""
     root = make_repo(
         tmp_path, {".github/workflows/broken.yml": "jobs:\n  x: [unclosed\n"}
     )
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert lines[0].startswith(".github/workflows/broken.yml:")
     assert "not valid YAML" in lines[0]
 
 
 def test_annotations_inside_github_actions(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, lint: Lint, clean_workflow: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Inside GitHub Actions each finding becomes an error annotation on its line."""
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    workflow = CLEAN_WORKFLOW.replace(
+    workflow = clean_workflow.replace(
         f"actions/checkout@{SHA} # v7.0.1", "actions/checkout@v7"
     )
     root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
-    status, lines = run(root, capsys)
+    status, lines = lint(root)
     assert status == 1
     assert lines[0].startswith(
         "::error file=.github/workflows/ci.yml,line=11::`actions/checkout@v7`"
+    )
+
+
+def test_warnings_annotate_as_warnings_inside_github_actions(
+    tmp_path: Path,
+    lint: Lint,
+    clean_workflow: str,
+    shared: SharedCommits,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A report-only finding becomes a warning annotation, not an error."""
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    workflow = floating(clean_workflow, shared)
+    root = make_repo(tmp_path, {".github/workflows/ci.yml": workflow})
+    status, lines = lint(root)
+    assert status == 0
+    assert lines[0].startswith(
+        "::warning file=.github/workflows/ci.yml,line=13::`WebbPulse/.github/actions/affected-domains@v3` floats"
     )
 
 
