@@ -450,7 +450,12 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
 | `summary-job` | boolean | `true` | False skips this workflow's own `all-checks-passed` job, for a caller whose own `all-checks-passed` needs the call job. See [One summary job per caller](#one-summary-job-per-caller). Since 3.127.0 (PLAT-709). |
-| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`actions/typescript-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup) installs the project in every job, whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, whose `tools/test-shards` builds the sharded Vitest and Playwright commands, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `affected-tests` | string | `"off"` | `report` selects the unit and local end to end tests a pull request can affect and adds an `Affected test report` job that compares the selection with the full run. The full suites still run and gate. Any other value than `off` or `report` fails the main job. See [Affected test selection](#affected-test-selection). Since 3.154.0 (PLAT-876). |
+| `affected-tests-base` | string | `""` | Commit the selection diffs against. Empty uses the first parent of the pull request merge commit. Since 3.154.0 (PLAT-876). |
+| `affected-run-all-paths` | string | `""` | Newline-separated globs, from the repository root, whose change selects every test, on top of the built-in ones. Since 3.154.0 (PLAT-876). |
+| `e2e-test-map` | string | `""` | JSON object from changed-path globs, from the repository root, to Playwright spec paths or globs, from `working-directory`. `[]` marks paths with no end to end tests; an unmapped change selects every test. Since 3.154.0 (PLAT-876). |
+| `e2e-smoke-tests` | string | `""` | Newline-separated Playwright spec paths or globs, from `working-directory`, that every end to end selection includes. Since 3.154.0 (PLAT-876). |
+| `tooling-ref` | string | `""` | Ref of `WebbPulse/.github` whose [`actions/typescript-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup) installs the project in every job, whose `tools/madge` lockfile the circular-imports check installs from, whose `tools/coverage-gate` checks the coverage thresholds, whose `tools/test-shards` builds the sharded Vitest and Playwright commands, whose `tools/affected-tests` selects and reports the affected tests, and whose `actions/all-needs-passed` runs as the body of the `all-checks-passed` job. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -501,6 +506,50 @@ not need to require because `all-checks-passed` covers them.
       vitest-shards: 3
       run-playwright: true
       playwright-shards: 3
+```
+
+### Affected test selection
+
+`affected-tests: report` measures whether running only the tests a pull request can
+affect would be safe, before anything relies on it (PLAT-876). It is report-only: the
+full unit and end to end suites still run on every pull request and every push, and
+still gate `all-checks-passed`; coverage thresholds stay on the full run. Off, the
+default, changes nothing.
+
+On a pull request the main job diffs the merge commit against its first parent
+(checked out with `fetch-depth: 2`). A change to a package manifest, lockfile,
+`.npmrc`, Node version file, Vite, Vitest, TypeScript, Babel or Playwright config,
+shared test setup file, env file, `.github/workflows/**`, `.github/actions/**` or an
+`affected-run-all-paths` glob selects every test. Otherwise the unit tests are what
+`vitest list --changed <base> --filesOnly` lists, which follows the import graph from
+the changed files, and a deleted or renamed file inside `working-directory` selects
+every unit test. The end to end tests are `e2e-smoke-tests` plus every spec
+`e2e-test-map` maps a changed path to; a changed path no key matches selects every
+spec. Pushes, schedules and dispatches report "full suite by policy".
+
+The full run's unit tests write a Vitest blob report (the single-job command gets
+`--reporter=default --reporter=blob`, and failed shards upload theirs too), and the
+Playwright jobs write a JSON report (`--reporter=list,html,json`, or `list,blob,json` in
+a shard). These flags replace the reporters in the caller's configs. The
+`Affected test report` job reads them and writes a table to the job summary and
+`affected-tests-report-<dir>` as an artifact. Its verdicts: *caught every failure*
+when each failing file is in the selection or everything was selected; *MISSED a
+failure*, with a warning naming the files; *cannot tell* when a narrowed selection
+meets a failure no file carries, such as a coverage threshold, a crash or a
+Playwright global error; *no failures to catch*; *no selection*. Every step in it is
+`continue-on-error`, it has `contents: read` only, and `all-checks-passed` does not
+need it, so it never gates.
+
+```yaml
+    with:
+      working-directory: frontend
+      affected-tests: report
+      e2e-test-map: >-
+        {"frontend/src/routes/billing/**": ["e2e/billing*.spec.ts"],
+        "frontend/src/**": ["e2e/app/**"],
+        "docs/**": []}
+      e2e-smoke-tests: |
+        e2e/home.spec.ts
 ```
 
 ### Frontend budgets

@@ -392,7 +392,8 @@ def test_playwright_job_runs_the_plain_command_without_shards() -> None:
     assert "playwright-shard" in plan["run"]
     run = step("playwright", "Run Playwright tests")
     assert run["env"]["PLAYWRIGHT_COMMAND"] == (
-        "${{ inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command }}"
+        "${{ steps.affected-playwright.outputs.command || "
+        "(inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command) }}"
     )
     assert run["env"]["PLAYWRIGHT_BLOB_OUTPUT_DIR"] == (
         "${{ inputs.playwright-shards != 1 && format('{0}/playwright-blobs', runner.temp) || '' }}"
@@ -441,7 +442,11 @@ def test_new_jobs_set_up_like_the_main_job(job: str) -> None:
     """The shard and report jobs install the project exactly as the main job does."""
     shared = ["Check out the repository", "Resolve the tooling ref", "Check out the CI tooling", "Set up Node.js and install dependencies"]
     for name in shared:
-        assert step(job, name) == step("typescript-ci", name) or name == "Check out the CI tooling"
+        expected = step("typescript-ci", name)
+        if name == "Check out the repository":
+            options = {key: value for key, value in expected["with"].items() if key != "fetch-depth"}
+            expected = {**expected, "with": options}
+        assert step(job, name) == expected or name == "Check out the CI tooling"
     assert [name for name in names(job) if name in shared] == shared
 
 

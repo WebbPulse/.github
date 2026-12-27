@@ -58,6 +58,13 @@ jobs:
       run-playwright: true
       playwright-shards: 3
       summary-job: false
+      affected-tests: report
+      e2e-test-map: >-
+        {"tests/fixtures/shards-caller/src/add.js": ["e2e/add.spec.js"],
+        "tests/fixtures/shards-caller/src/multiply.js": ["e2e/multiply.spec.js"],
+        "tests/fixtures/shards-caller/src/subtract.js": ["e2e/subtract.spec.js"],
+        "tests/fixtures/shards-caller/test/**": []}
+      e2e-smoke-tests: e2e/add.spec.js
 
   terraform-lint-clean:
     name: Terraform lint on a clean fixture
