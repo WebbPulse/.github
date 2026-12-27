@@ -336,6 +336,31 @@ def test_required_values_demand_the_password_when_signed_in(tmp_path: Path) -> N
     assert "E2E_USER_EMAIL" in result.stdout
 
 
+@pytest.mark.parametrize(
+    ("step", "named"),
+    [
+        ("Check every required value resolved", "E2E_USER_PASSWORD secret resolved empty"),
+        ("Check the pre-suite command resolved the e2e user", "E2E_USER_PASSWORD secret resolved empty"),
+    ],
+)
+def test_minting_does_not_lift_the_signed_in_requirement(tmp_path: Path, step: str, named: str) -> None:
+    """A signed-in read-only run creates no user, so it needs the durable one even with minting on."""
+    from test_shared_workflows import E2E_RESOLVED, run_e2e_step  # noqa: PLC0415
+
+    values = {
+        **E2E_RESOLVED,
+        "E2E_READ_ONLY": "true",
+        "E2E_READ_ONLY_SIGNED_IN": "true",
+        "E2E_MINT_ENABLED": "true",
+        "E2E_USER_PASSWORD": "",
+        "PRE_SUITE_COMMAND": "",
+        "SIGNED_IN_PASSWORD_SET": "false",
+    }
+    result, _ = run_e2e_step(tmp_path, step, values)
+    assert result.returncode != 0
+    assert named in result.stdout
+
+
 @pytest.mark.parametrize(("password_set", "passes"), [("true", True), ("false", False)])
 def test_pre_suite_check_demands_the_secret_when_signed_in(tmp_path: Path, password_set: str, *, passes: bool) -> None:
     """After a pre-suite command, a signed-in run still needs the password secret."""

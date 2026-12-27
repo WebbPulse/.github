@@ -160,7 +160,8 @@ on:
       user-email:
         description: >-
           Address of the durable e2e user. Empty reads the environment variable
-          E2E_USER_EMAIL, which is the standard source.
+          E2E_USER_EMAIL, which is the standard source. Not required on a full run that can
+          mint, which creates its own ephemeral user; that needs webbpulse 0.240.0 or later.
         type: string
         required: false
         default: ""
@@ -196,7 +197,8 @@ on:
           the e2e group is installed and the browser is ready, and just before pytest. Use it
           to prepare a short-lived credential, such as a per-run e2e user password: mask it
           with ::add-mask:: and export it through GITHUB_ENV, and the suite reads it. When set,
-          E2E_USER_PASSWORD may be empty on entry, and is checked once the command has run.
+          E2E_USER_PASSWORD may be empty on entry, and is checked once the command has run
+          unless the run can mint.
           Empty skips the step.
         type: string
         required: false
@@ -471,7 +473,7 @@ on:
           parameter. Empty reads the environment variable AWS_DEPLOY_ROLE_ARN.
         required: false
       E2E_USER_PASSWORD:
-        description: "Password of the durable e2e user. Define it as an Environment secret; the job runs under the target environment, so that value is the one read. Masked by GitHub and never echoed. Not needed when pre-suite-command exports it at run time."
+        description: "Password of the durable e2e user. Define it as an Environment secret; the job runs under the target environment, so that value is the one read. Masked by GitHub and never echoed. Not needed when pre-suite-command exports it at run time, or when a full run can mint and creates its own ephemeral user."
         required: false
       e2e-user-password:
         description: "Deprecated name for E2E_USER_PASSWORD, read only when the new name is empty."
@@ -1483,6 +1485,8 @@ jobs:
               echo "::error::The E2E_USER_PASSWORD secret resolved empty for the ${E2E_ENVIRONMENT} environment, and a signed-in read-only run needs it. Set it as an Environment secret on ${E2E_ENVIRONMENT}, or drop read-only-signed-in."
               exit 1
             fi
+          elif [ "$E2E_READ_ONLY" != "true" ] && [ "${E2E_MINT_ENABLED:-false}" = "true" ]; then
+            echo "Minting is enabled, so the durable e2e user is optional: the suite creates its own ephemeral user."
           elif [ "$E2E_READ_ONLY" != "true" ]; then
             REQUIRED="${REQUIRED} E2E_USER_EMAIL"
             if [ -z "$PRE_SUITE_COMMAND" ]; then
@@ -1904,6 +1908,10 @@ jobs:
           fi
           if [ "$E2E_READ_ONLY" = "true" ]; then
             echo "${E2E_ENVIRONMENT} runs read-only, so no e2e user password is required."
+            exit 0
+          fi
+          if [ -z "${E2E_USER_PASSWORD:-}" ] && [ "${E2E_MINT_ENABLED:-false}" = "true" ]; then
+            echo "E2E_USER_PASSWORD is empty after pre-suite-command for ${E2E_ENVIRONMENT}, which is allowed because minting is enabled: the suite creates its own ephemeral user."
             exit 0
           fi
           if [ -z "${E2E_USER_PASSWORD:-}" ]; then
