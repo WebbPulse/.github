@@ -1565,6 +1565,51 @@ def test_tooling_uv_installs_ignore_the_caller_uv_config(
     assert "pip install --require-hashes -r" in result.stdout
 
 
+SEMGREP_LOCK = ROOT / "tools" / "semgrep" / "requirements.txt"
+SEMGREP_OVERRIDES = ROOT / "tools" / "semgrep" / "overrides.txt"
+SEMGREP_PATCHED_FLOORS = {"mcp": (1, 30, 0), "wcmatch": (13, 0, 0)}
+
+
+def locked_version(package: str) -> tuple[int, ...]:
+    """Return the version the Semgrep lockfile pins for a package.
+
+    Args:
+        package: The distribution name as it appears in the lockfile.
+
+    Returns:
+        The pinned version as a tuple of integers.
+    """
+    prefix = f"{package}=="
+    pins = [
+        line.removeprefix(prefix).split()[0]
+        for line in SEMGREP_LOCK.read_text(encoding="utf-8").splitlines()
+        if line.startswith(prefix)
+    ]
+    assert len(pins) == 1, package
+    return tuple(int(part) for part in pins[0].split("."))
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job", "name"),
+    [install for install in TOOLING_UV_INSTALLS if "Semgrep" in install[2]],
+)
+def test_semgrep_installs_take_the_lock_without_re_resolving(workflow: str, job: str, name: str) -> None:
+    """Semgrep installs the overridden lock as is, since Semgrep's own pins would reject it."""
+    step = tooling_install_step(workflow, job, name)
+    assert "--require-hashes" in str(step["run"])
+    assert "--no-deps" in str(step["run"])
+
+
+@pytest.mark.parametrize(("package", "floor"), sorted(SEMGREP_PATCHED_FLOORS.items()))
+def test_semgrep_lock_keeps_patched_dependencies(package: str, floor: tuple[int, ...]) -> None:
+    """The Semgrep lock pins mcp and wcmatch at or above their advisory fixes, via overrides."""
+    assert locked_version(package) >= floor
+    overrides = SEMGREP_OVERRIDES.read_text(encoding="utf-8").splitlines()
+    floor_text = ".".join(str(part) for part in floor)
+    assert any(line.startswith(f"{package}>={floor_text}") for line in overrides)
+    assert "--override overrides.txt" in SEMGREP_LOCK.read_text(encoding="utf-8").splitlines()[1]
+
+
 def test_semgrep_install_runs_outside_the_caller_checkout() -> None:
     """The shared Semgrep install runs from the runner temp directory, not the caller's repo."""
     step = tooling_install_step(*TOOLING_UV_INSTALLS[0])

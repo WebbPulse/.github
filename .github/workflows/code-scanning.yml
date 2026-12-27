@@ -260,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           uv venv "$RUNNER_TEMP/semgrep-venv"
-          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r "$RUNNER_TEMP/semgrep-tools/requirements.txt"
+          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r "$RUNNER_TEMP/semgrep-tools/requirements.txt" --no-deps
           echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
 
       - name: Run Semgrep
