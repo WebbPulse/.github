@@ -6,14 +6,22 @@ commits `main` lacks, newest first, and promotes the newest one that is last kno
 product's staging workspace on it did not fail. Commits newer than that one are left
 behind with the reason each one is not good yet, and roll into a later night. When no
 unreleased commit is good, or the open release already pins the chosen commit, nothing
-happens. The workflow runs at 04:07 and 05:37 Pacific, so the second run merges what the
-first opened and a delayed or dropped schedule still releases; a repository whose
-release branch is dated today, open or merged, is left alone, so the second run never
-supersedes or repeats the first. A due release is written as a JSON matrix to
-`GITHUB_OUTPUT` for
-auto-release.yml, which hands it to release-branch.yml, with a pull request body that
-lists the promoted commit, the pull requests and tickets it carries and the commits left
-behind.
+happens. Two runs a day do the work: the first pass opens the releases and the second,
+at least 90 minutes later, merges what the first opened once CI is green. A repository
+whose release branch is dated today (UTC), open or merged, is left alone, so the second
+pass never supersedes or repeats the first. A due release is written as a JSON matrix to
+`GITHUB_OUTPUT` for auto-release.yml, which hands it to release-branch.yml, with a pull
+request body that lists the promoted commit, the pull requests and tickets it carries and
+the commits left behind.
+
+The gate (`--stage gate`) picks those two runs. GitHub starts scheduled runs hours late,
+so auto-release.yml schedules a run every 20 minutes from 19:07 to 03:47 Pacific and lets
+the gate choose: the first pass is the earliest scheduled run created at or after 04:00
+Pacific, and the second pass is the earliest created at least 90 minutes after it. Every
+other scheduled run stops at the gate and succeeds with its jobs skipped. The choice
+depends only on the runs' creation times and ids, so every run of a day agrees on it. A
+dispatch always goes. The gate reads with the workflow's `GITHUB_TOKEN` and `actions:
+read`; when it cannot read the runs, the run warns and stops.
 
 Every repository in the config is judged by every stage; there is no hand-set freeze.
 A config entry that still sets `frozen` is refused.
@@ -55,9 +63,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
+from zoneinfo import ZoneInfo
 
 API_URL = "https://api.github.com"
 STAGING_BRANCH = "staging"
@@ -86,6 +95,10 @@ HTTP_TOO_MANY_REQUESTS = 429
 WORKFLOWS_PREFIX = ".github/workflows/"
 COMPARE_FILE_LIMIT = 300
 MERGE_PARENTS = 2
+WORKFLOW_FILE = "auto-release.yml"
+PACIFIC = ZoneInfo("America/Los_Angeles")
+FIRST_PASS_FROM = time(4, 0)
+SECOND_PASS_GAP = timedelta(minutes=90)
 
 Outcome = Literal[
     "due",
@@ -98,7 +111,8 @@ Outcome = Literal[
 MergeOutcome = Literal["no-release", "merged", "would-merge", "held", "error"]
 Mode = Literal["dry-run", "live"]
 AutoMerge = Literal["off", "dry-run", "live"]
-Stage = Literal["prepare", "plan", "merge"]
+Stage = Literal["gate", "prepare", "plan", "merge"]
+GateRole = Literal["dispatch", "first-pass", "second-pass", "skipped"]
 StatusState = Literal["pending", "success", "error"]
 
 JsonValue = object
@@ -544,6 +558,23 @@ class MergeReport:
     detail: str
     number: int | None = None
     gates: tuple[Gate, ...] = field(default_factory=tuple)
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    """Whether one run of the workflow does the night's work.
+
+    Attributes:
+        go: Whether the run goes on past the gate.
+        role: Which pass the run is, or that it is skipped.
+        detail: One sentence for the step summary.
+        failed: True when the gate could not read the runs and skipped for that reason.
+    """
+
+    go: bool
+    role: GateRole
+    detail: str
+    failed: bool = False
 
 
 def load_targets(path: Path) -> list[Target]:
@@ -1012,9 +1043,10 @@ def released_today(
 ) -> int | None:
     """Find a release pull request cut today, open or merged, so a rerun does not cut another.
 
-    The workflow runs twice each morning in case GitHub delays or drops a scheduled run.
-    Release branches are named `release/<UTC date>-<short sha>`, so a branch dated today means
-    an earlier run already released this repository today.
+    The gate lets two scheduled runs a day through, the second at least 90 minutes after the
+    first, and a dispatch can run at any time. Release branches are named
+    `release/<UTC date>-<short sha>`, so a branch dated today means an earlier run already
+    released this repository today.
 
     Args:
         api: The GitHub client.
@@ -1993,6 +2025,202 @@ def _append(path: str | None, text: str) -> None:
             handle.write(text)
 
 
+def first_pass_start(created: datetime) -> datetime:
+    """Return 04:00 Pacific on the Pacific date a run was created.
+
+    Args:
+        created: When the run was created, aware.
+
+    Returns:
+        The moment the first pass opens that day, in Pacific time.
+    """
+    day: date = created.astimezone(PACIFIC).date()
+    return datetime.combine(day, FIRST_PASS_FROM, tzinfo=PACIFIC)
+
+
+def _created_at(run: dict[str, object]) -> datetime | None:
+    """Read a workflow run's creation time.
+
+    Args:
+        run: A workflow run as the API returns it.
+
+    Returns:
+        The aware creation time, or None when it is absent or unreadable.
+    """
+    value = run.get("created_at")
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _pacific_clock(moment: datetime) -> str:
+    """Format a moment as a Pacific wall clock time.
+
+    Args:
+        moment: The moment, aware.
+
+    Returns:
+        The time as HH:MM.
+    """
+    return moment.astimezone(PACIFIC).strftime("%H:%M")
+
+
+def _minutes(delta: timedelta) -> int:
+    """Count the whole minutes in a duration.
+
+    Args:
+        delta: The duration.
+
+    Returns:
+        The minutes, rounded down.
+    """
+    return int(delta.total_seconds() // 60)
+
+
+def gate_decision(
+    event: str, run_id: int, created: datetime, runs: list[dict[str, object]]
+) -> GateVerdict:
+    """Decide whether this run is the day's first pass, its second pass, or neither.
+
+    The schedule fires every 20 minutes overnight because GitHub starts scheduled runs
+    hours late, by a delay that varies by day. The first pass, run A, is the earliest
+    scheduled run created at or after 04:00 Pacific on the Pacific date this run was
+    created. The second pass, run B, is the earliest one created at least 90 minutes after
+    A, so it merges the releases A opened once their CI is green. Runs are ordered by
+    creation time, then by id, so every run of the day agrees on A and B. A run cancelled
+    while it waited in the concurrency group never ran its gate and is passed over. A
+    dispatch always goes.
+
+    Args:
+        event: The triggering event name.
+        run_id: This run's id.
+        created: When this run was created, aware.
+        runs: The workflow's scheduled runs, as the API lists them, any status.
+
+    Returns:
+        The verdict, with a summary line naming the run's role and how late it started.
+    """
+    if event == "workflow_dispatch":
+        return GateVerdict(go=True, role="dispatch", detail="Dispatched: a dispatch always runs.")
+    start = first_pass_start(created)
+    if created < start:
+        return GateVerdict(
+            go=False,
+            role="skipped",
+            detail=(
+                f"Skipped: created at {_pacific_clock(created)} Pacific, before the first pass"
+                " opens at 04:00."
+            ),
+        )
+    candidates: dict[int, datetime] = {run_id: created}
+    for run in runs:
+        number = run.get("id")
+        moment = _created_at(run)
+        if (
+            not isinstance(number, int)
+            or number == run_id
+            or moment is None
+            or moment < start
+            or run.get("conclusion") == "cancelled"
+        ):
+            continue
+        candidates[number] = moment
+    ordered = sorted(candidates.items(), key=lambda item: (item[1], item[0]))
+    first_id, first_at = ordered[0]
+    if first_id == run_id:
+        return GateVerdict(
+            go=True,
+            role="first-pass",
+            detail=f"First pass: started {_minutes(created - start)} minutes after 04:00 Pacific.",
+        )
+    due = first_at + SECOND_PASS_GAP
+    if created < due:
+        return GateVerdict(
+            go=False,
+            role="skipped",
+            detail=(
+                f"Skipped: run {first_id} took the first pass, and the second pass opens at"
+                f" {_pacific_clock(due)} Pacific."
+            ),
+        )
+    second_id = next(number for number, moment in ordered if moment >= due)
+    if second_id == run_id:
+        return GateVerdict(
+            go=True,
+            role="second-pass",
+            detail=(
+                f"Second pass: started {_minutes(created - due)} minutes after"
+                f" {_pacific_clock(due)} Pacific, 90 minutes after first pass run {first_id}."
+            ),
+        )
+    return GateVerdict(
+        go=False,
+        role="skipped",
+        detail=f"Skipped: runs {first_id} and {second_id} took today's two passes.",
+    )
+
+
+def _run_created(api: GitHub, repository: str, run_id: int) -> datetime:
+    """Read when one workflow run was created.
+
+    Args:
+        api: The GitHub client, with actions read.
+        repository: The repository as owner/name.
+        run_id: The run's id.
+
+    Returns:
+        The aware creation time.
+
+    Raises:
+        ApiError: When the run cannot be read or has no readable creation time.
+    """
+    created = _created_at(_as_dict(api.get(f"repos/{repository}/actions/runs/{run_id}"), "run"))
+    if created is None:
+        message = f"run {run_id} has no readable created_at"
+        raise ApiError(message, status=200, rate_limited=False)
+    return created
+
+
+def gate(api: GitHub, repository: str, event: str, run_id: int) -> GateVerdict:
+    """Read this run and the day's scheduled runs, and decide whether this run goes.
+
+    Args:
+        api: The GitHub client, with actions read.
+        repository: This repository as owner/name.
+        event: The triggering event name.
+        run_id: This run's id.
+
+    Returns:
+        The verdict. A failed read skips the run and marks the verdict failed, since the
+        day's other runs still pass the gate.
+    """
+    if event == "workflow_dispatch":
+        return gate_decision(event, run_id, datetime.now(UTC), [])
+    try:
+        created = _run_created(api, repository, run_id)
+        start = first_pass_start(created)
+        if created < start:
+            return gate_decision(event, run_id, created, [])
+        since = start.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        listed = _as_dict(
+            api.get(
+                f"repos/{repository}/actions/workflows/{WORKFLOW_FILE}/runs?event=schedule"
+                f"&created={urllib.parse.quote('>=' + since, safe='')}&per_page=100"
+            ),
+            "workflow runs",
+        )
+        runs = _as_list(listed.get("workflow_runs"), "workflow runs")
+    except ApiError as error:
+        return GateVerdict(
+            go=False, role="skipped", detail=f"Skipped: the gate failed. {error}.", failed=True
+        )
+    return gate_decision(event, run_id, created, runs)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse the command line.
 
@@ -2008,7 +2236,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             " needs no AWS profile. Every call is made as the owner of the token in GH_TOKEN."
         )
     )
-    parser.add_argument("--stage", choices=["prepare", "plan", "merge"], default="plan")
+    parser.add_argument("--stage", choices=["gate", "prepare", "plan", "merge"], default="plan")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("repos.json"))
     parser.add_argument("--only", default="", help="Comma separated repositories; empty is all.")
     parser.add_argument("--event", default="schedule")
@@ -2016,9 +2244,31 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--has-client-id", default="false")
     parser.add_argument("--search-depth", type=int, default=30)
     parser.add_argument("--now", default="", help="ISO 8601 time to judge at; empty is now.")
-    parser.add_argument("--repository", default="", help="The repository the merge stage judges.")
+    parser.add_argument(
+        "--repository", default="", help="The repository the merge stage judges, or this one."
+    )
+    parser.add_argument("--run-id", type=int, default=0, help="This run's id, for the gate.")
     parser.add_argument("--mode", choices=["dry-run", "live"], default="dry-run")
     return parser.parse_args(argv)
+
+
+def _gate(args: argparse.Namespace, api: GitHub | None) -> int:
+    """Decide whether this run goes, and write `go` and a one-line summary.
+
+    Args:
+        args: The parsed arguments.
+        api: The GitHub client; None builds one from GH_TOKEN.
+
+    Returns:
+        0 always: a run that should not go is skipped, not failed.
+    """
+    client = api or RestClient(os.environ.get("GH_TOKEN", ""))
+    verdict = gate(client, args.repository, args.event, args.run_id)
+    level = "::warning::" if verdict.failed else ""
+    sys.stdout.write(f"{level}{verdict.detail}\n")
+    _append(os.environ.get("GITHUB_OUTPUT"), f"go={'true' if verdict.go else 'false'}\n")
+    _append(os.environ.get("GITHUB_STEP_SUMMARY"), f"{verdict.detail}\n")
+    return 0
 
 
 def _prepare(args: argparse.Namespace) -> int:
@@ -2149,6 +2399,8 @@ def run(
     """
     args = parse_args(argv)
     stage = cast("Stage", args.stage)
+    if stage == "gate":
+        return _gate(args, api)
     if stage == "prepare":
         return _prepare(args)
     if stage == "merge":

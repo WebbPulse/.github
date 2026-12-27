@@ -5042,17 +5042,38 @@ remembers to cut a release. Since 3.79.0 (PLAT-505) it also merges the open rele
 every product that opts in, once every gate is green. It is not a reusable workflow: it
 runs here, in WebbPulse/.github, and needs nothing from the products.
 
-The schedule is `7 4 * * *` and `37 5 * * *` in `America/Los_Angeles`, through the
-schedule's `timezone` key, so it runs at 04:07 and 05:37 Pacific all year: 12:07 and 13:37
-UTC in winter, 11:07 and 12:37 in summer. `merge` runs before `plan`, so a release the
-first run opens is merged by the second once its gates are green, and production gets it
-in the early morning. Both minutes are off the hour, where GitHub drops fewer scheduled
-runs. Since PLAT-747; it was `23 10 * * *` and `23 16 * * *` UTC.
+Two runs a day do the work, a first pass and a second pass at least 90 minutes later.
+`merge` runs before `plan`, so a release the first pass opens is merged by the second once
+its gates are green, and production gets it in the morning.
+
+GitHub starts scheduled runs hours late, by a delay that varies from day to day, so since
+PLAT-747 the schedule is spread over the night and a `gate` job picks the two runs that
+work. The schedule is `7,27,47 19-23 * * *` and `7,27,47 0-3 * * *` in
+`America/Los_Angeles`, through the schedule's `timezone` key: a run every 20 minutes from
+19:07 to 03:47 Pacific, off the hour, where GitHub drops fewer scheduled runs. The gate
+reads this workflow's scheduled runs with the default token and `actions: read`:
+
+- The **first pass** is the earliest scheduled run created at or after 04:00 Pacific on
+  the Pacific date the run was created.
+- The **second pass** is the earliest scheduled run created at least 90 minutes after the
+  first pass.
+- Every other scheduled run, before 04:00 or after both passes, stops at the gate: its
+  later jobs are skipped and the run succeeds. A run cancelled while it queued in the
+  `auto-release` concurrency group is passed over.
+- A dispatch always goes.
+
+Runs are ordered by creation time, then by run id, so every run of a day agrees on the
+same two. Each gate writes one line to its step summary: its role, and how many minutes
+after 04:00 (first pass) or after the first pass plus 90 minutes (second pass) it started,
+so the run list measures GitHub's delay. When the gate cannot read the runs it warns and
+stops that run. It was `7 4 * * *` and `37 5 * * *` Pacific, which started 4.9 to 9.0
+hours late; before that, `23 10 * * *` and `23 16 * * *` UTC.
 
 ### Jobs
 
 | Job | What it does |
 | --- | --- |
+| `gate` | Decides whether this run is the day's first or second pass, or a dispatch, and outputs `go`. Every later job is skipped when it is `false`. Since PLAT-747. |
 | `prepare` | Resolves the mode and lists the repositories whose `repos.json` entry sets `auto_merge`, each with its own mode: `live` only when the run is live and the entry is `true`. No API call. |
 | `merge` | One job per opted-in repository, one at a time: judges its open `release/*` pull request and merges it when every gate holds. Since 3.79.0 (PLAT-505). |
 | `plan` | Judges every repository and picks the commit to promote. Runs after `merge` even when a merge job failed, so a merged release is not cut again. |

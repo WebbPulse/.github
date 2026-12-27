@@ -1615,6 +1615,301 @@ def test_a_failed_gh_merge_raises(monkeypatch: pytest.MonkeyPatch) -> None:
         planner.GhMerger().merge(REPO, 50, NEW)
 
 
+GATE_REPO = "WebbPulse/.github"
+GATE_TIMEOUT_MINUTES = 5
+GATE_RUNS_PATH = (
+    f"repos/{GATE_REPO}/actions/workflows/auto-release.yml/runs?event=schedule"
+    "&created=%3E%3D2026-12-26T12%3A00%3A00Z&per_page=100"
+)
+
+
+def utc(text: str) -> datetime:
+    """Parse a UTC time written as YYYY-MM-DDTHH:MM:SS.
+
+    Args:
+        text: The time, without a zone.
+
+    Returns:
+        The aware time in UTC.
+    """
+    return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+
+def scheduled_run(run_id: int, created: str, conclusion: str | None = None) -> dict[str, object]:
+    """Build a scheduled workflow run as the runs API lists it.
+
+    Args:
+        run_id: The run's id.
+        created: Its UTC creation time, YYYY-MM-DDTHH:MM:SS.
+        conclusion: Its conclusion, None while queued or running.
+
+    Returns:
+        The run.
+    """
+    status = "queued" if conclusion is None else "completed"
+    return {
+        "id": run_id,
+        "event": "schedule",
+        "created_at": f"{created}Z",
+        "status": status,
+        "conclusion": conclusion,
+    }
+
+
+def gate_verdict(run_id: int, created: str, *others: dict[str, object]) -> Any:  # noqa: ANN401
+    """Run the gate decision for a scheduled run, listing it alongside the others.
+
+    Args:
+        run_id: This run's id.
+        created: Its UTC creation time, YYYY-MM-DDTHH:MM:SS.
+        *others: The day's other scheduled runs.
+
+    Returns:
+        The verdict.
+    """
+    runs = [*others, scheduled_run(run_id, created)]
+    return planner.gate_decision("schedule", run_id, utc(created), runs)
+
+
+def test_the_first_run_after_4am_pacific_is_the_first_pass() -> None:
+    """The earliest scheduled run created at or after 04:00 Pacific opens the releases."""
+    verdict = gate_verdict(10, "2026-12-26T12:05:00", scheduled_run(11, "2026-12-26T12:25:00"))
+
+    assert verdict.go is True
+    assert verdict.role == "first-pass"
+    assert verdict.detail == "First pass: started 5 minutes after 04:00 Pacific."
+
+
+def test_a_run_after_the_first_pass_already_went_is_skipped() -> None:
+    """Once an earlier run took the first pass, a run inside the next 90 minutes stops."""
+    earlier = scheduled_run(9, "2026-12-26T12:01:00", "success")
+
+    verdict = gate_verdict(10, "2026-12-26T12:05:00", earlier)
+
+    assert verdict.go is False
+    assert verdict.role == "skipped"
+    assert "run 9 took the first pass" in verdict.detail
+    assert "05:31 Pacific" in verdict.detail
+
+
+def test_a_run_created_before_4am_pacific_is_skipped() -> None:
+    """A run from the overnight schedule that starts before 04:00 Pacific does nothing."""
+    verdict = gate_verdict(10, "2026-12-26T11:59:59")
+
+    assert verdict.go is False
+    assert verdict.role == "skipped"
+    assert "03:59 Pacific, before the first pass" in verdict.detail
+
+
+def test_the_second_pass_is_the_first_run_90_minutes_after_the_first() -> None:
+    """A run created exactly 90 minutes after the first pass merges what it opened."""
+    first = scheduled_run(9, "2026-12-26T12:01:00", "success")
+
+    verdict = gate_verdict(10, "2026-12-26T13:31:00", first)
+
+    assert verdict.go is True
+    assert verdict.role == "second-pass"
+    assert verdict.detail == (
+        "Second pass: started 0 minutes after 05:31 Pacific, 90 minutes after first pass run 9."
+    )
+
+
+def test_a_run_just_short_of_90_minutes_after_the_first_pass_is_skipped() -> None:
+    """One second short of the 90 minute gap is still too early for the second pass."""
+    first = scheduled_run(9, "2026-12-26T12:01:00", "success")
+
+    verdict = gate_verdict(10, "2026-12-26T13:30:59", first)
+
+    assert verdict.go is False
+    assert "run 9 took the first pass" in verdict.detail
+
+
+def test_a_run_after_both_passes_is_skipped() -> None:
+    """Every run after the second pass stops, naming both passes."""
+    first = scheduled_run(9, "2026-12-26T12:01:00", "success")
+    second = scheduled_run(12, "2026-12-26T13:40:00", "success")
+
+    verdict = gate_verdict(13, "2026-12-26T14:00:00", first, second)
+
+    assert verdict.go is False
+    assert verdict.detail == "Skipped: runs 9 and 12 took today's two passes."
+
+
+def test_a_very_late_first_pass_still_waits_90_minutes_for_the_second() -> None:
+    """When the first pass starts at 13:00 Pacific, a run 80 minutes later is not the second."""
+    first = scheduled_run(20, "2026-12-26T21:00:00", "success")
+    early = scheduled_run(21, "2026-12-26T22:20:00", "success")
+
+    assert gate_verdict(20, "2026-12-26T21:00:00").detail == (
+        "First pass: started 540 minutes after 04:00 Pacific."
+    )
+    assert gate_verdict(21, "2026-12-26T22:20:00", first).go is False
+    verdict = gate_verdict(22, "2026-12-26T22:40:00", first, early)
+    assert verdict.go is True
+    assert verdict.role == "second-pass"
+    assert "started 10 minutes after 14:30 Pacific" in verdict.detail
+
+
+def test_a_tie_on_creation_time_goes_to_the_lower_run_id() -> None:
+    """Two runs created in the same second agree that the lower id is the first pass."""
+    lower = scheduled_run(30, "2026-12-26T12:07:00")
+    higher = scheduled_run(31, "2026-12-26T12:07:00")
+
+    assert gate_verdict(30, "2026-12-26T12:07:00", higher).go is True
+    assert gate_verdict(31, "2026-12-26T12:07:00", lower).go is False
+
+
+def test_a_run_cancelled_while_queued_is_passed_over() -> None:
+    """A run the concurrency group cancelled before its gate ran does not take a pass."""
+    cancelled = scheduled_run(9, "2026-12-26T12:01:00", "cancelled")
+
+    verdict = gate_verdict(10, "2026-12-26T12:05:00", cancelled)
+
+    assert verdict.role == "first-pass"
+
+
+def test_runs_from_before_4am_in_the_list_do_not_count() -> None:
+    """A listed run created before 04:00 Pacific cannot be the first pass."""
+    overnight = scheduled_run(9, "2026-12-26T11:47:00", "success")
+
+    assert gate_verdict(10, "2026-12-26T12:07:00", overnight).role == "first-pass"
+
+
+@pytest.mark.parametrize(
+    ("created", "go", "detail"),
+    [
+        ("2027-03-14T10:59:00", False, "03:59 Pacific, before the first pass"),
+        ("2027-03-14T11:00:00", True, "started 0 minutes after 04:00 Pacific"),
+        ("2027-11-07T11:30:00", False, "03:30 Pacific, before the first pass"),
+        ("2027-11-07T12:00:00", True, "started 0 minutes after 04:00 Pacific"),
+        ("2027-11-06T11:00:00", True, "started 0 minutes after 04:00 Pacific"),
+    ],
+)
+def test_4am_is_pacific_wall_clock_time_across_daylight_saving(
+    created: str, *, go: bool, detail: str
+) -> None:
+    """04:00 is 11:00 UTC from the March change and 12:00 UTC from the November one."""
+    verdict = gate_verdict(10, created)
+
+    assert verdict.go is go
+    assert detail in verdict.detail
+
+
+def test_the_second_pass_gap_is_elapsed_time_across_the_november_change() -> None:
+    """On 2027-11-07 the second pass is 90 real minutes after the first, in UTC."""
+    first = scheduled_run(9, "2027-11-07T12:00:00", "success")
+
+    assert gate_verdict(10, "2027-11-07T13:29:00", first).go is False
+    assert gate_verdict(11, "2027-11-07T13:30:00", first).role == "second-pass"
+
+
+def test_a_dispatch_always_goes_without_reading_the_runs() -> None:
+    """A dispatched run passes the gate and makes no API call."""
+    api = FakeGitHub({})
+
+    verdict = planner.gate(api, GATE_REPO, "workflow_dispatch", 10)
+
+    assert verdict.go is True
+    assert verdict.role == "dispatch"
+    assert api.calls == []
+    assert planner.gate_decision("workflow_dispatch", 10, utc("2026-12-26T03:00:00"), []).go
+
+
+def test_the_gate_reads_this_run_and_the_days_scheduled_runs() -> None:
+    """The gate lists scheduled runs created from 04:00 Pacific on this run's date."""
+    api = FakeGitHub(
+        {
+            f"repos/{GATE_REPO}/actions/runs/10": scheduled_run(10, "2026-12-26T12:05:00"),
+            GATE_RUNS_PATH: {
+                "total_count": 2,
+                "workflow_runs": [
+                    scheduled_run(11, "2026-12-26T12:25:00"),
+                    scheduled_run(10, "2026-12-26T12:05:00"),
+                ],
+            },
+        }
+    )
+
+    verdict = planner.gate(api, GATE_REPO, "schedule", 10)
+
+    assert verdict.role == "first-pass"
+    assert api.calls == [f"repos/{GATE_REPO}/actions/runs/10", GATE_RUNS_PATH]
+
+
+def test_a_run_before_4am_skips_without_listing_the_runs() -> None:
+    """A run created before 04:00 Pacific needs only its own creation time."""
+    api = FakeGitHub(
+        {f"repos/{GATE_REPO}/actions/runs/10": scheduled_run(10, "2026-12-26T09:00:00")}
+    )
+
+    verdict = planner.gate(api, GATE_REPO, "schedule", 10)
+
+    assert verdict.go is False
+    assert api.calls == [f"repos/{GATE_REPO}/actions/runs/10"]
+
+
+@pytest.mark.parametrize("broken", ["run", "list", "created_at"])
+def test_an_api_error_stops_the_run_with_a_warning(
+    broken: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failed read writes go=false and a warning, and the job still succeeds."""
+    run_path = f"repos/{GATE_REPO}/actions/runs/10"
+    current: dict[str, object] = scheduled_run(10, "2026-12-26T12:05:00")
+    if broken == "created_at":
+        current = {"id": 10}
+    bodies: dict[str, object] = {run_path: current}
+    failure = planner.ApiError("GET runs returned HTTP 502", status=502, rate_limited=False)
+    failures: dict[str, Exception] = {}
+    if broken == "run":
+        failures[run_path] = failure
+    if broken == "list":
+        failures[GATE_RUNS_PATH] = failure
+    output = tmp_path / "output"
+    step_summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
+
+    code = planner.run(
+        ["--stage", "gate", "--event", "schedule", "--repository", GATE_REPO, "--run-id", "10"],
+        FakeGitHub(bodies, failures),
+    )
+
+    assert code == 0
+    assert outputs(output)["go"] == "false"
+    assert capsys.readouterr().out.startswith("::warning::Skipped: the gate failed.")
+    assert step_summary.read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_the_gate_stage_writes_go_and_a_one_line_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first pass writes go=true and names how late it started."""
+    api = FakeGitHub(
+        {
+            f"repos/{GATE_REPO}/actions/runs/10": scheduled_run(10, "2026-12-26T12:05:00"),
+            GATE_RUNS_PATH: {"workflow_runs": [scheduled_run(10, "2026-12-26T12:05:00")]},
+        }
+    )
+    output = tmp_path / "output"
+    step_summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
+
+    code = planner.run(
+        ["--stage", "gate", "--event", "schedule", "--repository", GATE_REPO, "--run-id", "10"],
+        api,
+    )
+
+    assert code == 0
+    assert outputs(output)["go"] == "true"
+    assert step_summary.read_text(encoding="utf-8") == (
+        "First pass: started 5 minutes after 04:00 Pacific.\n"
+    )
+
+
 def workflow() -> dict[Any, Any]:
     """Parse auto-release.yml.
 
@@ -1626,16 +1921,43 @@ def workflow() -> dict[Any, Any]:
     return document
 
 
-def test_the_workflow_runs_at_4am_pacific_and_dispatches_as_a_dry_run_by_default() -> None:
-    """A schedule opens releases at 04:07 Pacific and merges them at 05:37; a dispatch lists."""
+def test_the_workflow_fires_every_20_minutes_overnight_and_dispatches_as_a_dry_run() -> None:
+    """The schedule fires from 19:07 to 03:47 Pacific, off the hour; a dispatch lists."""
     triggers = workflow()[True]
     schedule = triggers["schedule"]
     assert schedule == [
-        {"cron": "7 4 * * *", "timezone": "America/Los_Angeles"},
-        {"cron": "37 5 * * *", "timezone": "America/Los_Angeles"},
+        {"cron": "7,27,47 19-23 * * *", "timezone": "America/Los_Angeles"},
+        {"cron": "7,27,47 0-3 * * *", "timezone": "America/Los_Angeles"},
     ]
-    assert all(entry["cron"].split()[0] != "0" for entry in schedule)
+    assert all("0" not in entry["cron"].split()[0].split(",") for entry in schedule)
     assert triggers["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
+
+
+def test_the_gate_runs_first_and_a_no_go_skips_every_later_job() -> None:
+    """Only the gate's pick reaches prepare, and every later job then skips without failing."""
+    document = workflow()
+    jobs = document["jobs"]
+    assert next(iter(jobs)) == "gate"
+    gate_job = jobs["gate"]
+    assert gate_job["permissions"] == {"actions": "read", "contents": "read"}
+    assert gate_job["timeout-minutes"] == GATE_TIMEOUT_MINUTES
+    assert gate_job["outputs"] == {"go": "${{ steps.gate.outputs.go }}"}
+    step = gate_job["steps"][-1]
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "EVENT": "${{ github.event_name }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "RUN_ID": "${{ github.run_id }}",
+    }
+    assert "--stage gate" in step["run"]
+    assert "GH_TOKEN" not in step["run"]
+    assert jobs["prepare"]["needs"] == "gate"
+    assert jobs["prepare"]["if"] == "${{ needs.gate.outputs.go == 'true' }}"
+    assert "if" in jobs["merge"]
+    assert "always()" not in jobs["merge"]["if"]
+    assert "needs.prepare.result == 'success'" in jobs["plan"]["if"]
+    assert "needs.plan.outputs.mode == 'live'" in jobs["release"]["if"]
+    assert document["concurrency"] == {"group": "auto-release", "cancel-in-progress": False}
 
 
 def test_every_job_is_read_only_bounded_and_pinned() -> None:
