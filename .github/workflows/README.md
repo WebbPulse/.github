@@ -5522,6 +5522,33 @@ Each product gets a line in the job summary and an annotation:
 The workflow reads with its own read-only `GITHUB_TOKEN` and holds no secret; the job
 summary and the annotations are the whole report.
 
+---
+
+## `sdk-release-tags.yml`
+
+Creates Flagvane's SDK release tags, `v-py-<version>` and `v-ts-<version>`, which start
+Flagvane's SDK publish workflows. It runs here and not in Flagvane, so Flagvane holds no
+Release App key: the key stays in this repository's main-only `release-tag` Environment.
+It is not a reusable workflow and takes no inputs; the repository, the manifests and the
+tag prefixes are fixed in `tools/sdk-release-tags/sdk_release_tags.py`.
+
+It runs on a schedule at 17, 37 and 57 minutes past each hour, and on dispatch from
+`main`. The `plan` job reads with `GITHUB_TOKEN` and stops when every SDK version on
+Flagvane `main` is tagged. The `tag` job mints a Release App token scoped to Flagvane with
+`contents: write` only, recomputes every check itself, and creates each missing tag with
+one `POST git/refs` at `main`'s head. A tag is created only when:
+
+- the commit is the head of Flagvane `main`, read again before each create;
+- it is the merge commit of a merged `staging` to `main` pull request from Flagvane, whose
+  head is the commit's second parent;
+- `all-checks-passed` from GitHub Actions succeeded on that pull request's head;
+- the manifest version is a strict `MAJOR.MINOR.PATCH`;
+- no ref of that name exists. It never moves or deletes a tag.
+
+Flagvane's `release-tags` ruleset must let the Release App create `v*` tags, and the App
+must be installed on Flagvane. Until both are true the `tag` job fails at the mint or the
+create, and nothing is tagged.
+
 ## Merging: auto-merge on green
 
 Every repository in the organisation has `allow_auto_merge` turned on, and none turns on
