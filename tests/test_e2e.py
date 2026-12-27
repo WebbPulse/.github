@@ -1278,7 +1278,13 @@ def test_template_runs_on_every_push_to_staging_and_main() -> None:
     assert isinstance(inputs, dict)
     listed = [name.strip() for name in str(inputs["deploy-workflows"]).split(",")]
     assert listed == workflow_run["workflows"]
-    assert str(caller["uses"]).endswith("/e2e.yml@v3")
+    pin = re.search(
+        r"uses: WebbPulse/\.github/\.github/workflows/e2e\.yml@([0-9a-f]{40}) # v3\.\d+\.\d+$",
+        TEMPLATE.read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    assert pin is not None
+    assert str(caller["uses"]).endswith(f"/e2e.yml@{pin.group(1)}")
 
 
 def test_template_cancels_superseded_runs_per_commit() -> None:

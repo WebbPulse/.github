@@ -255,6 +255,16 @@ on:
         type: number
         required: false
         default: 20
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose actions/affected-domains and actions/base-image-cache, and whose container-image.yml this workflow checks out and runs. Empty,
+          the default, uses the commit this workflow was called at (job.workflow_sha), so a
+          caller that pins uses: by SHA runs that same SHA one level down. Set it only to
+          override that commit. On WebbPulse/.github itself the commit under test is used
+          instead.
+        type: string
+        required: false
+        default: ""
       runs-on:
         description: "Runner label."
         type: string
@@ -497,6 +507,32 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        if: steps.values.outputs.enabled == 'true'
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the domain deploy actions
+        if: steps.values.outputs.enabled == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .lambda-domains-deploy-tooling
+          sparse-checkout: |
+            /actions/affected-domains/
+            /actions/base-image-cache/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       # The base is the head sha of the most recent successful run of this workflow on this
       # branch. That is a correct floor: a successful run means every domain was either
       # rebuilt at that sha or was not affected by it, so everything deployed is at least as
@@ -564,7 +600,7 @@ jobs:
       - name: Work out the affected domains
         id: affected
         if: steps.values.outputs.enabled == 'true'
-        uses: WebbPulse/.github/actions/affected-domains@v3
+        uses: ./.lambda-domains-deploy-tooling/actions/affected-domains
         with:
           working-directory: ${{ inputs.working-directory }}
           base: ${{ steps.base.outputs.base }}
@@ -655,7 +691,7 @@ jobs:
           && steps.affected.outputs.any == 'true'
           && inputs.warm-base-image
           && steps.matrix.outputs.leg-count != '1'
-        uses: WebbPulse/.github/actions/base-image-cache@v3
+        uses: ./.lambda-domains-deploy-tooling/actions/base-image-cache
         with:
           dockerfile: ${{ inputs.dockerfile }}
           platform: ${{ inputs.platform }}
@@ -714,7 +750,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: WebbPulse/.github/.github/workflows/container-image.yml@v3
+    uses: ./.github/workflows/container-image.yml
     with:
       environment: ${{ needs.resolve-env.outputs.name }}
       ecr-repository: ${{ matrix.leg.repository }}
@@ -732,6 +768,7 @@ jobs:
       image-tag-suffix: ${{ inputs.fresh-dependencies && format('deps-{0}', github.run_id) || '' }}
       skip-if-tag-exists: ${{ inputs.skip-if-tag-exists }}
       upload-manifest-artifact: true
+      tooling-ref: ${{ inputs.tooling-ref }}
       runs-on: ${{ inputs.runs-on }}
     secrets:
       role-to-assume: ${{ needs.resolve-env.outputs.role-arn }}
@@ -1333,7 +1370,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: WebbPulse/.github/.github/workflows/lambda-image-deploy.yml@v3
+    uses: ./.github/workflows/lambda-image-deploy.yml
     with:
       environment: ${{ needs.resolve-env.outputs.name }}
       aws-region: ${{ inputs.aws-region }}

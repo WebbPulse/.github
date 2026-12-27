@@ -27,7 +27,7 @@ jobs:
       actions: read
       id-token: write
       checks: write
-    uses: WebbPulse/.github/.github/workflows/e2e.yml@v3
+    uses: WebbPulse/.github/.github/workflows/e2e.yml@99294ae4226e3d5de8d091744a8dae16b119c094 # v3.169.0
     with:
       deploy-workflows: "Deploy Backend, Frontend Deploy"
       newest-commit-only: true

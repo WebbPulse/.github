@@ -1,4 +1,4 @@
 paths:
-  .github/workflows/{code-scanning,dependency-pins,e2e,e2e-local,lambda-api-deploy,promote,python-ci,python-lambda-zip,release-branch,release-freeze,spa-deploy,standards,terraform-lint,typescript-ci,workflow-lint}.yml:
+  .github/workflows/{base-image-cache,code-scanning,container-image,dependency-pins,e2e,e2e-local,lambda-api-deploy,lambda-domains-deploy,mutation,promote,python-ci,python-lambda-zip,release-branch,release-freeze,spa-deploy,standards,terraform-lint,typescript-ci,workflow-lint}.yml:
     ignore:
       - 'property "workflow_sha" is not defined in object type'

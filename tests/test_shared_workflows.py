@@ -1180,9 +1180,13 @@ def test_image_deploy_fails_on_an_unpublished_or_malformed_role(
 
 
 TOOLING_WORKFLOWS = (
+    "base-image-cache.yml",
+    "container-image.yml",
     "dependency-pins.yml",
     "e2e.yml",
     "lambda-api-deploy.yml",
+    "lambda-domains-deploy.yml",
+    "mutation.yml",
     "python-ci.yml",
     "python-lambda-zip.yml",
     "standards.yml",
