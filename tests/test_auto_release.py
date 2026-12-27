@@ -2275,9 +2275,11 @@ def slot_offset(slot: time) -> timedelta:
     return timedelta(hours=slot.hour, minutes=slot.minute)
 
 
-def test_an_on_time_scheduled_run_can_take_the_first_pass() -> None:
-    """Some slot falls at or after FIRST_PASS_FROM, so a run that starts on time can open."""
-    assert [slot for slot in scheduled_slots() if slot >= planner.FIRST_PASS_FROM]
+def test_every_on_time_scheduled_run_can_take_the_first_pass() -> None:
+    """No slot falls before FIRST_PASS_FROM, where the gate stops a run that starts on time."""
+    slots = scheduled_slots()
+    assert slots
+    assert [slot for slot in slots if slot < planner.FIRST_PASS_FROM] == []
 
 
 def test_on_time_scheduled_runs_can_take_a_second_pass_the_same_pacific_day() -> None:
