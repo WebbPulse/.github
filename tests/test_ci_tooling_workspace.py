@@ -19,6 +19,7 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 TOOLING_PATH = re.compile(r"^\.[a-z-]+-tooling$")
 SETUP_USES = re.compile(r"^\./(\.[a-z-]+-tooling)/actions/[a-z-]+-ci-setup$")
 CASES = {
+    "e2e-local.yml": {"e2e-local"},
     "typescript-ci.yml": {
         "typescript-ci",
         "playwright",

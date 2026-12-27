@@ -519,6 +519,7 @@ def test_artifact_names_follow_the_shard_artifacts() -> None:
     assert names["vitest-pattern"] == "vitest-blob-apps-web-shard-*"
     assert names["selection-artifact"] == "affected-tests-selection-apps-web"
     assert names["playwright-pattern"] == f"{names['playwright-prefix']}*"
+    assert names["e2e-local-report-artifact"] == "affected-e2e-local-report-apps-web"
 
 
 def test_blob_reports_give_the_files_and_failures(tmp_path: Path) -> None:
@@ -743,3 +744,351 @@ def test_this_repository_dogfoods_the_report_on_its_shard_fixture() -> None:
         assert (ROOT / key).exists() or key.endswith("/**"), key
         assert all((fixture / test).is_file() for test in tests), key
     assert (fixture / caller["e2e-smoke-tests"]).is_file()
+
+
+E2E_LOCAL = ROOT / ".github" / "workflows" / "e2e-local.yml"
+E2E_LOCAL_NEW_STEPS = (
+    "Resolve the tooling ref",
+    "Check out the affected test tooling",
+    "Move the affected test tooling out of the workspace",
+    "Name the affected test artifacts",
+    "Select the affected tests",
+    "Compare the selection with the full run",
+    "Upload the affected test report",
+)
+JUNIT = """<?xml version="1.0" encoding="utf-8"?>
+<testsuites><testsuite name="pytest" tests="6" failures="2" errors="1" skipped="0">
+{cases}
+</testsuite></testsuites>
+"""
+
+
+def e2e_local() -> dict[str, object]:
+    """Load e2e-local.yml.
+
+    Returns:
+        The parsed workflow.
+    """
+    document = yaml.safe_load(E2E_LOCAL.read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    return document
+
+
+def e2e_local_inputs() -> dict[str, dict[str, object]]:
+    """Return the workflow_call inputs of e2e-local.yml.
+
+    Returns:
+        The inputs by name.
+    """
+    document = e2e_local()
+    trigger = document.get("on", document.get(True))
+    assert isinstance(trigger, dict)
+    return trigger["workflow_call"]["inputs"]
+
+
+def e2e_local_job() -> dict[str, object]:
+    """Return e2e-local.yml's one job.
+
+    Returns:
+        The job.
+    """
+    found = e2e_local()["jobs"]
+    assert isinstance(found, dict)
+    assert list(found) == ["e2e-local"]
+    return found["e2e-local"]
+
+
+def e2e_local_step(name: str) -> dict[str, object]:
+    """Find one step of e2e-local.yml's job by name.
+
+    Args:
+        name: The step name.
+
+    Returns:
+        The step.
+    """
+    found = e2e_local_job()["steps"]
+    assert isinstance(found, list)
+    return next(entry for entry in found if entry.get("name") == name)
+
+
+def case(classname: str, name: str, result: str = "", file: str = "") -> str:
+    """Build one JUnit testcase element.
+
+    Args:
+        classname: The classname attribute.
+        name: The name attribute.
+        result: failure, error, skipped or empty for a pass.
+        file: The file attribute pytest's xunit1 family adds, or empty.
+
+    Returns:
+        The element.
+    """
+    attributes = f'classname="{classname}" name="{name}"' + (f' file="{file}"' if file else "")
+    body = f'<{result} message="boom">trace</{result}>' if result else ""
+    return f'<testcase {attributes} time="0.1">{body}</testcase>'
+
+
+def e2e_tree(root: Path, files: tuple[str, ...]) -> Path:
+    """Write empty Python test files under a working directory.
+
+    Args:
+        root: The working directory.
+        files: The files, relative to it.
+
+    Returns:
+        The working directory.
+    """
+    write(root, dict.fromkeys(files, ""))
+    return root
+
+
+def test_junit_cases_are_pinned_to_their_test_files(tmp_path: Path) -> None:
+    """xunit2 class names, collection errors and xunit1 file attributes each find their file."""
+    root = e2e_tree(
+        tmp_path / "backend",
+        ("e2e/test_home.py", "e2e/billing/test_pay.py", "e2e/test_broken.py", "e2e/conftest.py", "e2e/test_x.py"),
+    )
+    cases = "\n".join(
+        [
+            case("e2e.test_home", "test_loads"),
+            case("e2e.billing.test_pay.TestPay", "test_card[visa.debit]", "failure"),
+            case("", "e2e.test_broken", "error"),
+            case("ignored", "test_skip", "skipped", file="e2e/test_x.py"),
+        ]
+    )
+    found = affected_tests.junit_outcome({"e2e-results.xml": JUNIT.format(cases=cases).encode()}, root, "e2e")
+    assert found.files == {"e2e/test_home.py", "e2e/billing/test_pay.py", "e2e/test_broken.py", "e2e/test_x.py"}
+    assert found.failing == {"e2e/billing/test_pay.py", "e2e/test_broken.py"}
+    assert (found.unattributed, found.reports) == (0, 1)
+
+
+def test_junit_cases_resolve_from_a_rootdir_above_or_below(tmp_path: Path) -> None:
+    """A rootdir above the working directory prefixes the path; one below drops its head."""
+    root = e2e_tree(tmp_path / "backend", ("e2e/test_home.py", "e2e/test_pay.py"))
+    cases = "\n".join(
+        [case("backend.e2e.test_home", "test_loads", "failure"), case("test_pay.TestPay", "test_card", "failure")]
+    )
+    found = affected_tests.junit_outcome({"r.xml": JUNIT.format(cases=cases).encode()}, root, "e2e")
+    assert found.failing == {"e2e/test_home.py", "e2e/test_pay.py"}
+    assert found.unattributed == 0
+
+
+def test_unpinned_failures_and_unreadable_reports_are_unattributed(tmp_path: Path) -> None:
+    """A failure no single file holds, or a report that is not XML, leaves the verdict unsure."""
+    root = e2e_tree(tmp_path / "backend", ("e2e/a/test_same.py", "e2e/b/test_same.py"))
+    cases = "\n".join(
+        [case("test_same", "test_one", "failure"), case("elsewhere.test_z", "test_two", "error"), case("x", "y")]
+    )
+    found = affected_tests.junit_outcome(
+        {"r.xml": JUNIT.format(cases=cases).encode(), "s.xml": b"<testsuite"}, root, "e2e"
+    )
+    assert found.files == frozenset()
+    assert found.unattributed == 3
+    assert found.reports == 2
+
+
+def test_pytest_runner_widens_the_run_all_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A conftest.py change selects every pytest end to end test, but not for Playwright."""
+    repository = merge_repository(tmp_path, {"frontend/e2e/conftest.py": "x\n"})
+    mapping = '{"frontend/e2e/**": ["e2e/test_home.py"]}'
+    pytest_selection = run_select(tmp_path, monkeypatch, repository, unit="false", e2e_map=mapping, e2e_runner="pytest")
+    assert pytest_selection["unit"]["status"] == "off"
+    assert pytest_selection["e2e"]["status"] == "all"
+    assert "**/conftest.py" in pytest_selection["e2e"]["reason"]
+    playwright_selection = run_select(tmp_path, monkeypatch, repository, unit="false", e2e_map=mapping)
+    assert playwright_selection["e2e"] == {
+        "status": "selected",
+        "reason": "1 changed file(s) mapped",
+        "tests": ["e2e/test_home.py"],
+    }
+
+
+def test_select_without_vitest_output_leaves_unit_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--vitest-output is optional, and a unit selection without it says why it has none."""
+    repository = merge_repository(tmp_path, {"frontend/src/a.ts": "changed\n"})
+    monkeypatch.chdir(repository / "frontend")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    output = tmp_path / "out" / "selection.json"
+    arguments = ["select", "--event-name", "pull_request", "--working-directory", "frontend", "--unit", "true"]
+    assert affected_tests.main([*arguments, "--output", str(output)]) == 0
+    document = affected_tests.read_selection(output)
+    assert document is not None
+    assert document["unit"]["status"] == "unavailable"
+    assert "--vitest-output" in document["unit"]["reason"]
+
+
+def run_pytest_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e2e: affected_tests.SuiteDocument, cases: str
+) -> tuple[dict[str, object], str, str]:
+    """Run pytest-report on a selection and a JUnit report.
+
+    Args:
+        tmp_path: A scratch directory.
+        monkeypatch: The pytest monkeypatch fixture.
+        e2e: The end to end selection.
+        cases: The testcase elements of the JUnit report.
+
+    Returns:
+        The report file, the job summary and the step outputs.
+    """
+    root = e2e_tree(tmp_path / "backend", ("e2e/test_home.py", "e2e/test_billing.py"))
+    (root / "e2e-results.xml").write_text(JUNIT.format(cases=cases), encoding="utf-8")
+    selection = {
+        "version": 1,
+        "event": "pull_request",
+        "base": "b" * 40,
+        "working_directory": "backend",
+        "changed": ["backend/app/home.py"],
+        "unit": suite("off"),
+        "e2e": e2e,
+    }
+    (tmp_path / "selection.json").write_text(json.dumps(selection), encoding="utf-8")
+    summary = tmp_path / "summary.md"
+    outputs = tmp_path / "outputs"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    status = affected_tests.main(
+        [
+            "pytest-report",
+            "--selection",
+            str(tmp_path / "selection.json"),
+            "--junit",
+            str(root / "e2e-results.xml"),
+            "--e2e-directory",
+            "e2e",
+            "--e2e-result",
+            "failure",
+            "--root",
+            str(root),
+            "--output",
+            str(tmp_path / "out" / "report.json"),
+        ]
+    )
+    assert status == 0
+    report = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    return report, summary.read_text(encoding="utf-8"), outputs.read_text(encoding="utf-8")
+
+
+def test_pytest_report_warns_on_a_miss_and_never_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failing test file outside the selection is a miss, a warning and still exit 0."""
+    cases = "\n".join([case("e2e.test_home", "test_loads"), case("e2e.test_billing", "test_pay", "failure")])
+    report, summary, outputs = run_pytest_report(tmp_path, monkeypatch, suite("selected", ["e2e/test_home.py"]), cases)
+    e2e = report["e2e"]
+    assert isinstance(e2e, dict)
+    assert (e2e["verdict"], e2e["missed"], e2e["selected"], e2e["total"]) == ("missed", ["e2e/test_billing.py"], 1, 2)
+    assert "### Affected local end to end test selection (report-only)" in summary
+    assert "MISSED a failure" in summary
+    assert "| Unit tests |" not in summary
+    assert "e2e-verdict=missed" in outputs
+    assert (
+        "::warning::The affected end to end test selection would have skipped failing files: e2e/test_billing.py"
+        in (capsys.readouterr().out)
+    )
+
+
+def test_pytest_report_catches_failures_inside_the_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every failure pinned to a selected glob is caught, with no warning."""
+    cases = "\n".join([case("e2e.test_home", "test_loads"), case("e2e.test_billing", "test_pay", "failure")])
+    report, summary, _ = run_pytest_report(tmp_path, monkeypatch, suite("selected", ["e2e/test_bill*.py"]), cases)
+    e2e = report["e2e"]
+    assert isinstance(e2e, dict)
+    assert e2e["verdict"] == "caught"
+    assert "caught every failure" in summary
+    assert "::warning::" not in capsys.readouterr().out
+
+
+def test_pytest_report_without_a_junit_report_cannot_tell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed suite that left no JUnit XML gives cannot tell rather than a false catch."""
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary.md"))
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    status = affected_tests.main(
+        [
+            "pytest-report",
+            "--selection",
+            str(tmp_path / "none.json"),
+            "--junit",
+            str(tmp_path / "none.xml"),
+            "--e2e-directory",
+            "e2e",
+            "--e2e-result",
+            "failure",
+            "--root",
+            str(tmp_path),
+            "--output",
+            str(tmp_path / "report.json"),
+        ]
+    )
+    assert status == 0
+    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+    assert report["e2e"]["verdict"] == "no-selection"
+    assert report["e2e"]["reports"] == 0
+    assert "no selection file" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def test_e2e_local_new_inputs_default_off() -> None:
+    """A caller that sets none of the new inputs runs e2e-local exactly as before."""
+    found = e2e_local_inputs()
+    assert found["affected-tests"]["default"] == "off"
+    for name in ("affected-tests-base", "affected-run-all-paths", "e2e-test-map", "e2e-smoke-tests", "tooling-ref"):
+        assert found[name]["default"] == "", name
+        assert found[name]["required"] is False, name
+    assert found["check-name"]["default"] == "e2e (local)"
+
+
+def test_e2e_local_keeps_its_job_suite_and_permissions() -> None:
+    """The job name, permissions, gating suite command and check-name do not move."""
+    job = e2e_local_job()
+    assert job["name"] == "e2e (local)"
+    assert job["permissions"] == {"contents": "read", "id-token": "write", "checks": "write"}
+    assert e2e_local()["permissions"] == {"contents": "read"}
+    suite_step = e2e_local_step("Run the suite")
+    assert suite_step["continue-on-error"] is True
+    assert "--junitxml=e2e-results.xml" in str(suite_step["run"])
+    assert "affected" not in str(suite_step)
+    assert e2e_local_step("Check out the repository")["with"]["fetch-depth"] == (
+        "${{ inputs.affected-tests == 'report' && 2 || 1 }}"
+    )
+    for name in ("Publish the check run", "Report the suite outcome"):
+        assert "affected" not in str(e2e_local_step(name)), name
+
+
+def test_e2e_local_report_steps_are_best_effort_pinned_and_gated_on_report() -> None:
+    """Every new step is skipped when off, cannot fail the job, and reuses the file's pins."""
+    found = e2e_local_job()["steps"]
+    assert isinstance(found, list)
+    names = [entry.get("name") for entry in found]
+    assert names.index("Select the affected tests") < names.index("Run the suite")
+    assert names.index("Run the suite") < names.index("Compare the selection with the full run")
+    assert e2e_local_step("Resolve the tooling ref")["if"] == "inputs.affected-tests == 'report'"
+    for name in E2E_LOCAL_NEW_STEPS:
+        entry = e2e_local_step(name)
+        assert entry.get("continue-on-error") is True, name
+        assert entry.get("if"), name
+        uses = entry.get("uses")
+        assert uses is None or str(uses) in {CHECKOUT_PIN, UPLOAD_PIN}, name
+        assert "${{" not in str(entry.get("run", "")), name
+        assert "cache" not in str(uses or ""), name
+    tooling = e2e_local_step("Check out the affected test tooling")["with"]
+    assert tooling["repository"] == "WebbPulse/.github"
+    assert tooling["persist-credentials"] is False
+    select = e2e_local_step("Select the affected tests")["run"]
+    assert "--e2e-runner pytest" in str(select)
+    assert "--unit false" in str(select)
+    check = e2e_local_step("Check the affected-tests input")
+    assert check["if"] == "inputs.affected-tests != 'off' && inputs.affected-tests != 'report'"
+    assert "${{" not in str(check["run"])
+
+
+def test_e2e_local_report_reads_the_suite_outcome_not_the_page_budget() -> None:
+    """The comparison judges the pytest run itself, which already writes the JUnit XML it reads."""
+    report = e2e_local_step("Compare the selection with the full run")
+    assert report["env"]["E2E_RESULT"] == "${{ steps.suite.outcome }}"
+    assert "--junit e2e-results.xml" in str(report["run"])
+    assert str(report["if"]).startswith("!cancelled() && ")
+    upload = e2e_local_step("Upload the affected test report")
+    assert upload["with"]["name"] == "${{ steps.affected-names.outputs.e2e-local-report-artifact }}"
