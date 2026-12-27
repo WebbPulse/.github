@@ -2861,7 +2861,7 @@ variables and pass no value inputs at all.
 caller still passes through `secrets:`. It is staging only, and so is `E2E_USER_EMAIL`:
 production runs read only, so neither is resolved or required there.
 
-Since 3.180.0 (PLAT-982) a full run that can mint requires neither, because the suite creates
+A full run that can mint requires neither (PLAT-982), because the suite creates
 its own ephemeral user. That needs `webbpulse` 0.240.0 or later: an older version still refuses
 at collection without them. A product whose deployment does not offer the ephemeral user route
 keeps both set, because its suite signs in as the durable user even when it mints.
