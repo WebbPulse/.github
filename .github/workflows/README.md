@@ -2506,6 +2506,12 @@ Since 3.81.0 (SEC-45).
   listed deploy is still queued or running on the branch for another commit, so the suite
   verifies a settled environment rather than one an earlier merge is half way through
   deploying. If one is still running after that, a warning says so and the suite runs anyway.
+- A commit that deploys nothing inherits whatever the branch last deployed, so the gate then
+  reads the listed deploys' runs on the branch. If the latest finished run of any of them did
+  not conclude `success`, `neutral` or `skipped`, the environment does not hold the branch's
+  code: the suite does not run and the check is published as a failure on the commit, naming
+  that run. Re-run or fix the deploy to green and the next e2e run verifies the head. A refused
+  runs list leaves a warning and the push run owns the suite. Since 3.148.0 (PLAT-N)
 - A deploy can still be queued after the push run's gate decided. The suite job therefore
   looks again once the `terraform-workspaces` wait has finished, and if a listed deploy now
   has a run on the commit it yields the same way, skipping the suite and the check run.

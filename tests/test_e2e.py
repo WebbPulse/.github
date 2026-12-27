@@ -439,6 +439,100 @@ def test_push_runs_the_suite_with_a_warning_when_an_earlier_deploy_never_settles
     assert "::warning::Still waiting on Deploy Backend run 7" in gate.log
 
 
+def branch_deploy(conclusion: str | None, *, run_id: int, created: str, name: str = "Deploy Backend") -> dict[str, object]:
+    """Build a deploy run of an earlier commit as the branch's runs listing returns it.
+
+    Args:
+        conclusion: The run's conclusion, or None while it is still running.
+        run_id: The run's id.
+        created: The run's created_at timestamp.
+        name: The deploy workflow's name.
+
+    Returns:
+        The run mapping.
+    """
+    return run(
+        {
+            "id": run_id,
+            "name": name,
+            "run_attempt": 1,
+            "status": "in_progress" if conclusion is None else "completed",
+            "conclusion": conclusion,
+            "created_at": created,
+        },
+        sha=OTHER_SHA,
+    )
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_push_that_deploys_nothing_fails_when_the_latest_deploy_on_the_branch_did_not_succeed(
+    tmp_path: Path, conclusion: str
+) -> None:
+    """A commit with no deploy of its own inherits the environment, so a failed latest deploy fails its check."""
+    green = branch_deploy("success", run_id=6, created="2026-12-09T09:00:00Z")
+    red = branch_deploy(conclusion, run_id=7, created="2026-12-09T10:00:00Z")
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(red, green)]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["sha"] == SHA
+    assert gate.outputs["failed"] == f"Deploy Backend run 7 attempt 1 on aaaaaaa concluded {conclusion}"
+    assert "::error::Deploy Backend run 7" in gate.log
+
+
+def test_push_that_deploys_nothing_owns_the_suite_when_a_later_deploy_replaced_a_failure(tmp_path: Path) -> None:
+    """A failure that a later green run of the same deploy replaced no longer describes the environment."""
+    red = branch_deploy("failure", run_id=6, created="2026-12-09T09:00:00Z")
+    green = branch_deploy("success", run_id=7, created="2026-12-09T10:00:00Z")
+    other = branch_deploy("skipped", run_id=8, created="2026-12-09T08:00:00Z", name="Frontend Deploy")
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(green, red, other)]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["failed"] == ""
+
+
+def test_push_that_deploys_nothing_judges_only_finished_deploys(tmp_path: Path) -> None:
+    """A deploy still running past the settle budget is not a failure, so the last finished run decides."""
+    green = branch_deploy("success", run_id=6, created="2026-12-09T09:00:00Z")
+    running = branch_deploy(None, run_id=7, created="2026-12-09T10:00:00Z")
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(running, green)]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["failed"] == ""
+    assert "::warning::Still waiting on Deploy Backend run 7" in gate.log
+
+
+def test_push_whose_expected_deploy_never_starts_fails_on_a_failed_latest_deploy(tmp_path: Path) -> None:
+    """An expected deploy that never started leaves the branch's last deploy in place, failure included."""
+    red = branch_deploy("failure", run_id=7, created="2026-12-09T10:00:00Z")
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("backend/app/main.py")], ON_BRANCH: [runs(red)]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == "Deploy Backend run 7 attempt 1 on aaaaaaa concluded failure"
+
+
+def test_push_production_fails_when_the_latest_deploy_on_main_did_not_succeed(tmp_path: Path) -> None:
+    """Production gets the same check, against the deploys on main."""
+    red = branch_deploy("failure", run_id=7, created="2026-12-09T10:00:00Z")
+    on_main = "repos/WebbPulse/Example/actions/runs?branch=main"
+    gate = run_gate(
+        tmp_path,
+        {ON_COMMIT: [runs()], COMPARE: [compare("README.md")], on_main: [runs(red)]},
+        FALLBACK_BRANCH="main",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["environment"] == "production"
+    assert gate.outputs["failed"] == "Deploy Backend run 7 attempt 1 on aaaaaaa concluded failure"
+
+
+def test_push_owns_the_suite_with_a_warning_when_the_branch_deploys_are_refused(tmp_path: Path) -> None:
+    """A refused branch listing does not withhold the check; the push run owns the suite and says why."""
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(), None]})
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert "::warning::GitHub did not list the deploy runs on staging" in gate.log
+
+
 def test_push_production_targets_production_read_only(tmp_path: Path) -> None:
     """A push to the production branch verifies production, read only."""
     on_main = "repos/WebbPulse/Example/actions/runs?branch=main"
