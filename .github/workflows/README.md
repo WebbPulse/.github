@@ -2332,9 +2332,14 @@ runner; the junit report still uploads. The check title says `read-only, signed 
 summary describes the mode. When the input is set but a condition fails, the gate prints a
 notice naming the reason and the run stays anonymous, exactly as without the input.
 
-**Secrets stay out of the log.** The workflow never reads the gate value: it passes the SSM
-parameter name as `E2E_GATE_SSM_PARAMETER` and the suite reads the SecureString itself with
-boto3 at run time. The e2e user's password arrives as a secret, so GitHub masks it.
+**Secrets stay out of the log.** The job passes the SSM parameter name as
+`E2E_GATE_SSM_PARAMETER` and the suite reads the SecureString itself with boto3 at run time.
+Right after assuming the role, before any other step uses it, `Mask the access gate value`
+reads the same parameter and registers the value with `::add-mask::`, so a failing test that
+prints it shows `***`. It never exports the value, and it fails the job when the parameter is
+set but cannot be read or is empty. A mask covers the log only, not `e2e-results.xml` or other
+artifacts; webbpulse-python keeps credentials out of those. Since 3.180.0 (PLAT-994). The e2e
+user's password arrives as a secret, so GitHub masks it.
 
 **The gate cookie inputs.** The staging web origin sits behind the access gate, so browser and
 frontend requests need minted CloudFront signed cookies. `gate-signing-key-ssm-parameter`,

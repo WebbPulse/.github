@@ -134,8 +134,8 @@ on:
       gate-ssm-parameter:
         description: >-
           SSM SecureString parameter holding the staging x-origin-verify value. The suite reads
-          it itself with boto3, so the value never reaches the workflow. Empty skips the gate,
-          which is what production passes.
+          it itself with boto3. The workflow reads it once, only to mask it in the log, and
+          never exports it. Empty skips the gate, which is what production passes.
         type: string
         required: false
         default: ""
@@ -1610,6 +1610,35 @@ jobs:
         with:
           role-to-assume: ${{ env.ROLE_TO_ASSUME }}
           aws-region: ${{ inputs.aws-region }}
+
+      - name: Mask the access gate value
+        if: steps.deploy-recheck.outputs.yield != 'true'
+        run: |
+          set -euo pipefail
+          if [ -z "$E2E_GATE_SSM_PARAMETER" ]; then
+            echo "No access gate parameter is set, so there is no gate value to mask."
+            exit 0
+          fi
+          if ! GATE_VALUE=$(aws ssm get-parameter \
+            --name "$E2E_GATE_SSM_PARAMETER" \
+            --with-decryption \
+            --query Parameter.Value \
+            --output text); then
+            echo "::error::Could not read ${E2E_GATE_SSM_PARAMETER}, so the access gate value cannot be masked in this public log. The e2e role needs ssm:GetParameter on it, which the suite's own read needs too."
+            exit 1
+          fi
+          MASKED=0
+          while IFS= read -r LINE || [ -n "$LINE" ]; do
+            if [ -n "$LINE" ]; then
+              echo "::add-mask::${LINE//%/%25}"
+              MASKED=$((MASKED + 1))
+            fi
+          done <<< "$GATE_VALUE"
+          if [ "$MASKED" -eq 0 ]; then
+            echo "::error::${E2E_GATE_SSM_PARAMETER} is empty, so there is no access gate value to mask or to send."
+            exit 1
+          fi
+          echo "Masked the access gate value."
 
       - name: Resolve the access gate key pair id
         id: gate-key-id
