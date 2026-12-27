@@ -2339,7 +2339,7 @@ def test_the_readme_documents_the_workflow() -> None:
     assert "Since 3.79.0 (PLAT-505)" in text
     assert "Since 3.97.0 (PLAT-505)" in text
     assert "## `auto-release-enrollment.yml`" in text
-    assert "Since 3.166.0 (PLAT-894)" in text
+    assert "Since 3.167.0 (PLAT-894)" in text
 
 
 REPORT_REPO = "WebbPulse/.github"

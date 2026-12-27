@@ -5458,7 +5458,7 @@ jobs:
 
 ## `auto-release-enrollment.yml`
 
-Since 3.166.0 (PLAT-894). Reports every product that should be in auto-release and is
+Since 3.167.0 (PLAT-894). Reports every product that should be in auto-release and is
 not. It runs on each push to `main` and on dispatch, is report-only, and never fails for
 a product it flags. Only a malformed `repos.json` fails it.
 
