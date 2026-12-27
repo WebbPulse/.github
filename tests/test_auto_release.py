@@ -1959,14 +1959,30 @@ def test_the_gate_runs_first_and_a_no_go_skips_every_later_job() -> None:
     assert document["concurrency"] == {"group": "auto-release", "cancel-in-progress": False}
 
 
+def test_the_plan_job_reports_into_this_repository() -> None:
+    """The plan step names the workflow's own repository as where its issue lives."""
+    (step,) = [s for s in workflow()["jobs"]["plan"]["steps"] if s.get("id") == "plan"]
+    assert step["env"]["REPOSITORY"] == "${{ github.repository }}"
+    assert '--report-repository "$REPOSITORY"' in step["run"]
+
+
 def test_every_job_is_read_only_bounded_and_pinned() -> None:
-    """Jobs read with least privilege, have timeouts, and pin every action to a commit."""
+    """Jobs read with least privilege, have timeouts, and pin every action to a commit.
+
+    The plan job alone may also write issues, in this repository only, for its report of
+    the repositories not released.
+    """
     document = workflow()
     assert document["permissions"] == {"contents": "read"}
     assert document["concurrency"]["cancel-in-progress"] is False
-    for name in ("prepare", "merge", "plan"):
+    expected = {
+        "prepare": {"contents": "read"},
+        "merge": {"contents": "read"},
+        "plan": {"contents": "read", "issues": "write"},
+    }
+    for name, permissions in expected.items():
         job = document["jobs"][name]
-        assert job["permissions"] == {"contents": "read"}
+        assert job["permissions"] == permissions
         assert job["timeout-minutes"] <= 15
         for step in job["steps"]:
             if "uses" in step:
@@ -2033,3 +2049,174 @@ def test_the_readme_documents_the_workflow() -> None:
     assert "Since 3.73.0 (PLAT-378)" in text
     assert "Since 3.79.0 (PLAT-505)" in text
     assert "Since 3.97.0 (PLAT-505)" in text
+
+
+REPORT_REPO = "WebbPulse/.github"
+REPORT_ISSUES = f"repos/{REPORT_REPO}/issues?state=open&per_page=100"
+BOT = {"login": "github-actions[bot]"}
+
+
+def run_reporting_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: FakeGitHub, *, live: bool
+) -> int:
+    """Run the plan stage with the not-released report on, live or as a dry run.
+
+    Args:
+        tmp_path: The test's directory.
+        monkeypatch: The pytest monkeypatch fixture.
+        api: The fake GitHub client.
+        live: Whether the run is a live scheduled run rather than a dry-run dispatch.
+
+    Returns:
+        The stage's exit code.
+    """
+    config = write_config(tmp_path, [target(REPO), target(OTHER, "CAR-1")])
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    mode = (
+        ["--event", "schedule"]
+        if live
+        else ["--event", "workflow_dispatch", "--dry-run-input", "true"]
+    )
+    return planner.run(
+        [
+            "--config",
+            str(config),
+            *mode,
+            "--has-client-id",
+            "true",
+            "--now",
+            NOW.isoformat(),
+            "--report-repository",
+            REPORT_REPO,
+        ],
+        api,
+    )
+
+
+def test_a_live_plan_opens_an_issue_naming_a_repository_with_red_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repository whose only unreleased commit has red e2e is reported in a new issue."""
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
+        | runs(NEW, "e2e (staging)", run_of("failure"), repo=OTHER)
+        | {REPORT_ISSUES: []}
+    )
+
+    code = run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert code == 0
+    ((method, path, body),) = api.writes
+    assert (method, path) == ("POST", f"repos/{REPORT_REPO}/issues")
+    assert body["title"] == planner.REPORT_TITLE
+    text = str(body["body"])
+    assert planner.REPORT_MARKER in text
+    assert f"| {OTHER} | no-green-commit |" in text
+    assert "`e2e (staging)` is failure" in text
+    assert REPO not in text.replace(OTHER, "")
+
+
+def test_a_live_plan_updates_the_open_issue_instead_of_opening_another(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An issue an earlier run opened is edited in place."""
+    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold", "user": BOT}
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
+        | {REPORT_ISSUES: [{"number": 3, "body": "unrelated"}, existing]}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    ((method, path, body),) = api.writes
+    assert (method, path) == ("PATCH", f"repos/{REPORT_REPO}/issues/7")
+    assert f"| {OTHER} | no-green-commit |" in str(body["body"])
+
+
+def test_a_live_plan_closes_the_issue_once_every_repository_is_released(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With nothing held, the open issue gets a closing comment and is closed."""
+    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold", "user": BOT}
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, unreleased=[], ahead=0)
+        | {REPORT_ISSUES: [existing]}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert [(method, path) for method, path, _ in api.writes] == [
+        ("POST", f"repos/{REPORT_REPO}/issues/7/comments"),
+        ("PATCH", f"repos/{REPORT_REPO}/issues/7"),
+    ]
+    assert api.writes[1][2] == {"state": "closed"}
+
+
+def test_a_pull_request_carrying_the_marker_is_not_taken_for_the_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The issues API also lists pull requests; one quoting the marker is skipped."""
+    pull = {"number": 9, "body": planner.REPORT_MARKER, "pull_request": {}, "user": BOT}
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
+        | {REPORT_ISSUES: [pull]}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    ((method, path, _),) = api.writes
+    assert (method, path) == ("POST", f"repos/{REPORT_REPO}/issues")
+
+
+def test_a_dry_run_prints_the_report_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A dry run never touches the issue, but logs what it would report."""
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0) | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=False)
+
+    assert api.writes == []
+    assert REPORT_ISSUES not in api.calls
+    out = capsys.readouterr().out
+    assert f"Dry run: would report these in {REPORT_REPO}" in out
+    assert f"| {OTHER} | no-green-commit |" in out
+
+
+def test_a_failed_report_is_logged_as_an_error_without_failing_the_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The releases still go out when the issue cannot be read."""
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0) | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]]),
+        failures={REPORT_ISSUES: planner.ApiError("HTTP 403", status=403, rate_limited=False)},
+    )
+
+    code = run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert code == 0
+    assert api.writes == []
+    assert "::error::Could not report the repositories not released" in capsys.readouterr().out
+
+
+def test_an_issue_someone_else_opened_with_the_marker_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the workflow's own issue is edited; an outsider quoting the marker is ignored."""
+    planted = {"number": 5, "body": planner.REPORT_MARKER, "user": {"login": "someone"}}
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, unreleased=[], ahead=0)
+        | {REPORT_ISSUES: [planted]}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert api.writes == []
