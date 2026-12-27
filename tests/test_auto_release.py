@@ -2286,3 +2286,373 @@ def test_a_release_opened_without_a_gate_comment_is_not_reported(
     run_reporting_plan(tmp_path, monkeypatch, api, live=True)
 
     assert api.writes == []
+
+
+NEWER = "d" * 40
+RELEASE_PULL = pull(50, "release/2026-12-09-ccccccc", NEW)
+
+
+@pytest.mark.parametrize(
+    ("e2e", "state"),
+    [
+        (runs(NEW, "e2e (staging)", run_of("skipped")), "skipped"),
+        (runs(NEW, "e2e (staging)", run_of("neutral")), "neutral"),
+        (runs(NEW, "e2e (staging)", run_of("cancelled")), "cancelled"),
+        (runs(NEW, "Suite (staging) / gate", run_of("success")), "missing"),
+        (runs(NEW, "e2e (staging)", run_of("success", app="someone-else")), "missing"),
+    ],
+)
+def test_an_e2e_that_did_not_pass_on_github_actions_leaves_the_commit_behind(
+    e2e: dict[str, object], state: str
+) -> None:
+    """Skipped, neutral, cancelled, missing or another app's e2e (staging) is not green.
+
+    A suite whose gate job passed while every suite job was skipped publishes no
+    `e2e (staging)` run at all, so it reads as missing.
+    """
+    api = FakeGitHub(
+        responses(unreleased=[DEFAULT_COMMITS[2]])
+        | runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "webbpulse-terraform", run_of("success", app="webbpulse-terraform"))
+        | e2e
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == "no-green-commit"
+    (verdict,) = decision.left_behind
+    assert verdict.reasons == (f"`e2e (staging)` is {state}",)
+
+
+def step_outputs(path: Path) -> dict[str, str]:
+    """Read a GITHUB_OUTPUT file that may hold heredoc-delimited multi-line values.
+
+    Args:
+        path: The file.
+
+    Returns:
+        Each name mapped to its value.
+    """
+    values: dict[str, str] = {}
+    lines = iter(path.read_text(encoding="utf-8").splitlines())
+    for line in lines:
+        heredoc = re.fullmatch(r"([A-Za-z_-]+)<<(\S+)", line)
+        if heredoc is None:
+            name, value = line.split("=", 1)
+            values[name] = value
+            continue
+        body: list[str] = []
+        for inner in lines:
+            if inner == heredoc.group(2):
+                break
+            body.append(inner)
+        values[heredoc.group(1)] = "\n".join(body)
+    return values
+
+
+def promote(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    api: FakeGitHub,
+    *,
+    entries: list[object] | None = None,
+    mode: str = "live",
+    merger: FakeMerger | None = None,
+) -> tuple[int, dict[str, str], str]:
+    """Run the promote stage for the example repository.
+
+    Args:
+        tmp_path: The test's directory.
+        monkeypatch: The pytest monkeypatch fixture.
+        api: The fake GitHub client.
+        entries: The config's repositories; default the example opted in live.
+        mode: The run's mode.
+        merger: The fake merger; default one bound to api.
+
+    Returns:
+        The exit code, the step outputs and the step summary.
+    """
+    config = write_config(tmp_path, entries or [target(auto_merge=True)])
+    output = tmp_path / "promote-output"
+    summary = tmp_path / "promote-summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    code = planner.run(
+        [
+            "--stage",
+            "promote",
+            "--repository",
+            REPO,
+            "--mode",
+            mode,
+            "--config",
+            str(config),
+            "--now",
+            NOW.isoformat(),
+        ],
+        api,
+        merger=merger or FakeMerger(api),
+    )
+    values = step_outputs(output) if output.exists() else {}
+    text = summary.read_text(encoding="utf-8") if summary.exists() else ""
+    return code, values, text
+
+
+def diff(sha: str, *filenames: str) -> dict[str, object]:
+    """Serve the compare of main with a commit, listing the files it changes.
+
+    Args:
+        sha: The commit compared with main.
+        filenames: The changed files; none serves one application file.
+
+    Returns:
+        Path mapped to body.
+    """
+    files = [{"filename": name} for name in filenames or ("app/main.py",)]
+    return {f"repos/{REPO}/compare/main...{sha}": {"commits": [], "files": files}}
+
+
+class PromotingMerger(FakeMerger):
+    """Merges the release and moves main up to it, leaving NEWER as the only unreleased commit."""
+
+    def merge(self, repository: str, number: int, head_sha: str) -> None:
+        """Merge, close the release and serve the compare and staging log after it.
+
+        Args:
+            repository: The repository.
+            number: The pull request number.
+            head_sha: The judged head.
+        """
+        super().merge(repository, number, head_sha)
+        newest = listed(NEWER, "STUP-4: Change after the release (#14)")
+        self.api.bodies |= {
+            f"repos/{repository}/pulls?state=open&base=main&per_page=100": [],
+            f"repos/{repository}/compare/main...staging": {"ahead_by": 1, "commits": [newest]},
+            f"repos/{repository}/commits?sha=staging&per_page=30": [
+                newest,
+                *reversed(DEFAULT_COMMITS),
+            ],
+        }
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [[target(auto_merge=False)], [target(OTHER, "CAR-1", auto_merge=True)]],
+    ids=["auto-merge-off", "not-configured"],
+)
+def test_promote_on_a_repository_not_enrolled_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entries: list[object]
+) -> None:
+    """A repository with auto_merge off, or absent from the config, is left untouched."""
+    api = FakeGitHub({})
+
+    code, values, text = promote(tmp_path, monkeypatch, api, entries=entries)
+
+    assert code == 0
+    assert values["result"] == "not-enrolled"
+    assert "sha" not in values
+    assert text == f"{REPO} is not enrolled in auto-promote.\n"
+    assert api.calls == []
+    assert api.writes == []
+
+
+def test_promote_merges_a_green_release_then_makes_the_newer_green_commit_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After merging the open release, the same run promotes the newest green commit past it."""
+    api = FakeGitHub(
+        merge_bodies() | responses(pulls=[RELEASE_PULL]) | green(NEWER) | diff(NEWER)
+    )
+    merger = PromotingMerger(api)
+
+    code, values, text = promote(tmp_path, monkeypatch, api, merger=merger)
+
+    assert code == 0
+    assert merger.merges == [(REPO, 50, NEW)]
+    assert values["result"] == "due"
+    assert values["mode"] == "live"
+    assert values["open"] == "true"
+    assert values["hold"] == ""
+    assert values["merged-sha"].startswith("1111111")
+    assert values["sha"] == NEWER
+    assert values["title"] == "STUP-960: Release 2026-12-09"
+    assert values["supersede"] == "false"
+    assert values["notes"].startswith("## Promotion")
+    assert "#14 STUP-4: Change after the release" in values["notes"]
+    release = json.loads(values["release"])
+    assert release["sha"] == NEWER
+    assert release["notes"].rstrip("\n") == values["notes"]
+    assert "**due**: Merged #50 as 1111111." in text
+
+
+def test_promote_reports_a_held_release_and_cuts_no_new_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate holding the open release is the result, with no merge and no due release."""
+    api = FakeGitHub(merge_bodies(state="blocked") | responses(pulls=[RELEASE_PULL]))
+    merger = FakeMerger(api)
+
+    code, values, text = promote(tmp_path, monkeypatch, api, merger=merger)
+
+    assert code == 0
+    assert merger.merges == []
+    assert values["result"] == "held"
+    assert values["merged-sha"] == ""
+    assert values["open"] == "false"
+    assert "sha" not in values
+    assert "#50 held by merge-state." in text
+    assert "| merge-state | FAIL |" in text
+
+
+@pytest.mark.parametrize(
+    ("files", "named"),
+    [
+        ((".github/workflows/ci.yml", "app/main.py"), ".github/workflows/ci.yml"),
+        (tuple(f"app/{index}.py" for index in range(planner.COMPARE_FILE_LIMIT)), "or more files"),
+    ],
+    ids=["workflow-file", "diff-too-large"],
+)
+def test_promote_holds_a_due_release_that_changes_a_workflow_but_still_opens_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    files: tuple[str, ...],
+    named: str,
+) -> None:
+    """Its own token cannot merge workflow changes, so it is opened for an orchestrator."""
+    api = FakeGitHub(responses() | green(NEW) | diff(NEW, *files))
+
+    code, values, text = promote(tmp_path, monkeypatch, api)
+
+    warning = capsys.readouterr().out
+    expected = f"::warning::{REPO}: release of {NEW[:7]} held by workflow-changes."
+    assert expected in warning
+
+    assert code == 0
+    assert values["result"] == "held"
+    assert values["merged-sha"] == ""
+    assert values["open"] == "true"
+    assert values["hold"] == "workflow-changes"
+    assert values["sha"] == NEW
+    assert json.loads(values["release"])["sha"] == NEW
+    assert "Opened for an orchestrator merge: held by workflow-changes." in text
+    assert "| workflow-changes | FAIL |" in text
+    assert named in text
+    assert api.writes == []
+
+
+def test_every_status_the_merger_posts_is_the_release_freeze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A status from the repository's token never claims a required check's context."""
+    api = FakeGitHub(
+        merge_bodies() | responses(pulls=[RELEASE_PULL]) | green(NEWER) | diff(NEWER)
+    )
+
+    promote(tmp_path, monkeypatch, api, merger=PromotingMerger(api))
+
+    statuses = [body for _, path, body in api.writes if "/statuses/" in path]
+    assert statuses
+    assert {body["context"] for body in statuses} == {planner.FREEZE_CONTEXT}
+    required = {"all-checks-passed", "e2e (staging)", "Standards / Standards"}
+    assert planner.FREEZE_CONTEXT not in required
+
+
+def test_promote_with_no_green_commit_names_every_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Red e2e on every unreleased commit means no release, with each reason in the summary."""
+    bodies = responses()
+    for sha in (NEW, MIDDLE, OLD):
+        bodies |= green(sha) | runs(sha, "e2e (staging)", run_of("failure"))
+    api = FakeGitHub(bodies)
+
+    code, values, text = promote(tmp_path, monkeypatch, api)
+
+    assert code == 0
+    assert values["result"] == "no-green-commit"
+    assert "sha" not in values
+    assert "Left behind: `ccccccc` `e2e (staging)` is failure" in text
+    assert "`aaaaaaa` `e2e (staging)` is failure" in text
+    assert api.writes == []
+
+
+def test_promote_releases_again_on_a_day_a_release_already_merged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promote-on-green ignores the once-a-day rule; the nightly plan stage still honours it."""
+    merged = pull(61, "release/2026-12-09-bbbbbbb", MIDDLE) | {"merged_at": "2026-12-09T11:00:00Z"}
+    api = FakeGitHub(
+        responses(unreleased=[DEFAULT_COMMITS[2]], closed=[merged]) | green(NEW) | diff(NEW)
+    )
+
+    code, values, _ = promote(tmp_path, monkeypatch, api)
+
+    assert code == 0
+    assert values["result"] == "due"
+    assert values["sha"] == NEW
+
+    config = write_config(tmp_path, [target(auto_merge=True)])
+    nightly_output = tmp_path / "nightly-output"
+    nightly_summary = tmp_path / "nightly-summary"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(nightly_output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(nightly_summary))
+    nightly = planner.run(["--config", str(config), "--now", NOW.isoformat()], api)
+
+    assert nightly == 0
+    assert json.loads(outputs(nightly_output)["matrix"]) == []
+    text = nightly_summary.read_text(encoding="utf-8")
+    assert f"| {REPO} | release-open |" in text
+    assert "#61 was already cut today" in text
+
+
+@pytest.mark.parametrize(
+    ("auto_merge", "mode"), [(True, "dry-run"), ("dry-run", "live")], ids=["run", "repository"]
+)
+def test_a_dry_run_promote_judges_but_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auto_merge: bool | str, mode: str
+) -> None:
+    """A dry run, by the run's mode or the repository's opt-in, merges and writes nothing."""
+    staging = [listed(NEWER, "STUP-4: Change after the release (#14)"), *reversed(DEFAULT_COMMITS)]
+    api = FakeGitHub(
+        merge_bodies()
+        | responses(unreleased=[*DEFAULT_COMMITS, staging[0]], pulls=[RELEASE_PULL])
+        | green(NEWER)
+        | diff(NEWER)
+    )
+    merger = FakeMerger(api)
+
+    code, values, text = promote(
+        tmp_path,
+        monkeypatch,
+        api,
+        entries=[target(auto_merge=auto_merge)],
+        mode=mode,
+        merger=merger,
+    )
+
+    assert code == 0
+    assert values["mode"] == "dry-run"
+    assert values["result"] == "due"
+    assert values["sha"] == NEWER
+    assert values["supersede"] == "true"
+    assert "Would merge #50." in text
+    assert merger.merges == []
+    assert api.writes == []
+
+
+def test_promote_fails_the_step_when_it_cannot_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An API error is an error result and a failed step; a malformed repository is refused."""
+    code, values, text = promote(tmp_path, monkeypatch, FakeGitHub({}))
+
+    assert code == 1
+    assert values["result"] == "error"
+    assert "returned HTTP 404" in text
+    assert "::error::" in capsys.readouterr().out
+
+    refused = planner.run(["--stage", "promote", "--repository", "Example"], FakeGitHub({}))
+
+    assert refused == 1
+    assert "::error::--repository must be owner/name" in capsys.readouterr().out

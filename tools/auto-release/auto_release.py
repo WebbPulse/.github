@@ -48,6 +48,16 @@ the pull request, which stays open. Its own freeze lifts when the stage ends.
 `--stage prepare` resolves the mode and lists the opted-in repositories for the merge
 matrix without calling the API.
 
+`--stage promote --repository OWNER/NAME` is promote-on-green for one repository, run each
+time its staging E2E, CI or plane check completes. A repository whose `auto_merge` is off is
+not enrolled and nothing is done. Otherwise it runs the merger on any open `release/*` pull
+request, then the planner, without the once-a-day rule: the open release checks and the
+`main...staging` compare keep it idempotent, so a repository may release several times a
+day. It writes `result` (not-enrolled, merged, held, due, up-to-date, release-open,
+no-green-commit or error) and `mode` to `GITHUB_OUTPUT`, and for a due release its `sha`,
+`title`, `supersede`, `notes` and the whole entry as `release`. The step summary names why
+nothing was released. Every judged outcome exits 0; bad config or an API error exits 1.
+
 A dry run makes only GitHub read calls and needs no AWS profile: the plane's applies are
 read from its GitHub check runs, and nothing is frozen, commented or merged. The planner
 writes only that issue, since release-branch.yml opens the release pull requests.
@@ -63,11 +73,13 @@ import fnmatch
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -122,7 +134,17 @@ Outcome = Literal[
 MergeOutcome = Literal["no-release", "merged", "would-merge", "held", "error"]
 Mode = Literal["dry-run", "live"]
 AutoMerge = Literal["off", "dry-run", "live"]
-Stage = Literal["gate", "prepare", "plan", "merge"]
+Stage = Literal["gate", "prepare", "plan", "merge", "promote"]
+PromoteOutcome = Literal[
+    "not-enrolled",
+    "merged",
+    "held",
+    "due",
+    "up-to-date",
+    "release-open",
+    "no-green-commit",
+    "error",
+]
 GateRole = Literal["dispatch", "first-pass", "second-pass", "skipped"]
 StatusState = Literal["pending", "success", "error"]
 
@@ -562,6 +584,7 @@ class MergeReport:
         detail: A sentence explaining it.
         number: The release pull request, when one was judged.
         gates: Every gate judged.
+        merge_sha: The merge commit on main, when the release merged.
     """
 
     repository: str
@@ -569,6 +592,7 @@ class MergeReport:
     detail: str
     number: int | None = None
     gates: tuple[Gate, ...] = field(default_factory=tuple)
+    merge_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1187,6 +1211,8 @@ def plan_repository(
     now: datetime,
     settings: Settings,
     applies: ApplyLookup | None = None,
+    *,
+    once_a_day: bool = True,
 ) -> Decision:
     """Decide whether one repository gets a release pull request, and at which commit.
 
@@ -1196,6 +1222,8 @@ def plan_repository(
         now: The current time, aware.
         settings: The search depth.
         applies: Where staging applies are read; None reads the plane's check runs.
+        once_a_day: Leave a repository alone once a release was cut for it today, as the
+            nightly passes do; promote-on-green passes False to release again.
 
     Returns:
         The decision.
@@ -1226,7 +1254,7 @@ def plan_repository(
             "release-open",
             f"A {STAGING_BRANCH} pull request into {PRODUCTION_BRANCH} (#{number}) is open.",
         )
-    today = released_today(api, repository, pulls, now)
+    today = released_today(api, repository, pulls, now) if once_a_day else None
     if today is not None:
         return Decision(
             repository,
@@ -2005,6 +2033,7 @@ def merge_repository(
             f"Merged #{number} as {merge_sha[:7]}. {lineage} {suite}",
             number,
             tuple(gates),
+            merge_sha,
         )
     finally:
         if live:
@@ -2027,13 +2056,25 @@ def merge_summary(report: MergeReport, mode: Mode) -> str:
         f"**{report.outcome}**: {report.detail}",
     ]
     if report.gates:
-        lines.extend(["", "| Gate | Result | Detail |", "| --- | --- | --- |"])
-        lines.extend(
-            f"| {gate.name} | {'pass' if gate.passed else 'FAIL'} | "
-            f"{gate.detail.replace('|', '/')} |"
-            for gate in report.gates
-        )
+        lines.extend(["", gate_table(report.gates).rstrip("\n")])
     return "\n".join(lines) + "\n"
+
+
+def gate_table(gates: Iterable[Gate]) -> str:
+    """Render gates as a Markdown table of name, result and detail.
+
+    Args:
+        gates: The gates, in the order judged.
+
+    Returns:
+        The table, ending in a newline.
+    """
+    rows = [
+        f"| {gate.name} | {'pass' if gate.passed else 'FAIL'} | "
+        f"{gate.detail.replace('|', '/')} |"
+        for gate in gates
+    ]
+    return "\n".join(["| Gate | Result | Detail |", "| --- | --- | --- |", *rows]) + "\n"
 
 
 def _append(path: str | None, text: str) -> None:
@@ -2259,7 +2300,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             " needs no AWS profile. Every call is made as the owner of the token in GH_TOKEN."
         )
     )
-    parser.add_argument("--stage", choices=["gate", "prepare", "plan", "merge"], default="plan")
+    parser.add_argument(
+        "--stage", choices=["gate", "prepare", "plan", "merge", "promote"], default="plan"
+    )
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("repos.json"))
     parser.add_argument("--only", default="", help="Comma separated repositories; empty is all.")
     parser.add_argument("--event", default="schedule")
@@ -2268,7 +2311,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--search-depth", type=int, default=30)
     parser.add_argument("--now", default="", help="ISO 8601 time to judge at; empty is now.")
     parser.add_argument(
-        "--repository", default="", help="The repository the merge stage judges, or this one."
+        "--repository",
+        default="",
+        help="The repository the merge and promote stages judge, or this one.",
     )
     parser.add_argument("--run-id", type=int, default=0, help="This run's id, for the gate.")
     parser.add_argument("--mode", choices=["dry-run", "live"], default="dry-run")
@@ -2362,6 +2407,263 @@ def _merge(
         sys.stdout.write(f"  {gate.name}: {'pass' if gate.passed else 'FAIL'}. {gate.detail}\n")
     _append(os.environ.get("GITHUB_STEP_SUMMARY"), merge_summary(report, mode))
     return 1 if report.outcome == "error" else 0
+
+
+@dataclass(frozen=True)
+class Promotion:
+    """What one promote-on-green pass did for a repository.
+
+    Attributes:
+        repository: The repository as owner/name.
+        outcome: The pass's result.
+        mode: The mode the repository was judged in.
+        detail: A sentence explaining the result.
+        merge: The merger's report on the open release, when the merger ran.
+        decision: The planner's decision, when the planner ran.
+        opening: The gate that kept a due release from being opened, when one did.
+    """
+
+    repository: str
+    outcome: PromoteOutcome
+    mode: Mode
+    detail: str
+    merge: MergeReport | None = None
+    decision: Decision | None = None
+    opening: Gate | None = None
+
+
+def promote_outcome(report: MergeReport, decision: Decision) -> PromoteOutcome:
+    """Reduce a merge report and the planner's decision after it to one result.
+
+    A due release wins, since it is the work left for the workflow; otherwise a merge or a
+    hold of the open release is named, and then whatever the planner found.
+
+    Args:
+        report: The merger's report.
+        decision: The planner's decision, made after the merger.
+
+    Returns:
+        The result.
+    """
+    if decision.outcome == "due":
+        return "due"
+    if report.outcome == "merged":
+        return "merged"
+    if report.outcome == "held":
+        return "held"
+    if decision.outcome == "up-to-date":
+        return "up-to-date"
+    if decision.outcome == "release-open":
+        return "release-open"
+    if decision.outcome == "no-green-commit":
+        return "no-green-commit"
+    return "error"
+
+
+def promote_repository(
+    api: GitHubWriter,
+    target: Target,
+    mode: Mode,
+    merger: Merger,
+    now: datetime,
+    settings: Settings,
+    applies: ApplyLookup | None = None,
+) -> Promotion:
+    """Merge one repository's open release if every gate holds, then plan its next release.
+
+    The planner runs after the merger and reads the compare and pull requests afresh, so a
+    release merged in this pass is followed by the newest green commit after it. It runs
+    without the once-a-day rule. A due release whose diff from main changes a workflow is
+    held: the repository's own token can never hold the Workflows permission, so GitHub
+    would refuse its merge. It is still opened, for an orchestrator to merge.
+
+    Args:
+        api: The GitHub client; in live mode it can write the repository.
+        target: The repository.
+        mode: The run's mode, combined with the repository's auto_merge.
+        merger: How the merge is made.
+        now: The current time, aware.
+        settings: The search depth.
+        applies: Where staging applies are read; None reads the plane's check runs.
+
+    Returns:
+        The promotion; an API error or a broken release invariant is an `error` result.
+    """
+    repository = target["repository"]
+    if target["auto_merge"] == "off":
+        return Promotion(
+            repository, "not-enrolled", mode, f"{repository} is not enrolled in auto-promote."
+        )
+    mode = merge_mode(mode, target["auto_merge"])
+    try:
+        report = merge_repository(api, target, mode, merger, applies)
+    except (ApiError, ReleaseInvariantError) as error:
+        return Promotion(repository, "error", mode, str(error))
+    try:
+        decision = plan_repository(api, target, now, settings, applies, once_a_day=False)
+    except ApiError as error:
+        return Promotion(repository, "error", mode, str(error), merge=report)
+    outcome = promote_outcome(report, decision)
+    detail = decision.detail
+    if report.outcome != "no-release":
+        detail = f"{report.detail} {detail}"
+    if outcome != "due" or decision.sha is None:
+        return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
+    try:
+        opening = workflow_changes_gate(api, repository, decision.sha)
+    except ApiError as error:
+        return Promotion(repository, "error", mode, str(error), merge=report, decision=decision)
+    if opening.passed:
+        return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
+    held = f"{detail} Opened for an orchestrator merge: held by {opening.name}. {opening.detail}"
+    return Promotion(
+        repository, "held", mode, held, merge=report, decision=decision, opening=opening
+    )
+
+
+def github_outputs(values: dict[str, str]) -> str:
+    """Render values for GITHUB_OUTPUT, writing a multi-line value with a heredoc delimiter.
+
+    Args:
+        values: Output name mapped to its value.
+
+    Returns:
+        The text to append to the file.
+    """
+    lines: list[str] = []
+    for name, value in values.items():
+        if "\n" not in value:
+            lines.append(f"{name}={value}\n")
+            continue
+        delimiter = f"ghadelimiter_{secrets.token_hex(16)}"
+        body = value if value.endswith("\n") else f"{value}\n"
+        lines.append(f"{name}<<{delimiter}\n{body}{delimiter}\n")
+    return "".join(lines)
+
+
+def promote_outputs(promotion: Promotion) -> dict[str, str]:
+    """Build the step outputs of one promotion.
+
+    Args:
+        promotion: The promotion.
+
+    Returns:
+        `result`, `mode`, `merged-sha`, the merge commit on main when this pass merged a
+        release and empty otherwise, `open`, whether a release pull request should be
+        opened, and `hold`, the gate that keeps an opened release from auto-merging. When
+        `open` is true, also `sha`, `title`, `supersede`, `notes` and `release`, the matrix
+        entry the plan stage writes, as JSON. A release held only by `workflow-changes` is
+        still opened, so an orchestrator can merge it and the merger's gate comment names it.
+    """
+    merged = promotion.merge.merge_sha if promotion.merge is not None else None
+    hold = promotion.opening.name if promotion.opening is not None else ""
+    opens = promotion.outcome == "due" or bool(hold)
+    values = {
+        "result": promotion.outcome,
+        "mode": promotion.mode,
+        "merged-sha": merged or "",
+        "open": json.dumps(opens and promotion.decision is not None),
+        "hold": hold,
+    }
+    if not opens or promotion.decision is None:
+        return values
+    for entry in matrix([promotion.decision]):
+        values |= {
+            "sha": entry["sha"],
+            "title": entry["title"],
+            "supersede": json.dumps(entry["supersede"]),
+            "notes": entry["notes"],
+            "release": json.dumps(entry, separators=(",", ":")),
+        }
+    return values
+
+
+def promote_summary(promotion: Promotion) -> str:
+    """Render one promotion as a Markdown job summary.
+
+    Args:
+        promotion: The promotion.
+
+    Returns:
+        The summary, naming the merge gates and every commit left behind with its reasons.
+    """
+    if promotion.outcome == "not-enrolled":
+        return f"{promotion.detail}\n"
+    lines = [
+        f"### Auto-promote: {promotion.repository} ({promotion.mode})",
+        "",
+        f"**{promotion.outcome}**: {promotion.detail}",
+        "",
+    ]
+    if promotion.merge is not None and promotion.merge.outcome != "no-release":
+        lines.append(merge_summary(promotion.merge, promotion.mode))
+    if promotion.decision is not None:
+        lines.append(summary([promotion.decision], promotion.mode))
+    if promotion.opening is not None:
+        lines.append(gate_table([promotion.opening]))
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _promote(
+    args: argparse.Namespace,
+    api: GitHubWriter | None,
+    merger: Merger | None,
+    applies: ApplyLookup | None,
+) -> int:
+    """Run the promote stage for one repository.
+
+    Args:
+        args: The parsed arguments.
+        api: The GitHub client; None builds one from GH_TOKEN.
+        merger: How merges are made; None uses gh.
+        applies: Where staging applies are read; None reads the plane's check runs.
+
+    Returns:
+        0 for every judged result, including not enrolled; 1 for bad input or an error.
+    """
+    try:
+        settings = settings_from(args.search_depth)
+        if not REPOSITORY_PATTERN.fullmatch(args.repository):
+            message = f"--repository must be owner/name, got {args.repository!r}."
+            raise ConfigError(message)
+        targets = load_targets(args.config)
+    except ConfigError as error:
+        sys.stdout.write(f"::error::{error}\n")
+        return 1
+    mode = cast("Mode", args.mode)
+    try:
+        (chosen,) = select_targets(targets, args.repository)
+    except ConfigError:
+        promotion = Promotion(
+            args.repository,
+            "not-enrolled",
+            mode,
+            f"{args.repository} is not enrolled in auto-promote.",
+        )
+    else:
+        client = api or RestClient(os.environ.get("GH_TOKEN", ""))
+        now = datetime.fromisoformat(args.now) if args.now else datetime.now(UTC)
+        promotion = promote_repository(
+            client, chosen, mode, merger or GhMerger(), now, settings, applies
+        )
+    level = "::error::" if promotion.outcome == "error" else ""
+    sys.stdout.write(f"{level}{promotion.repository}: {promotion.outcome}. {promotion.detail}\n")
+    if promotion.merge is not None:
+        for gate in promotion.merge.gates:
+            state = "pass" if gate.passed else "FAIL"
+            sys.stdout.write(f"  {gate.name}: {state}. {gate.detail}\n")
+    if promotion.opening is not None and promotion.decision is not None:
+        sha = (promotion.decision.sha or "")[:7]
+        sys.stdout.write(
+            f"::warning::{promotion.repository}: release of {sha} held by "
+            f"{promotion.opening.name}. {promotion.opening.detail}\n"
+        )
+    if promotion.decision is not None:
+        for verdict in promotion.decision.left_behind:
+            sys.stdout.write(f"  left behind {verdict.sha[:7]}: {'; '.join(verdict.reasons)}\n")
+    _append(os.environ.get("GITHUB_OUTPUT"), github_outputs(promote_outputs(promotion)))
+    _append(os.environ.get("GITHUB_STEP_SUMMARY"), promote_summary(promotion))
+    return 1 if promotion.outcome == "error" else 0
 
 
 @dataclass(frozen=True)
@@ -2610,6 +2912,8 @@ def run(
         return _prepare(args)
     if stage == "merge":
         return _merge(args, api, merger, applies)
+    if stage == "promote":
+        return _promote(args, api, merger, applies)
     return _plan(args, api, applies)
 
 
