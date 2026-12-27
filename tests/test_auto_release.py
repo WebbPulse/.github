@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 import urllib.parse
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -2208,16 +2208,109 @@ def workflow() -> dict[Any, Any]:
     return document
 
 
-def test_the_workflow_fires_every_20_minutes_overnight_and_dispatches_as_a_dry_run() -> None:
-    """The schedule fires from 19:07 to 03:47 Pacific, off the hour; a dispatch lists."""
+def test_the_workflow_fires_every_20_minutes_in_the_morning_and_dispatches_as_a_dry_run() -> None:
+    """The schedule fires from 04:07 to 11:47 Pacific, off the hour; a dispatch lists."""
     triggers = workflow()[True]
     schedule = triggers["schedule"]
-    assert schedule == [
-        {"cron": "7,27,47 19-23 * * *", "timezone": "America/Los_Angeles"},
-        {"cron": "7,27,47 0-3 * * *", "timezone": "America/Los_Angeles"},
-    ]
-    assert all("0" not in entry["cron"].split()[0].split(",") for entry in schedule)
+    assert schedule == [{"cron": "7,27,47 4-11 * * *", "timezone": "America/Los_Angeles"}]
+    assert all(
+        minute % 30 != 0
+        for entry in schedule
+        for minute in cron_field(entry["cron"].split()[0], 59)
+    )
     assert triggers["workflow_dispatch"]["inputs"]["dry-run"]["default"] is True
+
+
+def cron_field(field: str, highest: int) -> list[int]:
+    """Expand one cron field of numbers, ranges, steps and stars.
+
+    Args:
+        field: The field, such as ``7,27,47`` or ``4-11`` or ``*/20``.
+        highest: The largest value the field allows; the smallest is 0.
+
+    Returns:
+        The values the field matches, ascending.
+    """
+    values: set[int] = set()
+    for part in field.split(","):
+        span, _, step = part.partition("/")
+        if span == "*":
+            low, high = 0, highest
+        elif "-" in span:
+            first, last = span.split("-")
+            low, high = int(first), int(last)
+        else:
+            low = high = int(span)
+        values.update(range(low, high + 1, int(step) if step else 1))
+    return sorted(values)
+
+
+def scheduled_slots() -> list[time]:
+    """List the Pacific wall clock times auto-release.yml is scheduled at each day.
+
+    Every schedule entry must run every day in the gate's own time zone, so its slots
+    compare directly with FIRST_PASS_FROM.
+
+    Returns:
+        The slots, ascending.
+    """
+    slots: set[time] = set()
+    for entry in workflow()[True]["schedule"]:
+        assert entry["timezone"] == planner.PACIFIC.key
+        minute, hour, day, month, weekday = entry["cron"].split()
+        assert (day, month, weekday) == ("*", "*", "*")
+        slots.update(time(h, m) for h in cron_field(hour, 23) for m in cron_field(minute, 59))
+    return sorted(slots)
+
+
+def slot_offset(slot: time) -> timedelta:
+    """Measure a wall clock time from midnight.
+
+    Args:
+        slot: The time.
+
+    Returns:
+        The duration since midnight.
+    """
+    return timedelta(hours=slot.hour, minutes=slot.minute)
+
+
+def test_every_on_time_scheduled_run_can_take_the_first_pass() -> None:
+    """No slot falls before FIRST_PASS_FROM, where the gate stops a run that starts on time."""
+    slots = scheduled_slots()
+    assert slots
+    assert [slot for slot in slots if slot < planner.FIRST_PASS_FROM] == []
+
+
+def test_on_time_scheduled_runs_can_take_a_second_pass_the_same_pacific_day() -> None:
+    """Some slot falls SECOND_PASS_GAP or more after a first pass slot, before midnight.
+
+    The gate counts passes per Pacific date, so the second pass must come the same day.
+    """
+    offsets = [slot_offset(slot) for slot in scheduled_slots()]
+    first_offsets = [offset for offset in offsets if offset >= slot_offset(planner.FIRST_PASS_FROM)]
+    assert any(
+        later - first >= planner.SECOND_PASS_GAP for first in first_offsets for later in offsets
+    )
+
+
+def test_the_gate_picks_both_passes_from_on_time_scheduled_runs() -> None:
+    """Runs created exactly at every slot of one Pacific day yield a first and a second pass."""
+    day = date(2026, 12, 28)
+    created = [
+        datetime.combine(day, slot, tzinfo=planner.PACIFIC).astimezone(UTC)
+        for slot in scheduled_slots()
+    ]
+    runs: list[dict[str, object]] = [
+        {"id": number, "created_at": moment.isoformat(), "conclusion": None}
+        for number, moment in enumerate(created, start=1)
+    ]
+    roles = [
+        planner.gate_decision("schedule", number, moment, runs).role
+        for number, moment in enumerate(created, start=1)
+    ]
+    assert roles.count("first-pass") == 1
+    assert roles.count("second-pass") == 1
 
 
 def test_the_gate_runs_first_and_a_no_go_skips_every_later_job() -> None:

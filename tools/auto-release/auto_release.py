@@ -20,8 +20,8 @@ could not be judged, is listed in one open issue in the repository named by
 or updates that issue and closes it once every repository is released or up to date; a
 dry run only prints what it would write.
 
-The gate (`--stage gate`) picks those two runs. GitHub starts scheduled runs hours late,
-so auto-release.yml schedules a run every 20 minutes from 19:07 to 03:47 Pacific and lets
+The gate (`--stage gate`) picks those two runs. GitHub starts scheduled runs late and drops
+many, so auto-release.yml schedules a run every 20 minutes from 04:07 to 11:47 Pacific and lets
 the gate choose: the first pass is the earliest scheduled run created at or after 04:00
 Pacific, and the second pass is the earliest created at least 90 minutes after it. Every
 other scheduled run stops at the gate and succeeds with its jobs skipped. The choice
@@ -2338,8 +2338,8 @@ def gate_decision(
 ) -> GateVerdict:
     """Decide whether this run is the day's first pass, its second pass, or neither.
 
-    The schedule fires every 20 minutes overnight because GitHub starts scheduled runs
-    hours late, by a delay that varies by day. The first pass, run A, is the earliest
+    The schedule fires every 20 minutes from 04:07 to 11:47 Pacific because GitHub starts
+    scheduled runs late and drops many of them. The first pass, run A, is the earliest
     scheduled run created at or after 04:00 Pacific on the Pacific date this run was
     created. The second pass, run B, is the earliest one created at least 90 minutes after
     A, so it merges the releases A opened once their CI is green. Runs are ordered by
