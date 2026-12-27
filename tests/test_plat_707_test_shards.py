@@ -346,9 +346,12 @@ def test_shard_matrices_list_one_entry_per_shard(job: str, smallest: int) -> Non
 def test_vitest_shard_job() -> None:
     """Vitest shards run beside the main job and upload one blob each."""
     job = jobs()["vitest-shards"]
-    assert job["name"] == "Unit tests (shard ${{ matrix.shard }} of ${{ inputs.vitest-shards }})"
-    assert job["if"] == "inputs.test-command != '' && inputs.vitest-shards != 1"
-    assert "needs" not in job
+    assert job["name"] == (
+        "Unit tests (shard ${{ matrix.shard }} of "
+        "${{ inputs.vitest-shard-target-seconds == '' && inputs.vitest-shards || needs.vitest-plan.outputs.count }})"
+    )
+    assert "inputs.vitest-shard-target-seconds == '' && inputs.vitest-shards != 1" in job["if"]
+    assert job["needs"] == ["vitest-plan"]
     order = names("vitest-shards")
     assert order.index("Plan the shard") < order.index("Unit tests") < order.index("Upload the shard report")
     assert "vitest-shard" in step("vitest-shards", "Plan the shard")["run"]
@@ -361,7 +364,8 @@ def test_vitest_report_job() -> None:
     """The report job merges every shard and gates coverage on the whole suite."""
     job = jobs()["vitest-report"]
     assert job["name"] == "Unit test report"
-    assert job["needs"] == ["vitest-shards"]
+    assert job["needs"] == ["vitest-plan", "vitest-shards"]
+    assert job["if"] == "!cancelled() && needs.vitest-shards.result == 'success'"
     order = names("vitest-report")
     sequence = ["Plan the merge", "Download the shard reports", "Merge the unit test reports", "Gate the unit test coverage"]
     assert [name for name in order if name in sequence] == sequence
@@ -429,7 +433,7 @@ def test_playwright_report_job() -> None:
 def test_all_checks_passed_waits_for_every_shard_job() -> None:
     """The required check covers the shard and report jobs."""
     final = jobs()["all-checks-passed"]
-    assert final["needs"] == ["typescript-ci", "vitest-shards", "vitest-report", "playwright", "playwright-report", "property-tests"]
+    assert final["needs"] == ["typescript-ci", "vitest-plan", "vitest-shards", "vitest-report", "playwright", "playwright-report", "property-tests"]
 
 
 @pytest.mark.parametrize("job", ["vitest-shards", "vitest-report", "playwright-report"])

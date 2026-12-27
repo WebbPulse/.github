@@ -429,6 +429,8 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `test-command` | string | `npm test -- --run --coverage` | Empty skips the step. |
 | `coverage_min_lines` / `coverage_min_branches` | string | `""` | Minimum Vitest v8 line and branch coverage, 0 to 100, checked after the unit tests from `coverage/coverage-summary.json` (the `json-summary` reporter) or else `coverage/coverage-final.json` (the default `json` reporter) under `working-directory`. Writes a job summary table; at or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
 | `vitest-shards` | number | `1` | Parallel jobs for `test-command`, 1 to 8. 1 runs the unit tests in the main job as before. Above 1, the main job keeps every other check and its name, while `Unit tests (shard i of n)` jobs run `test-command` with `--shard=i/n`, the default and blob reporters and the four global coverage thresholds zeroed, and a `Unit test report` job runs `vitest --merge-reports` with the coverage flags of `test-command`, so the merged coverage is written where a single run writes it, `vitest.config` thresholds apply to the whole suite, and the `coverage_min_*` gate runs on it. Needs Vitest 2.1 or later installed under `working-directory` or a parent up to the workspace root. An `npm` command without `--` gets one appended so the flags reach Vitest. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
+| `vitest-shard-target-seconds` | string | `""` | Seconds each Vitest shard should take; sizes and balances the shards from recorded per-file durations instead of the fixed `vitest-shards` count. A `Plan the unit test shards` job restores the durations from the Actions cache and plans `ceil(total / target)` shards, clamped to 1, `vitest-max-shards` and the file count, filling them slowest file first. With no durations recorded yet, `vitest-shards` and `--shard=i/n` are used. The unit tests always run in shard jobs, and the report job records the measured durations, saved to the cache only on `push`, `schedule` and `workflow_dispatch` runs. A file slower than the target is warned about. Empty, the default, is off. See [Sharded tests](#sharded-tests). Since 3.153.0 (PLAT-875). |
+| `vitest-max-shards` | string | `"8"` | The most shards `vitest-shard-target-seconds` may plan, 1 to 8. Since 3.153.0 (PLAT-875). |
 | `property_tests` / `property_tests_command` / `property_tests_profile` / `property_tests_seed` | boolean / string / string / string | `false` / `npx vitest run --testNamePattern @property` / `""` / `""` | Runs `property_tests_command` in a `Property tests` job with `WEBBPULSE_PROPERTY_EXAMPLES` and `WEBBPULSE_PROPERTY_SEED` set; pass them to `fc.configureGlobal({ numRuns, seed })` in the Vitest setup file. Profiles and seeds as in python-ci. Since 3.61.0. |
 | `build-command` | string | `npm run build` | Empty skips the step. |
 | `audit-level` | string | `""` | `low`, `moderate`, `high` or `critical`: runs `npm audit --audit-level=<level>` (or `pnpm audit`) after the install. Empty skips the audit. A registry outage (a 5xx from the audit endpoint, a 400 from the retired `audits/quick` fallback that npm calls when the bulk advisory endpoint fails, or `ENOTFOUND`, `ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EAI_AGAIN`) with no audit report is tried up to 4 times, backing off 10, 20 and 40 seconds, then the step warns and passes. Findings at or above the level, and any other failure, still fail. The install steps set `NPM_CONFIG_AUDIT=false` and `NPM_CONFIG_FUND=false`, so `npm ci`, `pnpm install` and any `install-command` override never make their own implicit audit call; this step is the only audit. |
@@ -468,6 +470,26 @@ and a failed shard fails `all-checks-passed`. The Playwright report job runs eve
 when a shard fails, so the merged report shows the failures. A Vitest shard cannot pass a
 whole-suite coverage threshold on its own, so shards zero the thresholds and the
 report job enforces them, and the `coverage_min_*` gate, on the merged coverage.
+
+With `vitest-shard-target-seconds`, the Vitest shard count follows the suite instead
+of a fixed number. The report job reads each file's time out of the shard blob
+reports and keeps it in the Actions cache, keyed by working directory; pull request
+runs only restore it, so a pull request cannot change the plan of `staging` or `main`.
+The plan job uploads the exact file assignment it made, and every shard and the
+report job read that artifact, so the matrix and the shards cannot disagree. Shard 1
+runs the whole suite minus every other shard's files, so a new file runs exactly once,
+there; the other shards run their own files by path. Files whose names hold shell
+glob characters, such as `[id].test.ts`, always go to shard 1. Because Vitest matches
+path filters as substrings, a new file whose path contains a planned file's path also
+runs in that file's shard until its own time is recorded; the report job warns when a
+file ran twice.
+
+```yaml
+    with:
+      test-command: npm run test:run -- --coverage
+      vitest-shards: 3
+      vitest-shard-target-seconds: "60"
+```
 
 `all-checks-passed` waits on the shard and report jobs. Existing required check names
 do not change; the shard and report jobs add new check names, which a ruleset does
