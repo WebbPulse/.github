@@ -112,6 +112,7 @@ NO_CHANGES_PATTERN = re.compile(r"\bTerraform plan: no changes\.")
 RESOURCE_REMOVAL_PATTERN = re.compile(
     r"^\s*#\s+(\S+)\s+(?:will be destroyed|must be replaced)\b", re.MULTILINE
 )
+PLANE_REMOVAL_PATTERN = re.compile(r"^- (`+) ?(?:-/\+|-) (.+?) ?\1(?!`)", re.MULTILINE)
 MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
@@ -1896,8 +1897,10 @@ def read_plan(summary: str, text: str) -> PlanReading:
     Args:
         summary: The check run's output summary, such as
             `Terraform plan: 1 to add, 0 to change, 0 to destroy.`
-        text: The check run's output text, which may list `# <address> will be destroyed`
-            or `# <address> must be replaced` lines.
+        text: The check run's output text. The WebbPulse Terraform plane lists each
+            replaced resource as a ``- `-/+ <address>` `` item and each destroyed one as
+            ``- `- <address>` ``; Terraform's own `# <address> will be destroyed` and
+            `# <address> must be replaced` lines are read too.
 
     Returns:
         The reading.
@@ -1909,7 +1912,11 @@ def read_plan(summary: str, text: str) -> PlanReading:
         destroys = 0
     else:
         destroys = None
-    addresses = tuple(dict.fromkeys(RESOURCE_REMOVAL_PATTERN.findall(text)))
+    named = [
+        *RESOURCE_REMOVAL_PATTERN.findall(text),
+        *(match.group(2) for match in PLANE_REMOVAL_PATTERN.finditer(text)),
+    ]
+    addresses = tuple(dict.fromkeys(named))
     return PlanReading(destroys, addresses, summary)
 
 

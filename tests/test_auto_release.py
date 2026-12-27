@@ -1250,6 +1250,96 @@ def test_the_plan_reader_counts_removals_and_names_their_addresses() -> None:
     assert planner.read_plan("Planned and finished", "").destroys is None
 
 
+PLANE_CHECK_RUN: dict[str, Any] = json.loads(
+    (ROOT / "tests" / "fixtures" / "auto-release" / "plane-replace-check-run.json").read_text()
+)
+PLANE_SUMMARY: str = PLANE_CHECK_RUN["output"]["summary"]
+PLANE_TEXT: str = PLANE_CHECK_RUN["output"]["text"]
+PLANE_REPLACED = "aws_lambda_invocation.car_generation_seed"
+
+
+def test_the_plan_reader_names_replacements_in_the_plane_check_text() -> None:
+    """The plane's `-/+` list items are read as removals; updates and creates are not."""
+    reading = planner.read_plan(PLANE_SUMMARY, PLANE_TEXT)
+
+    assert reading.destroys == 1
+    assert reading.addresses == (PLANE_REPLACED,)
+
+
+def test_the_plan_reader_names_destroys_and_moved_resources_in_the_plane_check_text() -> None:
+    """A `- ` destroy item counts, and a moved-from or imported suffix is not the address."""
+    text = (
+        "### Replace (1)\n\n"
+        '- `-/+ aws_route53_record.this["a b"]`, moved from `aws_route53_record.old`\n\n'
+        "### Destroy (2)\n\n"
+        "- `- aws_s3_bucket.logs`\n"
+        "- `- module.x.aws_sqs_queue.dead`, imported\n\n"
+        "### Move (1)\n\n"
+        "- `aws_iam_role.a` moved to `aws_iam_role.b`\n\n"
+        "### Create (1)\n\n"
+        "- `+ aws_s3_bucket.new`"
+    )
+
+    reading = planner.read_plan(
+        "Terraform plan: 2 to add, 0 to change, 3 to destroy.", text
+    )
+
+    assert reading.addresses == (
+        'aws_route53_record.this["a b"]',
+        "aws_s3_bucket.logs",
+        "module.x.aws_sqs_queue.dead",
+    )
+
+
+def test_a_plane_replacement_inside_the_allowlist_merges() -> None:
+    """The real plane check run's replacement is matched against the allowlist and passes."""
+    api = FakeGitHub(merge_bodies(plan_summary=PLANE_SUMMARY, plan_text=PLANE_TEXT))
+
+    report = merge(api, entry=target(plan_allowlist=["aws_lambda_invocation.*"]))
+
+    assert report.outcome == "merged", report.detail
+    assert PLANE_REPLACED in gate_named(report, "production-plan").detail
+
+
+def test_a_plane_replacement_outside_the_allowlist_holds_the_release() -> None:
+    """The real plane check run's replacement still holds when no pattern covers it."""
+    api = FakeGitHub(merge_bodies(plan_summary=PLANE_SUMMARY, plan_text=PLANE_TEXT))
+
+    report = merge(api, entry=target(plan_allowlist=[]))
+
+    assert report.outcome == "held"
+    detail = gate_named(report, "production-plan").detail
+    assert f"{PLANE_REPLACED}, outside the plan_allowlist" in detail
+
+
+def test_a_plane_destroy_with_no_listed_address_holds_even_with_an_allowlist() -> None:
+    """A destroy count whose check text lists only updates and creates cannot be matched."""
+    text = PLANE_TEXT.split("### Update")[1]
+    api = FakeGitHub(merge_bodies(plan_summary=PLANE_SUMMARY, plan_text=text))
+
+    report = merge(api, entry=target(plan_allowlist=["*"]))
+
+    assert report.outcome == "held"
+    assert "names 0 addresses" in gate_named(report, "production-plan").detail
+
+
+def test_a_cut_short_plane_list_holds_even_with_an_allowlist() -> None:
+    """A plane list cut short at GitHub's limit names fewer addresses than the count."""
+    text = (
+        "### Destroy (3)\n\n"
+        "- `- aws_s3_bucket.a`\n"
+        "- `- aws_s3_bucket.b`\n\n"
+        "... and 1 more, see the run page."
+    )
+    summary = "Terraform plan: 0 to add, 0 to change, 3 to destroy."
+    api = FakeGitHub(merge_bodies(plan_summary=summary, plan_text=text))
+
+    report = merge(api, entry=target(plan_allowlist=["*"]))
+
+    assert report.outcome == "held"
+    assert "names 2 addresses" in gate_named(report, "production-plan").detail
+
+
 def test_a_missing_production_plan_check_holds_the_release() -> None:
     """Without the PLAT-365 webbpulse-terraform check on the head the plan is unknown."""
     head = runs(NEW, "all-checks-passed", run_of("success")) | runs(

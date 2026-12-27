@@ -1,0 +1,12 @@
+{
+  "name": "webbpulse-terraform/CarModPicker",
+  "conclusion": "success",
+  "app": {
+    "slug": "webbpulse-terraform"
+  },
+  "output": {
+    "title": "Planned and finished",
+    "summary": "Terraform plan: 2 to add, 2 to change, 1 to destroy.\n\nPlanned with `-refresh=false` against the stored state, so changes made outside Terraform are not shown. The apply run's plan refreshes and reports them.",
+    "text": "Pull request #953 at 744ac83\n\n### Replace (1)\n\n- `-/+ aws_lambda_invocation.car_generation_seed`\n\n### Update (2)\n\n- `~ module.github_actions_role.aws_iam_role.this`\n- `~ module.lambda_api.aws_lambda_function.ci_managed[\"api\"]`\n\n### Create (1)\n\n- `+ module.api.aws_apigatewayv2_route.this[\"GET /health\"]`"
+  }
+}
