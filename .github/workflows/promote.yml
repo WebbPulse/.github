@@ -63,6 +63,15 @@ jobs:
       supersede: ${{ steps.stage.outputs.supersede }}
       notes: ${{ steps.stage.outputs.notes }}
     steps:
+      - name: Refuse to run from a branch other than the default
+        env:
+          RUN_REF: ${{ github.ref }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$RUN_REF" != "$DEFAULT_REF" ]; then
+            echo "::error::Promote runs only from $DEFAULT_REF; this run is on $RUN_REF."
+            exit 1
+          fi
       - name: Resolve the tooling ref
         id: tooling-ref
         env:

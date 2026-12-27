@@ -116,6 +116,10 @@ MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
 WORKFLOWS_PREFIX = ".github/workflows/"
+REVIEWER_APP_LOGIN = "webbpulse-reviewer[bot]"
+REVIEWER_VERDICTS = frozenset({"APPROVED", "CHANGES_REQUESTED", "DISMISSED"})
+REVIEW_PAGE_SIZE = 100
+COMMIT_FILE_LIMIT = 3000
 COMPARE_FILE_LIMIT = 300
 MERGE_PARENTS = 2
 WORKFLOW_FILE = "auto-release.yml"
@@ -1583,28 +1587,43 @@ def release_freeze_gate(api: GitHub, repository: str, shas: dict[str, str]) -> G
 
 
 
-def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
-    """Hold a nightly release that changes a workflow for an orchestrator merge.
-
-    SEC-30 keeps the Workflows permission off the release App. GitHub does not refuse such
-    a merge, so this gate is the policy that keeps the nightly merger off workflow changes.
-    The promote stage leaves it out: SEC reviews every workflow change before staging.
+def _pages(api: GitHub, path: str, key: str | None, what: str) -> list[dict[str, object]]:
+    """Read every page of one list, 100 items a page, until a short page.
 
     Args:
         api: The GitHub client.
-        repository: The repository as owner/name.
-        head_sha: The release head.
+        path: The path, with a query string to which `per_page` and `page` are appended.
+        key: The body key that holds the list, or None when the body is the list.
+        what: The list, for error messages.
 
     Returns:
-        The gate: failed when the release diff touches `.github/workflows/`, or is too
-        large for the compare API to list in full.
+        The items of every page, in order.
+
+    Raises:
+        ApiError: When a read fails or a page is not the expected shape.
     """
-    name = "workflow-changes"
-    compare = _as_dict(
-        api.get(f"repos/{repository}/compare/{PRODUCTION_BRANCH}...{head_sha}"), "compare"
-    )
-    files = _as_list(compare.get("files", []), "compare files")
-    touched = sorted(
+    joiner = "&" if "?" in path else "?"
+    items: list[dict[str, object]] = []
+    page = 1
+    while True:
+        body = api.get(f"{path}{joiner}per_page={REVIEW_PAGE_SIZE}&page={page}")
+        listed = _as_list(_as_dict(body, what).get(key, []) if key else body, what)
+        items.extend(listed)
+        if len(listed) < REVIEW_PAGE_SIZE:
+            return items
+        page += 1
+
+
+def _touched_workflows(files: Iterable[dict[str, object]]) -> list[str]:
+    """List the workflow files a change touches, under either name of a rename.
+
+    Args:
+        files: The changed files.
+
+    Returns:
+        Every path under `.github/workflows/`, sorted and without repeats.
+    """
+    return sorted(
         {
             str(entry.get(key))
             for entry in files
@@ -1612,19 +1631,187 @@ def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
             if str(entry.get(key) or "").startswith(WORKFLOWS_PREFIX)
         }
     )
-    if touched:
+
+
+def commit_workflow_files(api: GitHub, repository: str, commit: dict[str, object]) -> list[str]:
+    """List the workflow files one commit changes against its first parent.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        commit: The commit, as the compare API lists it.
+
+    Returns:
+        The workflow files it touches.
+
+    Raises:
+        ApiError: When a read fails, or the file list is too long to read in full.
+    """
+    sha = str(commit.get("sha") or "")
+    parents = _as_list(commit.get("parents", []), "commit parents")
+    if len(parents) > 1:
+        first = str(parents[0].get("sha") or "")
+        compare = _as_dict(api.get(f"repos/{repository}/compare/{first}...{sha}"), "compare")
+        files = _as_list(compare.get("files", []), "compare files")
+        if len(files) >= COMPARE_FILE_LIMIT:
+            message = (
+                f"merge commit {sha[:7]} changes {COMPARE_FILE_LIMIT} or more files against "
+                "its first parent, too many to read in full"
+            )
+            raise ApiError(message, status=0, rate_limited=False)
+        return _touched_workflows(files)
+    files = _pages(api, f"repos/{repository}/commits/{sha}", "files", "commit files")
+    if len(files) >= COMMIT_FILE_LIMIT:
+        message = f"commit {sha[:7]} changes {COMMIT_FILE_LIMIT} or more files, too many to read in full"
+        raise ApiError(message, status=0, rate_limited=False)
+    return _touched_workflows(files)
+
+
+def merging_pull(api: GitHub, repository: str, sha: str) -> dict[str, object] | None:
+    """Find the pull request into staging that merged as one commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The commit on staging.
+
+    Returns:
+        The merged pull request into staging whose `merge_commit_sha` is `sha`, or None
+        when there is none. An open or unrelated pull request that only contains the
+        commit never counts.
+
+    Raises:
+        ApiError: When a read fails.
+    """
+    pulls = _pages(api, f"repos/{repository}/commits/{sha}/pulls", None, "pulls")
+    for pull in pulls:
+        base = pull.get("base")
+        if (
+            pull.get("merged_at")
+            and isinstance(base, dict)
+            and base.get("ref") == STAGING_BRANCH
+            and pull.get("merge_commit_sha") == sha
+        ):
+            return pull
+    return None
+
+
+def reviewer_approved(reviews: Iterable[dict[str, object]], head_sha: str) -> bool:
+    """Tell whether the Reviewer App's standing verdict approves one head.
+
+    Args:
+        reviews: Every review of the pull request.
+        head_sha: The head the pull request merged at.
+
+    Returns:
+        True only when the Reviewer App's newest APPROVED, CHANGES_REQUESTED or dismissed
+        review is an approval of `head_sha`. Another account's approval, an approval of an
+        earlier head, or an approval later dismissed or followed by a request for changes
+        does not count.
+    """
+    standing = [
+        review
+        for review in reviews
+        if isinstance(user := review.get("user"), dict)
+        and user.get("type") == "Bot"
+        and user.get("login") == REVIEWER_APP_LOGIN
+        and review.get("state") in REVIEWER_VERDICTS
+    ]
+    if not standing:
+        return False
+    newest = max(standing, key=lambda review: int(str(review.get("id") or 0)))
+    return newest.get("state") == "APPROVED" and newest.get("commit_id") == head_sha
+
+
+def release_commits(api: GitHub, repository: str, head_sha: str) -> list[dict[str, object]]:
+    """List every commit a release would bring to production, reading each compare page.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The release head.
+
+    Returns:
+        The commits in `main...<head>`, oldest first.
+
+    Raises:
+        ApiError: When a read fails, or the pages do not add up to the compare's total.
+    """
+    path = f"repos/{repository}/compare/{PRODUCTION_BRANCH}...{head_sha}"
+    commits: list[dict[str, object]] = []
+    page = 1
+    while True:
+        body = _as_dict(api.get(f"{path}?per_page={REVIEW_PAGE_SIZE}&page={page}"), "compare")
+        total = body.get("total_commits")
+        listed = _as_list(body.get("commits", []), "compare commits")
+        commits.extend(listed)
+        if not isinstance(total, int):
+            message = "the compare did not report its total commits"
+            raise ApiError(message, status=0, rate_limited=False)
+        if len(commits) >= total or not listed:
+            break
+        page += 1
+    if len(commits) != total:
+        message = f"the compare listed {len(commits)} of {total} commits"
+        raise ApiError(message, status=0, rate_limited=False)
+    return commits
+
+
+def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
+    """Release a workflow change only when the Reviewer App approved the pull request that merged it.
+
+    The gate reads every commit in `main...<head>`, and for each one the files it changes
+    against its first parent. A commit that touches `.github/workflows/` must be the merge
+    commit of a pull request into staging that the Reviewer App (App 6281094) approved at
+    the exact head it merged. Anything else holds the release: a workflow commit with no
+    such pull request, an approval missing, stale, dismissed or superseded, or any read that
+    fails or cannot be completed. The deciding code runs from WebbPulse/.github, so no
+    product pull request can change it.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        head_sha: The release head.
+
+    Returns:
+        The gate: passed when no commit touches a workflow or every one that does is
+        approved, failed naming each unapproved pull request or commit otherwise.
+    """
+    name = "workflow-changes"
+    try:
+        compare = release_commits(api, repository, head_sha)
+        blocked: list[str] = []
+        approved: list[str] = []
+        for commit in compare:
+            sha = str(commit.get("sha") or "")
+            touched = commit_workflow_files(api, repository, commit)
+            if not touched:
+                continue
+            files = ", ".join(touched)
+            pull = merging_pull(api, repository, sha)
+            if pull is None:
+                blocked.append(f"{sha[:7]} changes {files} but no merged pull request into staging made it")
+                continue
+            number = pull.get("number")
+            head = pull.get("head")
+            merged_head = str(head.get("sha") or "") if isinstance(head, dict) else ""
+            reviews = _pages(api, f"repos/{repository}/pulls/{number}/reviews", None, "reviews")
+            if merged_head and reviewer_approved(reviews, merged_head):
+                approved.append(f"#{number}")
+                continue
+            blocked.append(
+                f"#{number} ({sha[:7]}) changes {files} without a {REVIEWER_APP_LOGIN} approval "
+                f"of its merged head {merged_head[:7]}"
+            )
+    except ApiError as error:
+        return Gate(name, passed=False, detail=f"The workflow approvals could not be read: {error}.")
+    if blocked:
+        return Gate(name, passed=False, detail="Held: " + "; ".join(blocked) + ".")
+    if approved:
         return Gate(
             name,
-            passed=False,
-            detail=f"It contains workflow changes ({', '.join(touched)}); "
-            "it needs an orchestrator merge.",
-        )
-    if len(files) >= COMPARE_FILE_LIMIT:
-        return Gate(
-            name,
-            passed=False,
-            detail=f"It changes {COMPARE_FILE_LIMIT} or more files, too many to rule out "
-            "workflow changes; it needs an orchestrator merge.",
+            passed=True,
+            detail=f"Every workflow change is approved by {REVIEWER_APP_LOGIN}: {', '.join(approved)}.",
         )
     return Gate(name, passed=True, detail="It changes no workflow.")
 
@@ -1951,8 +2138,6 @@ def merge_repository(
     mode: Mode,
     merger: Merger,
     applies: ApplyLookup | None = None,
-    *,
-    workflow_gate: bool = True,
 ) -> MergeReport:
     """Judge and, when every gate holds, merge one repository's open release.
 
@@ -1963,8 +2148,6 @@ def merge_repository(
             repository whose auto_merge is `dry-run` is always judged as a dry run.
         merger: How the merge is made.
         applies: Where the staging apply is read; None reads the plane's check runs.
-        workflow_gate: Whether a release that changes a workflow is held for an
-            orchestrator merge.
 
     Returns:
         The report.
@@ -2011,9 +2194,8 @@ def merge_repository(
             known_good_gate(api, target, head_sha, applies or PlaneCheckRuns(api)),
             merge_state_gate(pull),
             production_plan_gate(api, target, head_sha),
+            workflow_changes_gate(api, repository, head_sha),
         ]
-        if workflow_gate:
-            gates.append(workflow_changes_gate(api, repository, head_sha))
         if not all(gate.passed for gate in gates):
             if live:
                 upsert_gate_comment(api, repository, number, gate_comment(gates))
@@ -2477,8 +2659,8 @@ def promote_repository(
 
     The planner runs after the merger and reads the compare and pull requests afresh, so a
     release merged in this pass is followed by the newest green commit after it. It runs
-    without the once-a-day rule. A release that changes a workflow is merged like any
-    other: SEC reviews every workflow change before it reaches staging.
+    without the once-a-day rule. A release that changes a workflow merges only when the
+    Reviewer App approved each pull request that brought a workflow change to staging.
 
     Args:
         api: The GitHub client; in live mode it can write the repository.
@@ -2499,7 +2681,7 @@ def promote_repository(
         )
     mode = merge_mode(mode, target["auto_merge"])
     try:
-        report = merge_repository(api, target, mode, merger, applies, workflow_gate=False)
+        report = merge_repository(api, target, mode, merger, applies)
     except (ApiError, ReleaseInvariantError) as error:
         return Promotion(repository, "error", mode, str(error))
     try:
