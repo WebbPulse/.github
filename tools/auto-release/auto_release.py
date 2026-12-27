@@ -85,6 +85,7 @@ PLANE_CHECK = "webbpulse-terraform"
 FREEZE_CONTEXT = "release-freeze"
 FROZEN_STATES = frozenset({"failure", "error"})
 GATE_MARKER = "<!-- auto-release-gates -->"
+PLANE_NOTHING_TO_RUN = "No runs needed"
 REPORT_MARKER = "<!-- auto-release-not-released -->"
 REPORT_TITLE = "Auto release: repositories not released"
 REPORT_AUTHOR = "github-actions[bot]"
@@ -1605,9 +1606,10 @@ def production_plan_gate(
 ) -> Gate:
     """Require the PLAT-365 production plan to pass with no destroy or replace outside the allowlist.
 
-    The plane's `webbpulse-terraform` check on the head must have passed. When the
-    production workspace planned on the head, its plan must not have errored, and every
-    resource it destroys or replaces must match the repository's `plan_allowlist`.
+    The plane's `webbpulse-terraform` check on the head must have passed. The production
+    workspace must have planned on the head, unless that check says no workspace runs on
+    it; a plan that never posted holds the release. The plan must not have errored, and
+    every resource it destroys or replaces must match the repository's `plan_allowlist`.
 
     Args:
         api: The GitHub client.
@@ -1620,7 +1622,8 @@ def production_plan_gate(
     name = "production-plan"
     repository = target["repository"]
     workspace = target["production_workspace"]
-    aggregate = run_state(newest_run(api, repository, head_sha, PLANE_CHECK, PLANE_APP))
+    aggregate_run = newest_run(api, repository, head_sha, PLANE_CHECK, PLANE_APP)
+    aggregate = run_state(aggregate_run)
     if aggregate != "success":
         return Gate(
             name,
@@ -1631,10 +1634,20 @@ def production_plan_gate(
         return Gate(name, passed=True, detail=f"`{PLANE_CHECK}` passed; no production workspace.")
     run = newest_run(api, repository, head_sha, f"{PLANE_CHECK}/{workspace}", PLANE_APP)
     if run is None:
+        title = str(_nested(aggregate_run, "output", "title") or "")
+        if title == PLANE_NOTHING_TO_RUN:
+            return Gate(
+                name,
+                passed=True,
+                detail=f"`{PLANE_CHECK}` says no workspace runs on the head; nothing to plan.",
+            )
         return Gate(
             name,
-            passed=True,
-            detail=f"`{PLANE_CHECK}` passed and `{workspace}` did not plan on the head.",
+            passed=False,
+            detail=(
+                f"The `{workspace}` production plan is missing: `{PLANE_CHECK}` reports "
+                f"{title or 'no title'!r} but no `{PLANE_CHECK}/{workspace}` check ran on the head."
+            ),
         )
     state = run_state(run)
     if state != "success":
@@ -2351,25 +2364,78 @@ def _merge(
     return 1 if report.outcome == "error" else 0
 
 
-def not_released_report(decisions: list[Decision], run_url: str) -> str | None:
+@dataclass(frozen=True)
+class HeldRelease:
+    """An open release pull request the merger held, with the comment naming why.
+
+    Attributes:
+        repository: The repository as owner/name.
+        number: The pull request number.
+        comment_url: The gate comment's URL.
+    """
+
+    repository: str
+    number: int
+    comment_url: str
+
+
+def held_releases(api: GitHub, decisions: list[Decision]) -> list[HeldRelease]:
+    """Find the open release pull requests that carry the merger's gate comment.
+
+    The merger comments only when a gate holds a release, and a release that passes is
+    merged and closed, so an open `release/*` pull request with that comment is held.
+
+    Args:
+        api: The GitHub client.
+        decisions: Every decision; only repositories with a release open are read.
+
+    Returns:
+        The held releases, in decision order.
+    """
+    found: list[HeldRelease] = []
+    for decision in decisions:
+        if decision.outcome != "release-open":
+            continue
+        for pull in _release_pulls(api, decision.repository):
+            if not str(_nested(pull, "head", "ref")).startswith("release/"):
+                continue
+            number = _int(pull.get("number"))
+            comments = _as_list(
+                api.get(f"repos/{decision.repository}/issues/{number}/comments?per_page=100"),
+                "comments",
+            )
+            for comment in comments:
+                text = comment.get("body")
+                if isinstance(text, str) and GATE_MARKER in text:
+                    url = str(comment.get("html_url") or "")
+                    found.append(HeldRelease(decision.repository, number, url))
+                    break
+    return found
+
+
+def not_released_report(
+    decisions: list[Decision], run_url: str, held_pulls: list[HeldRelease] | None = None
+) -> str | None:
     """Render the issue body that lists every repository the planner could not release.
 
     Args:
         decisions: Every decision.
         run_url: This run's URL, or empty outside Actions.
+        held_pulls: The open release pull requests the merger held.
 
     Returns:
-        The Markdown body, or None when every repository was released, up to date or
-        already has a release open.
+        The Markdown body, or None when every repository was released, up to date or has
+        a release open that no gate holds.
     """
     held = [decision for decision in decisions if decision.outcome in NOT_RELEASED]
-    if not held:
+    pulls = held_pulls or []
+    if not held and not pulls:
         return None
     lines = [
         REPORT_MARKER,
         (
-            "Auto release could not release these repositories. Fix their staging checks or "
-            "e2e; the next pass tries again and closes this issue once every repository is "
+            "Auto release could not release these repositories. Fix what each row names; "
+            "the next pass tries again and closes this issue once every repository is "
             "released or up to date."
         ),
         "",
@@ -2385,6 +2451,9 @@ def not_released_report(decisions: list[Decision], run_url: str) -> str | None:
             )
             detail = f"{detail} {reasons}."
         lines.append(f"| {decision.repository} | {decision.outcome} | {detail.replace('|', '/')} |")
+    for release in pulls:
+        link = f"[its comment]({release.comment_url})"
+        lines.append(f"| {release.repository} | held | Release #{release.number}: see {link}. |")
     if run_url:
         lines.extend(["", f"Judged by [this run]({run_url})."])
     return "\n".join(lines) + "\n"
@@ -2431,7 +2500,7 @@ def report_not_released(
     Returns:
         A sentence naming what was done, for the log.
     """
-    body = not_released_report(decisions, run_url)
+    body = not_released_report(decisions, run_url, held_releases(api, decisions))
     issue = _report_issue(api, repository)
     if body is None:
         if issue is None:
@@ -2496,12 +2565,15 @@ def _plan(args: argparse.Namespace, api: GitHubWriter | None, applies: ApplyLook
             except ApiError as error:
                 note = f"::error::Could not report the repositories not released: {error}"
         else:
-            body = not_released_report(decisions, _run_url())
-            note = (
-                "Dry run: no repository would be reported as not released."
-                if body is None
-                else f"Dry run: would report these in {args.report_repository}:\n{body}"
-            )
+            try:
+                body = not_released_report(decisions, _run_url(), held_releases(client, decisions))
+                note = (
+                    "Dry run: no repository would be reported as not released."
+                    if body is None
+                    else f"Dry run: would report these in {args.report_repository}:\n{body}"
+                )
+            except ApiError as error:
+                note = f"::error::Could not read the held releases: {error}"
         sys.stdout.write(f"{note}\n")
 
     _append(

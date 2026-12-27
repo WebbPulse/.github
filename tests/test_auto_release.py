@@ -197,6 +197,7 @@ def run_of(
     app: str = "github-actions",
     summary: str = "",
     text: str = "",
+    title: str = "",
 ) -> dict[str, object]:
     """Build one check run.
 
@@ -207,6 +208,7 @@ def run_of(
         app: The publishing app's slug.
         summary: The output summary.
         text: The output text.
+        title: The output title.
 
     Returns:
         The check run mapping.
@@ -217,7 +219,7 @@ def run_of(
         "conclusion": conclusion,
         "started_at": started,
         "app": {"slug": app},
-        "output": {"title": "", "summary": summary, "text": text},
+        "output": {"title": title, "summary": summary, "text": text},
     }
 
 
@@ -1238,11 +1240,38 @@ def test_a_missing_production_plan_check_holds_the_release() -> None:
     assert "PLAT-365" in gate_named(report, "production-plan").detail
 
 
-def test_a_release_that_did_not_plan_production_passes_the_plan_gate() -> None:
-    """An app-only release has no production plan; the aggregate check alone decides."""
-    api = FakeGitHub(merge_bodies(plan_summary=None))
+def test_a_release_the_plane_had_nothing_to_run_on_passes_the_plan_gate() -> None:
+    """When the plane says no workspace runs on the head, there is no plan to wait for."""
+    nothing = run_of("success", app="webbpulse-terraform", title="No runs needed")
+    head = (
+        runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "e2e (staging)", run_of("success"))
+        | runs(NEW, "webbpulse-terraform", nothing)
+    )
+    api = FakeGitHub(merge_bodies(head_runs=head, plan_summary=None))
 
-    assert merge(api).outcome == "merged"
+    report = merge(api)
+
+    assert report.outcome == "merged"
+    assert "nothing to plan" in gate_named(report, "production-plan").detail
+
+
+def test_a_production_plan_that_never_posted_holds_the_release() -> None:
+    """Runs finished on the head but none planned production, so the plan is missing."""
+    finished = run_of("success", app="webbpulse-terraform", title="All runs finished")
+    head = (
+        runs(NEW, "all-checks-passed", run_of("success"))
+        | runs(NEW, "e2e (staging)", run_of("success"))
+        | runs(NEW, "webbpulse-terraform", finished)
+    )
+    api = FakeGitHub(merge_bodies(head_runs=head, plan_summary=None))
+
+    report = merge(api)
+
+    assert report.outcome == "held"
+    detail = gate_named(report, "production-plan").detail
+    assert "production plan is missing" in detail
+    assert "All runs finished" in detail
 
 
 def test_an_unreadable_plan_summary_holds_the_release() -> None:
@@ -2215,6 +2244,44 @@ def test_an_issue_someone_else_opened_with_the_marker_is_left_alone(
         responses(REPO, unreleased=[], ahead=0)
         | responses(OTHER, unreleased=[], ahead=0)
         | {REPORT_ISSUES: [planted]}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert api.writes == []
+
+
+def test_a_held_release_is_listed_with_a_link_to_its_gate_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An open release the merger held by its gates shows up in the report issue."""
+    held = pull(60, "release/2026-12-09-ccccccc", NEW, repo=OTHER)
+    gate = {"body": f"{planner.GATE_MARKER}\nheld", "html_url": "https://example.test/c/1"}
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, pulls=[held])
+        | green(NEW, OTHER)
+        | {f"repos/{OTHER}/issues/60/comments?per_page=100": [gate], REPORT_ISSUES: []}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    ((_, _, body),) = api.writes
+    assert f"| {OTHER} | held | Release #60: see [its comment](https://example.test/c/1). |" in str(
+        body["body"]
+    )
+
+
+def test_a_release_opened_without_a_gate_comment_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release pull request no gate has held yet is still on its way, not held."""
+    waiting = pull(60, "release/2026-12-09-ccccccc", NEW, repo=OTHER)
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, pulls=[waiting])
+        | green(NEW, OTHER)
+        | {f"repos/{OTHER}/issues/60/comments?per_page=100": [], REPORT_ISSUES: []}
     )
 
     run_reporting_plan(tmp_path, monkeypatch, api, live=True)
