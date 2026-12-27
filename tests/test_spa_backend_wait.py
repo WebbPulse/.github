@@ -37,6 +37,9 @@ def run_entry(
     branch: str = "main",
     created: str = "2027-01-15T08:00:00Z",
     head_sha: str = SHA,
+    event: str = "push",
+    workflow_id: int = 7,
+    head_repository: str = "o/r",
 ) -> dict[str, object]:
     """Build one workflow run as the list-workflow-runs API answers it.
 
@@ -48,11 +51,17 @@ def run_entry(
         branch: The head branch.
         created: The created_at timestamp.
         head_sha: The commit the run was triggered on.
+        event: The triggering event.
+        workflow_id: The workflow file's id.
+        head_repository: The full name of the head repository.
 
     Returns:
         The run entry.
     """
     return {
+        "event": event,
+        "workflow_id": workflow_id,
+        "head_repository": {"full_name": head_repository},
         "id": run_id,
         "name": name,
         "head_branch": branch,
@@ -249,7 +258,16 @@ def test_every_unpassed_conclusion_fails(conclusion: str) -> None:
 CANCELLED = run_entry(1, conclusion="cancelled")
 
 
-def successor(run_id: int, *, status: str = "completed", conclusion: str | None = "success", head_sha: str = NEWER) -> dict[str, object]:
+def successor(  # noqa: PLR0913
+    run_id: int,
+    *,
+    status: str = "completed",
+    conclusion: str | None = "success",
+    head_sha: str = NEWER,
+    event: str = "push",
+    workflow_id: int = 7,
+    head_repository: str = "o/r",
+) -> dict[str, object]:
     """Build a backend run on a newer push to the branch.
 
     Args:
@@ -257,11 +275,23 @@ def successor(run_id: int, *, status: str = "completed", conclusion: str | None 
         status: The run status.
         conclusion: The run conclusion.
         head_sha: The commit it was triggered on.
+        event: The triggering event.
+        workflow_id: The workflow file's id.
+        head_repository: The full name of the head repository.
 
     Returns:
         The run entry.
     """
-    return run_entry(run_id, status=status, conclusion=conclusion, created=f"2027-01-15T08:0{run_id}:00Z", head_sha=head_sha)
+    return run_entry(
+        run_id,
+        status=status,
+        conclusion=conclusion,
+        created=f"2027-01-15T08:0{run_id}:00Z",
+        head_sha=head_sha,
+        event=event,
+        workflow_id=workflow_id,
+        head_repository=head_repository,
+    )
 
 
 def test_a_cancelled_run_superseded_by_a_passing_newer_run_lets_the_spa_deploy() -> None:
@@ -313,6 +343,34 @@ def test_a_newer_run_whose_head_lacks_the_commit_is_ignored() -> None:
     assert status == 1
     assert clock.sleeps
     assert branch.compared == [UNRELATED]
+
+
+@pytest.mark.parametrize(
+    "impostor",
+    [
+        successor(2, event="pull_request", head_repository="fork/r"),
+        successor(2, event="pull_request"),
+        successor(2, event="pull_request_target"),
+        successor(2, head_repository="fork/r"),
+        successor(2, head_repository=""),
+        successor(2, workflow_id=8),
+    ],
+    ids=["fork-pull-request", "pull-request", "pull-request-target", "other-head-repository", "no-head-repository", "other-workflow"],
+)
+def test_a_run_that_only_looks_like_the_backend_never_stands_in(impostor: dict[str, object]) -> None:
+    """A fork PR run named like the backend, on a branch named like this one, cannot fake a pass (SEC review of PLAT-878)."""
+    branch = FakeBranch([CANCELLED, impostor])
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), subject.validate("Deploy Backend", "10", "120", "60"), LATE, branch)
+    assert status == 1
+    assert clock.sleeps
+    assert branch.compared == []
+
+
+def test_a_dispatched_newer_run_may_stand_in() -> None:
+    """A workflow_dispatch of the backend on a containing head counts like a push."""
+    branch = FakeBranch([CANCELLED, successor(2, event="workflow_dispatch")])
+    status, _, _ = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 0
 
 
 def test_a_failing_newer_run_fails_the_spa_deploy() -> None:

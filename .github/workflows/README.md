@@ -1925,7 +1925,10 @@ follow it. Only then does the job read the branch's runs created since the cance
 (`GET /repos/{repo}/actions/runs?branch=...&created=>=...`) and compare each candidate head
 with this commit (`GET /repos/{repo}/compare/{sha}...{head}`, `ahead` or `identical` counts).
 Each head is compared once per wait. A head that does not contain the commit, such as after
-a force push, is ignored.
+a force push, is ignored. A stand-in must also share the cancelled run's `workflow_id` and
+`head_repository.full_name` and be triggered by `push` or `workflow_dispatch`, so a fork pull
+request run named like the backend on a branch named like this one cannot fake a pass; the
+compare is only asked for runs that pass those checks.
 
 The wait is bounded by `backend-wait-minutes` (default 90, at most 110 inside the job's
 120 minute timeout) and polls no faster than every 120 seconds (`backend-poll-seconds`,

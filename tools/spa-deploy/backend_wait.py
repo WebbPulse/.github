@@ -34,6 +34,7 @@ MAXIMUM_WAIT_MINUTES = 110
 PASSING_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
 SUPERSEDED_CONCLUSION = "cancelled"
 CONTAINING_STATUSES = frozenset({"ahead", "identical"})
+STAND_IN_EVENTS = frozenset({"push", "workflow_dispatch"})
 USER_AGENT = "webbpulse-spa-deploy-backend-wait"
 
 State = Literal["ready", "waiting", "failed"]
@@ -71,6 +72,9 @@ class Run:
         created_at: When the run was created, in seconds since the epoch.
         html_url: The run's page.
         head_sha: The commit the run was triggered on.
+        event: The event that triggered the run, such as push.
+        workflow_id: The id of the workflow file the run belongs to.
+        head_repository: The full name of the repository the run's head came from.
     """
 
     run_id: int
@@ -81,6 +85,27 @@ class Run:
     created_at: float
     html_url: str
     head_sha: str = ""
+    event: str = ""
+    workflow_id: int = 0
+    head_repository: str = ""
+
+    def may_stand_in_for(self, cancelled: Run) -> bool:
+        """Tell whether this run is the same workflow, from the same repository, on a trusted event as a cancelled run.
+
+        Args:
+            cancelled: The cancelled run it would stand in for.
+
+        Returns:
+            True when the workflow id and head repository match the cancelled run's, both are known,
+            and this run was triggered by a push or a workflow_dispatch, never a pull request from a fork.
+        """
+        return (
+            self.event in STAND_IN_EVENTS
+            and self.workflow_id != 0
+            and self.workflow_id == cancelled.workflow_id
+            and self.head_repository != ""
+            and self.head_repository == cancelled.head_repository
+        )
 
     def is_newer_than(self, other: Run) -> bool:
         """Tell whether this run was created after another.
@@ -204,6 +229,21 @@ def parse_timestamp(value: object) -> float:
     return moment.timestamp()
 
 
+def head_repository_name(value: object) -> str:
+    """Read the full name out of a run's head_repository.
+
+    Args:
+        value: The head_repository object of a run entry.
+
+    Returns:
+        Its full_name, or empty when it is missing.
+    """
+    if not isinstance(value, dict):
+        return ""
+    name = value.get("full_name")
+    return name if isinstance(name, str) else ""
+
+
 def parse_runs(payload: Payload) -> list[Run]:
     """Read the runs out of a list-workflow-runs answer.
 
@@ -224,6 +264,7 @@ def parse_runs(payload: Payload) -> list[Run]:
         name = entry.get("name")
         if not isinstance(run_id, int) or not isinstance(name, str):
             continue
+        workflow_id = entry.get("workflow_id")
         runs.append(
             Run(
                 run_id=run_id,
@@ -234,6 +275,9 @@ def parse_runs(payload: Payload) -> list[Run]:
                 created_at=parse_timestamp(entry.get("created_at")),
                 html_url=str(entry.get("html_url") or ""),
                 head_sha=str(entry.get("head_sha") or ""),
+                event=str(entry.get("event") or ""),
+                workflow_id=workflow_id if isinstance(workflow_id, int) else 0,
+                head_repository=head_repository_name(entry.get("head_repository")),
             )
         )
     return runs
@@ -294,8 +338,9 @@ def superseding_runs(
         contains: Tells whether a commit has this SPA deploy's commit in its history.
 
     Returns:
-        The runs of a cancelled workflow on the branch, newer than its cancelled run, whose head
-        contains this commit.
+        The runs of a cancelled workflow on the branch, newer than its cancelled run, of the same
+        workflow file and head repository on a push or workflow_dispatch, whose head contains this
+        commit. The compare is asked only for runs that pass every other check.
     """
     by_name = {run.name: run for run in cancelled}
     kept: list[Run] = []
@@ -303,7 +348,9 @@ def superseding_runs(
         original = by_name.get(run.name)
         if original is None or run.run_id == own_run_id or run.head_branch != branch:
             continue
-        if run.is_newer_than(original) and run.head_sha and contains(run.head_sha):
+        if not run.is_newer_than(original) or not run.may_stand_in_for(original) or not run.head_sha:
+            continue
+        if contains(run.head_sha):
             kept.append(run)
     return kept
 
