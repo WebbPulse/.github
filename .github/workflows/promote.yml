@@ -1,0 +1,359 @@
+name: Promote
+
+on:
+  workflow_call:
+    inputs:
+      production-workflows:
+        description: >-
+          Newline separated workflow files, such as `deploy-site.yml`, to dispatch on the
+          production branch after this pass merged a release. Each is dispatched in order and
+          must finish successfully before the next one starts and before the e2e workflow is
+          dispatched. A run started by GITHUB_TOKEN starts no push workflow, so the merge
+          alone deploys nothing.
+        type: string
+        required: true
+      e2e-workflow:
+        description: >-
+          Workflow file dispatched on the production branch with `sha` set to the merged
+          release commit once every production workflow passed. Empty dispatches none.
+        type: string
+        required: false
+        default: "e2e.yml"
+      dry-run:
+        description: >-
+          Judge the repository and summarise what would be merged, opened and dispatched,
+          changing nothing.
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      result:
+        description: "The promote stage's verdict, such as `merged`, `due`, `held` or `up-to-date`."
+        value: ${{ jobs.promote.outputs.result }}
+      merged-sha:
+        description: "Merge commit of the release this pass merged into main; empty when none."
+        value: ${{ jobs.promote.outputs.merged-sha }}
+      pull-request:
+        description: "Number of the release pull request this pass opened or found open."
+        value: ${{ jobs.release.outputs.pull-request }}
+
+permissions: {}
+
+concurrency:
+  group: ${{ format('promote-{0}', github.repository) }}
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Judge and merge the release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    outputs:
+      result: ${{ steps.stage.outputs.result }}
+      mode: ${{ steps.stage.outputs.mode }}
+      merged-sha: ${{ steps.stage.outputs.merged-sha }}
+      sha: ${{ steps.stage.outputs.sha }}
+      title: ${{ steps.stage.outputs.title }}
+      supersede: ${{ steps.stage.outputs.supersede }}
+      notes: ${{ steps.stage.outputs.notes }}
+    steps:
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the promote tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .promote-tooling
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Run the promote stage
+        id: stage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          MODE: ${{ inputs.dry-run && 'dry-run' || 'live' }}
+          STAGE: ${{ github.workspace }}/.promote-tooling/tools/auto-release/auto_release.py
+        run: |
+          set -euo pipefail
+          python -I "$STAGE" --stage promote --repository "$REPOSITORY" --mode "$MODE"
+
+      - name: Summarise the outcome
+        if: ${{ !cancelled() && steps.tooling-ref.outcome == 'success' }}
+        env:
+          RESULT: ${{ steps.stage.outputs.result }}
+          MODE: ${{ steps.stage.outputs.mode }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          MERGED_SHA: ${{ steps.stage.outputs.merged-sha }}
+          SHA: ${{ steps.stage.outputs.sha }}
+          TITLE: ${{ steps.stage.outputs.title }}
+          SUPERSEDE: ${{ steps.stage.outputs.supersede }}
+          PRODUCTION_WORKFLOWS: ${{ inputs.production-workflows }}
+          E2E_WORKFLOW: ${{ inputs.e2e-workflow }}
+        run: |
+          set -euo pipefail
+
+          case "${RESULT:-}" in
+            merged) LINE="Merged the open release into main as \`${MERGED_SHA}\`." ;;
+            due) LINE="A release of \`${SHA}\` is due as \`${TITLE}\` (supersede ${SUPERSEDE})." ;;
+            held) LINE="Not promoted: the open release pull request is held because a gate has not passed yet." ;;
+            up-to-date) LINE="Not promoted: main already carries the newest green staging commit." ;;
+            release-open) LINE="Not promoted: a release pull request is already open and still waiting on its gates." ;;
+            no-green-commit) LINE="Not promoted: no recent staging commit has a passing \`e2e (staging)\`." ;;
+            not-enrolled) LINE="Not promoted: this repository is not enrolled in tools/auto-release/repos.json." ;;
+            error) LINE="Not promoted: the promote stage reported an error; see its log." ;;
+            "") LINE="Not promoted: the promote stage failed before it reported a result; see its log." ;;
+            *) LINE="Not promoted: the promote stage reported the unknown result \`${RESULT}\`." ;;
+          esac
+
+          if [ -n "$MERGED_SHA" ] && [ "$RESULT" != "merged" ]; then
+            LINE="Merged the open release into main as \`${MERGED_SHA}\`. ${LINE}"
+          fi
+
+          if [ "$DRY_RUN" = "true" ] || [ "${MODE:-live}" = "dry-run" ]; then
+            LINE="Dry run, nothing written or dispatched. ${LINE}"
+            if [ "$RESULT" = "due" ]; then
+              LINE="${LINE} Would open the release pull request for \`${SHA}\`."
+            fi
+            if [ -n "$MERGED_SHA" ]; then
+              WORKFLOWS=$(printf '%s\n' "$PRODUCTION_WORKFLOWS" | awk 'NF' | paste -sd ',' -)
+              LINE="${LINE} Would dispatch ${WORKFLOWS} on main, then ${E2E_WORKFLOW:-no e2e workflow}."
+            fi
+          fi
+
+          echo "$LINE"
+          {
+            echo "### Promote"
+            echo ""
+            echo "$LINE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${RESULT:-}" = "error" ]; then
+            echo "::error::The promote stage reported an error."
+            exit 1
+          fi
+
+  release:
+    name: Open the release pull request
+    needs: promote
+    if: ${{ !inputs.dry-run && needs.promote.outputs.result == 'due' && needs.promote.outputs.mode == 'live' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    outputs:
+      result: ${{ steps.open.outputs.result || steps.resolve.outputs.result }}
+      branch: ${{ steps.open.outputs.branch || steps.resolve.outputs.branch }}
+      pull-request: ${{ steps.open.outputs.pull-request || steps.resolve.outputs.pull-request }}
+    steps:
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the release tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .release-tooling
+          persist-credentials: false
+
+      - name: Verify the commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          INPUT_SHA: ${{ needs.promote.outputs.sha }}
+          STAGING_BRANCH: staging
+          PRODUCTION_BRANCH: main
+          CHECK_NAME: e2e (staging)
+          CHECK_APP: github-actions
+          SEARCH_DEPTH: "30"
+          SUPERSEDE: ${{ needs.promote.outputs.supersede }}
+          OWNER: ${{ github.repository_owner }}
+          RELEASE_SCRIPT: ${{ github.workspace }}/.release-tooling/tools/release-branch/release_branch.sh
+        run: bash "$RELEASE_SCRIPT" resolve
+
+      - name: Create the branch and open the pull request
+        id: open
+        if: steps.resolve.outputs.result == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+          BRANCH: ${{ steps.resolve.outputs.branch }}
+          AHEAD: ${{ steps.resolve.outputs.ahead }}
+          RELEASE_DATE: ${{ steps.resolve.outputs.date }}
+          SUPERSEDED: ${{ steps.resolve.outputs.superseded }}
+          STAGING_BRANCH: staging
+          PRODUCTION_BRANCH: main
+          CHECK_NAME: e2e (staging)
+          INPUT_TITLE: ${{ needs.promote.outputs.title }}
+          INPUT_NOTES: ${{ needs.promote.outputs.notes }}
+          CUT_BY: promote workflow
+          RUN_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+          RELEASE_SCRIPT: ${{ github.workspace }}/.release-tooling/tools/release-branch/release_branch.sh
+        run: bash "$RELEASE_SCRIPT" open
+
+      - name: Summarise a release that was not opened
+        if: steps.resolve.outputs.result == 'existing' || steps.resolve.outputs.result == 'nothing-to-release'
+        env:
+          RESULT: ${{ steps.resolve.outputs.result }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+          NUMBER: ${{ steps.resolve.outputs.pull-request }}
+        run: |
+          set -euo pipefail
+          if [ "$RESULT" = "existing" ]; then
+            LINE="Not opened: release pull request #${NUMBER} is already open and keeps its pinned commit."
+          else
+            LINE="Not opened: main already contains \`${SHA}\`."
+          fi
+          echo "$LINE"
+          printf '### Release pull request\n\n%s\n' "$LINE" >> "$GITHUB_STEP_SUMMARY"
+
+  production:
+    name: Deploy the merged release
+    needs: promote
+    if: ${{ !cancelled() && !inputs.dry-run && needs.promote.outputs.merged-sha != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch and wait for the production workflows, then e2e
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          MERGED_SHA: ${{ needs.promote.outputs.merged-sha }}
+          PRODUCTION_WORKFLOWS: ${{ inputs.production-workflows }}
+          E2E_WORKFLOW: ${{ inputs.e2e-workflow }}
+          PRODUCTION_BRANCH: main
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+
+          WORK=$(mktemp -d)
+          SUMMARY=${GITHUB_STEP_SUMMARY:-/dev/null}
+          printf '### Production\n\n' >> "$SUMMARY"
+
+          valid_workflow() {
+            [[ "$1" =~ ^[A-Za-z0-9_.-]+\.ya?ml$ ]]
+          }
+
+          dispatch() {
+            local workflow=$1 payload=$2 attempt delay=10
+            for attempt in 1 2 3; do
+              if gh api "repos/${REPOSITORY}/actions/workflows/${workflow}/dispatches" --method POST --input "$payload" > "${WORK}/dispatch.json"; then
+                return 0
+              fi
+              echo "Dispatching ${workflow} failed on attempt ${attempt} of 3."
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$delay"
+                delay=$((delay * 2))
+              fi
+            done
+            return 1
+          }
+
+          run_id_of() {
+            local workflow=$1 since=$2 id attempt
+            id=$(jq -r '.workflow_run_id // empty' "${WORK}/dispatch.json" 2>/dev/null || true)
+            if [ -n "$id" ]; then
+              echo "$id"
+              return 0
+            fi
+            for attempt in $(seq 1 10); do
+              id=$(gh api "repos/${REPOSITORY}/actions/workflows/${workflow}/runs?event=workflow_dispatch&branch=${PRODUCTION_BRANCH}&created=%3E%3D${since}&per_page=20" \
+                | jq -r '.workflow_runs | sort_by(.created_at, .id) | last | .id // empty')
+              if [ -n "$id" ]; then
+                echo "$id"
+                return 0
+              fi
+              echo "No ${workflow} run found yet, attempt ${attempt} of 10." >&2
+              sleep 6
+            done
+            return 1
+          }
+
+          fail() {
+            echo "::error::$1"
+            printf -- '- %s\n' "$1" >> "$SUMMARY"
+            exit 1
+          }
+
+          if ! [[ "$MERGED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            fail "merged-sha must be a full 40 character commit sha, got '${MERGED_SHA}'."
+          fi
+
+          mapfile -t WORKFLOWS < <(printf '%s\n' "$PRODUCTION_WORKFLOWS" | awk 'NF { $1 = $1; print }')
+          if [ "${#WORKFLOWS[@]}" -eq 0 ]; then
+            fail "production-workflows names no workflow, so the release merged as ${MERGED_SHA} would never deploy."
+          fi
+          for WORKFLOW in "${WORKFLOWS[@]}" ${E2E_WORKFLOW:+"$E2E_WORKFLOW"}; do
+            valid_workflow "$WORKFLOW" || fail "'${WORKFLOW}' is not a workflow file name such as deploy.yml."
+          done
+
+          HEAD=$(gh api "repos/${REPOSITORY}/commits/${PRODUCTION_BRANCH}" | jq -r '.sha')
+          if [ "$HEAD" != "$MERGED_SHA" ]; then
+            LINE="Skipped: ${PRODUCTION_BRANCH} has moved on from \`${MERGED_SHA}\` to \`${HEAD}\`, whose own promote run deploys it."
+            echo "::notice::${LINE}"
+            printf -- '- %s\n' "$LINE" >> "$SUMMARY"
+            exit 0
+          fi
+
+          jq -n --arg ref "$PRODUCTION_BRANCH" '{ref: $ref, return_run_details: true}' > "${WORK}/deploy.json"
+          for WORKFLOW in "${WORKFLOWS[@]}"; do
+            SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+            dispatch "$WORKFLOW" "${WORK}/deploy.json" || fail "Dispatching ${WORKFLOW} on ${PRODUCTION_BRANCH} failed three times; ${MERGED_SHA} is merged but not deployed."
+            RUN_ID=$(run_id_of "$WORKFLOW" "$SINCE") || fail "Dispatched ${WORKFLOW} but found no run of it to wait on; ${MERGED_SHA} is merged and its deploy is unconfirmed."
+            URL="${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}"
+            echo "Waiting on ${WORKFLOW}: ${URL}"
+            if ! gh run watch "$RUN_ID" --repo "$REPOSITORY" --exit-status --interval 30 > /dev/null; then
+              fail "${WORKFLOW} did not succeed on ${PRODUCTION_BRANCH} (${URL}); ${MERGED_SHA} is merged but not deployed."
+            fi
+            echo "- [${WORKFLOW}](${URL}) passed on \`${MERGED_SHA}\`." >> "$SUMMARY"
+          done
+
+          if [ -z "$E2E_WORKFLOW" ]; then
+            printf -- '- No e2e workflow is configured.\n' >> "$SUMMARY"
+            exit 0
+          fi
+          jq -n --arg ref "$PRODUCTION_BRANCH" --arg sha "$MERGED_SHA" '{ref: $ref, inputs: {sha: $sha}, return_run_details: true}' > "${WORK}/e2e.json"
+          SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          dispatch "$E2E_WORKFLOW" "${WORK}/e2e.json" || fail "Dispatching ${E2E_WORKFLOW} with sha ${MERGED_SHA} failed three times; production is deployed but unverified."
+          if RUN_ID=$(run_id_of "$E2E_WORKFLOW" "$SINCE"); then
+            echo "- Dispatched [${E2E_WORKFLOW}](${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}) for \`${MERGED_SHA}\`." >> "$SUMMARY"
+          else
+            echo "- Dispatched ${E2E_WORKFLOW} for \`${MERGED_SHA}\`; its run was not found to link." >> "$SUMMARY"
+          fi

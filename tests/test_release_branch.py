@@ -16,6 +16,7 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "release-branch.yml"
 README = ROOT / ".github" / "workflows" / "README.md"
+SCRIPT = ROOT / "tools" / "release-branch" / "release_branch.sh"
 REPO = "WebbPulse/Example"
 SHA = "c" * 40
 OLDER = "b" * 40
@@ -209,6 +210,7 @@ def run_step(
         "STAGING_BRANCH": "staging",
         "PRODUCTION_BRANCH": "main",
         "CHECK_NAME": "e2e (staging)",
+        "RELEASE_SCRIPT": str(SCRIPT),
         **env,
     }
     process = subprocess.run(

@@ -4886,6 +4886,11 @@ Cuts a production release from one fixed staging commit. It takes a staging sha 
 `e2e (staging)` passed, creates `release/<YYYY-MM-DD>-<sha7>` at that sha, and opens the
 `release/* → main` pull request. Merge that pull request as a **merge commit**.
 
+Since PLAT-747 the picking and opening live in
+[`tools/release-branch/release_branch.sh`](../../tools/release-branch/release_branch.sh),
+which the job checks out from `WebbPulse/.github` at the commit the caller pinned, without
+credentials. [`promote.yml`](#promoteyml) runs the same script with `GITHUB_TOKEN`.
+
 ### Why releases come from a branch, not from `staging`
 
 A `staging → main` pull request has `staging` as its head, so every merge into staging
@@ -5400,6 +5405,48 @@ Until the App holds Commit statuses write and Checks read the token request fail
 job fails without merging; the `plan` and `release` jobs still run.
 
 ---
+
+## `promote.yml`
+
+PLAT-747. Promotes green staging to `main` with no stored key: the product repository's
+own `GITHUB_TOKEN` drives its release. Each pass checks out only `WebbPulse/.github`
+tooling at the commit the caller pinned (`job.workflow_sha`), without credentials, and
+runs [`auto_release.py`](../../tools/auto-release/auto_release.py) `--stage promote`
+for the calling repository. Passes for one repository never overlap
+(`promote-<owner/name>`, never cancelled).
+
+| Job | Runs when | What it does |
+|---|---|---|
+| `promote` | always | Merges an open green `release/*` pull request into `main` through the existing gates, as a merge commit and never a bypass, then plans the next release. Writes one summary line for every verdict; a pass that promotes nothing says why, and an `error` verdict fails the job. |
+| `release` | `result` is `due` and the stage's `mode` is `live` | Opens the release pull request with [`tools/release-branch/release_branch.sh`](../../tools/release-branch/release_branch.sh), the same script [`release-branch.yml`](#release-branchyml) runs: the same `release/<date>-<sha7>` branch, title, notes and superseding of an older open release. The branch is a ref created at the staging commit itself, with no new commit, so the pull request's head already carries that commit's push-suite `all-checks-passed`, `Standards / Standards` and `e2e (staging)`. The pass ends there; a later pass merges it once its gates are green. |
+| `production` | `merged-sha` is set | Dispatches each `production-workflows` entry on `main` in order and waits for each run to succeed, then dispatches `e2e-workflow` with `sha` set to the merged commit and links its run. A merge by `GITHUB_TOKEN` starts no push workflow, so this is what deploys it. Each dispatch is tried three times with backoff; a dispatch that still fails, or a deploy that does not succeed, fails the job naming it, and e2e is not dispatched over an old build. It keys on `merged-sha`, not `result`, because a pass can merge and then find the next release due. Use **Re-run failed jobs**: it re-dispatches with the same `merged-sha`, while a full re-run finds nothing to merge. If `main` has moved past `merged-sha`, it dispatches nothing. |
+
+The product's `ci.yml` must run on `push` to `staging`, so the staging commit carries
+its required checks in a push suite: a check from a `workflow_dispatch` run lands in a
+dispatch suite that rulesets do not count.
+
+| Input | Type | Default | Meaning |
+|---|---|---|---|
+| `production-workflows` | string | required | Newline separated workflow files to dispatch on `main` after a merge, such as `deploy-site.yml`. |
+| `e2e-workflow` | string | `e2e.yml` | Workflow dispatched on `main` with `-f sha=<merged-sha>` after every deploy passed. Empty dispatches none. |
+| `dry-run` | boolean | `false` | Judge and summarise only: nothing is merged, opened or dispatched. |
+
+Outputs: `result`, `merged-sha` and `pull-request`.
+
+```yaml
+jobs:
+  promote:
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+      checks: read
+      statuses: read
+    uses: WebbPulse/.github/.github/workflows/promote.yml@v3
+    with:
+      production-workflows: |
+        deploy-site.yml
+```
 
 ## Merging: auto-merge on green
 
