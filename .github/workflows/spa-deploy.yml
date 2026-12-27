@@ -223,8 +223,11 @@ on:
           Set, a job first waits until the newest run of each on this commit and branch has
           concluded success, so the SPA never goes live ahead of the API it calls; a run that
           failed fails the deploy, and a workflow with no run for the commit had nothing to
-          deploy and is not waited on. Empty, the default, deploys at once. The calling job
-          must grant actions: read when this is set.
+          deploy and is not waited on. A run that was cancelled, as concurrency does when a
+          newer push supersedes it, is judged by the newest later run of that workflow on the
+          branch whose head contains this commit, and fails the deploy at the timeout when no
+          such run appears. Empty, the default, deploys at once. The calling job must grant
+          actions: read and contents: read when this is set.
         type: string
         required: false
         default: ""

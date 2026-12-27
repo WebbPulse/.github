@@ -1908,7 +1908,8 @@ workflow, so a passing re-run supersedes a failed run:
 |---|---|
 | Concluded `success` (also `skipped` or `neutral`) | Deploys. The run's own jobs, including its Terraform apply wait and its `/health` smoke, all passed. |
 | Queued, waiting or in progress, for example held on a plane apply | Waits, reading again every `backend-poll-seconds`. |
-| Concluded anything else (`failure`, `cancelled`, `timed_out`, ...) | Fails with an error naming the run. Nothing is deployed. |
+| Concluded `cancelled` | Follows the newest run of that workflow on the branch created after it whose head contains this commit (3.151.0, PLAT-878). That run's success deploys and its failure fails the deploy. While it is going, or until one appears, the job waits; with none by the timeout it fails. A cancelled run alone never deploys. |
+| Concluded anything else (`failure`, `timed_out`, ...) | Fails with an error naming the run. Nothing is deployed. |
 | None on this commit and branch | Deploys: the backend's push path filter matched nothing, so it had nothing to deploy. A run is still expected for `backend-grace-seconds` (default 60) after this run was created, since runs for one push appear a few seconds apart. |
 
 The backend deploy workflows need no change: the run conclusion already carries the
@@ -1918,15 +1919,24 @@ Runs on another branch never count, so a staging run on the same sha cannot rele
 production SPA. A `workflow_dispatch` rollback deploys at once when the commit has no
 backend run, and still waits on one that is in progress.
 
+A newest run that was cancelled is usually one that concurrency superseded with a run for a
+newer push, and the newer push may touch no frontend path, so no later SPA deploy would
+follow it. Only then does the job read the branch's runs created since the cancelled one
+(`GET /repos/{repo}/actions/runs?branch=...&created=>=...`) and compare each candidate head
+with this commit (`GET /repos/{repo}/compare/{sha}...{head}`, `ahead` or `identical` counts).
+Each head is compared once per wait. A head that does not contain the commit, such as after
+a force push, is ignored.
+
 The wait is bounded by `backend-wait-minutes` (default 90, at most 110 inside the job's
 120 minute timeout) and polls no faster than every 120 seconds (`backend-poll-seconds`,
 PLAT-318). Running out of time fails the deploy. A 5xx or rate limited read is retried at
-the next poll; a 401, 403 or 404 fails at once.
+the next poll; a 401, 403 or 404 fails at once, except a 404 from the compare, which means
+the commits share no history and the head is ignored.
 
 The wait job declares no `permissions` and inherits the calling job's grant, because a
 declared `actions: read` would fail every caller that does not grant it, even with the job
 skipped. A caller that sets `backend-workflows` therefore adds `actions: read` to its
-calling job; one that leaves it empty, the default, needs nothing new and deploys at once.
+calling job, beside the `contents: read` the deploy already needs and the compare reads; one that leaves it empty, the default, needs nothing new and deploys at once.
 
 ```yaml
 jobs:
