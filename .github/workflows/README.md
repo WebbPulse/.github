@@ -4570,7 +4570,7 @@ conftest over each directory's `.tf` files and reports these, each with its fix:
 | `data.aws_kms_secrets`, `data.aws_cognito_user_pool_client`, `data.azurerm_key_vault_secret`, `data.google_secret_manager_secret_version` | always, as a data source | the `ephemeral` block where the provider has one, or a runtime read |
 | `data.aws_ssm_parameters_by_path` | `with_decryption` is not `false` | `with_decryption = false`, or a runtime read |
 
-Since 3.168.0 (PLAT-902) the rule also covers the types from `docdb` down. It reads
+Since 3.170.0 (PLAT-902) the rule also covers the types from `docdb` down. It reads
 configuration only, so a secret that reaches state through a local, a `templatefile`, a
 module input or a sensitive variable passed to a plain argument is not seen; plan-time
 detection of those belongs to the control plane.
@@ -4596,7 +4596,7 @@ policy_exceptions:
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `working-directories` | `terraform` | Space or newline separated root directories or globs. Globs skip dot directories and directories without `.tf` files; `.` is the repository root and is checked (the policy and state-secrets gates skipped it before 3.168.0). |
+| `working-directories` | `terraform` | Space or newline separated root directories or globs. Globs skip dot directories and directories without `.tf` files; `.` is the repository root and is checked (the policy and state-secrets gates skipped it before 3.170.0). |
 | `module-directories` | empty | Module directories or globs, such as `modules/*`. Always initialised with `-backend=false`. |
 | `terraform-version` | `.terraform-version`, else `1.16.4` | Terraform version to install. |
 | `tflint-version` | `v0.66.0` | tflint release to install. |
