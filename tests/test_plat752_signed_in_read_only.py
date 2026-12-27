@@ -303,6 +303,7 @@ def test_browser_artifacts_are_not_uploaded_when_signed_in(read_only: str, signe
     """No traces, videos, screenshots or storage state leave a signed-in read-only run."""
     condition = str(suite_step("Upload the browser artifacts")["if"])
     context = {
+        "steps.scrub.outcome": "success",
         "steps.deploy-recheck.outputs.yield": "",
         "needs.gate.outputs.read-only": read_only,
         "needs.gate.outputs.read-only-signed-in": signed_in,

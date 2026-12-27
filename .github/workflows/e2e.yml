@@ -134,8 +134,9 @@ on:
       gate-ssm-parameter:
         description: >-
           SSM SecureString parameter holding the staging x-origin-verify value. The suite reads
-          it itself with boto3. The workflow reads it once, only to mask it in the log, and
-          never exports it. Empty skips the gate, which is what production passes.
+          it itself with boto3. The workflow reads it once to mask it in the log and once
+          more to scrub it from the artifacts, and never exports it. Empty skips the gate,
+          which is what production passes.
         type: string
         required: false
         default: ""
@@ -1703,14 +1704,16 @@ jobs:
           fi
           echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
 
-      - name: Check out the live alias tool
+      - name: Check out the live alias and artifact scrub tools
         if: steps.deploy-recheck.outputs.yield != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
           ref: ${{ steps.tooling-ref.outputs.ref }}
           path: .live-alias-tooling
-          sparse-checkout: tools/lambda-api-deploy
+          sparse-checkout: |
+            tools/lambda-api-deploy
+            tools/e2e-artifact-scrub
           persist-credentials: false
 
       - name: Check the live aliases serve the applied configuration
@@ -2558,8 +2561,30 @@ jobs:
           main()
           PY
 
+      - name: Scrub the access gate value from the artifacts
+        id: scrub
+        if: always() && steps.deploy-recheck.outputs.yield != 'true'
+        env:
+          BROWSER_ARTIFACTS: ${{ inputs.working-directory }}/e2e-browser-artifacts
+        run: |
+          set -euo pipefail
+          if [ -z "$E2E_GATE_SSM_PARAMETER" ]; then
+            echo "No access gate parameter is set, so there is no gate value to scrub."
+            exit 0
+          fi
+          if [ ! -e "$JUNIT_PATH" ] && [ ! -e "$BROWSER_ARTIFACTS" ]; then
+            echo "The suite wrote no artifacts, so there is nothing to scrub."
+            exit 0
+          fi
+          aws ssm get-parameter \
+            --name "$E2E_GATE_SSM_PARAMETER" \
+            --with-decryption \
+            --query Parameter.Value \
+            --output text \
+            | python3 -I .live-alias-tooling/tools/e2e-artifact-scrub/scrub.py "$JUNIT_PATH" "$BROWSER_ARTIFACTS"
+
       - name: Upload the browser artifacts
-        if: always() && steps.deploy-recheck.outputs.yield != 'true' && !(needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true')
+        if: always() && steps.scrub.outcome == 'success' && steps.deploy-recheck.outputs.yield != 'true' && !(needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-browser-${{ needs.gate.outputs.environment }}
@@ -2568,7 +2593,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload the junit report
-        if: always() && steps.deploy-recheck.outputs.yield != 'true'
+        if: always() && steps.scrub.outcome == 'success' && steps.deploy-recheck.outputs.yield != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: e2e-junit-${{ needs.gate.outputs.environment }}
@@ -2649,6 +2674,7 @@ jobs:
         env:
           SUITE_OUTCOME: ${{ steps.suite.outcome }}
           PRE_SUITE_OUTCOME: ${{ steps.pre-suite.outcome }}
+          SCRUB_OUTCOME: ${{ steps.scrub.outcome }}
           TERRAFORM_OUTCOME: ${{ steps.terraform.outcome }}
           LIVE_ALIAS_OUTCOME: ${{ steps.live-alias.outcome }}
           DEPLOY_SHA_OUTCOME: ${{ steps.deploy-sha.outcome }}
@@ -2778,12 +2804,18 @@ jobs:
               lines.push("");
             }
 
+            const scrubbed = process.env.SCRUB_OUTCOME !== "failure";
+            if (!scrubbed) {
+              lines.push("The artifact scrub failed, so this run fails and uploaded no junit report or browser artifacts. The job log shows why.");
+              lines.push("");
+            }
+
             if (xml === null) {
               lines.push(`No junit report was written to \`${path.basename(junitPath)}\`, so the suite did not reach the reporting stage.`);
             } else {
               const counts = totals(xml);
               lines.push(`Tests: ${counts.tests}, failures: ${counts.failures}, errors: ${counts.errors}, skipped: ${counts.skipped}.`);
-              const failed = failedTestIds(xml);
+              const failed = scrubbed ? failedTestIds(xml) : [];
               if (failed.length > 0) {
                 lines.push("");
                 lines.push("### Failed tests");

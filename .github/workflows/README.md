@@ -2337,9 +2337,16 @@ notice naming the reason and the run stays anonymous, exactly as without the inp
 Right after assuming the role, before any other step uses it, `Mask the access gate value`
 reads the same parameter and registers the value with `::add-mask::`, so a failing test that
 prints it shows `***`. It never exports the value, and it fails the job when the parameter is
-set but cannot be read or is empty. A mask covers the log only, not `e2e-results.xml` or other
-artifacts; webbpulse-python keeps credentials out of those. Since 3.180.0 (PLAT-994). The e2e
-user's password arrives as a secret, so GitHub masks it.
+set but cannot be read or is empty. Since 3.180.0 (PLAT-994). The e2e user's password
+arrives as a secret, so GitHub masks it.
+
+**The gate value is scrubbed from the artifacts.** A mask covers the log only. Before the
+uploads, `Scrub the access gate value from the artifacts` replaces the value with `***` in
+`e2e-results.xml` and everything under `e2e-browser-artifacts`, including inside `trace.zip`,
+then reads every file again. It prints counts only. If the value cannot be read, a file cannot
+be processed or the second scan still finds the value, the job fails, its check cannot pass
+and neither artifact is uploaded. Without a gate parameter it does nothing. It covers the gate
+value only, not passwords, tokens or the signed gate cookies (PLAT-998).
 
 **The gate cookie inputs.** The staging web origin sits behind the access gate, so browser and
 frontend requests need minted CloudFront signed cookies. `gate-signing-key-ssm-parameter`,
