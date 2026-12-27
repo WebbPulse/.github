@@ -58,12 +58,20 @@ jobs:
       mode: ${{ steps.stage.outputs.mode }}
       merged-sha: ${{ steps.stage.outputs.merged-sha }}
       open: ${{ steps.stage.outputs.open }}
-      hold: ${{ steps.stage.outputs.hold }}
       sha: ${{ steps.stage.outputs.sha }}
       title: ${{ steps.stage.outputs.title }}
       supersede: ${{ steps.stage.outputs.supersede }}
       notes: ${{ steps.stage.outputs.notes }}
     steps:
+      - name: Refuse to run from a branch other than the default
+        env:
+          RUN_REF: ${{ github.ref }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$RUN_REF" != "$DEFAULT_REF" ]; then
+            echo "::error::Promote runs only from $DEFAULT_REF; this run is on $RUN_REF."
+            exit 1
+          fi
       - name: Resolve the tooling ref
         id: tooling-ref
         env:
@@ -107,7 +115,6 @@ jobs:
           MODE: ${{ steps.stage.outputs.mode }}
           DRY_RUN: ${{ inputs.dry-run }}
           MERGED_SHA: ${{ steps.stage.outputs.merged-sha }}
-          HOLD: ${{ steps.stage.outputs.hold }}
           SHA: ${{ steps.stage.outputs.sha }}
           TITLE: ${{ steps.stage.outputs.title }}
           SUPERSEDE: ${{ steps.stage.outputs.supersede }}
@@ -119,13 +126,7 @@ jobs:
           case "${RESULT:-}" in
             merged) LINE="Merged the open release into main as \`${MERGED_SHA}\`." ;;
             due) LINE="A release of \`${SHA}\` is due as \`${TITLE}\` (supersede ${SUPERSEDE})." ;;
-            held)
-              if [ -n "${HOLD:-}" ]; then
-                LINE="Not promoted: the release of \`${SHA}\` is held by \`${HOLD}\`; its pull request is opened for an orchestrator merge."
-              else
-                LINE="Not promoted: the open release pull request is held because a gate has not passed yet."
-              fi
-              ;;
+            held) LINE="Not promoted: the open release pull request is held because a gate has not passed yet." ;;
             up-to-date) LINE="Not promoted: main already carries the newest green staging commit." ;;
             release-open) LINE="Not promoted: a release pull request is already open and still waiting on its gates." ;;
             no-green-commit) LINE="Not promoted: no recent staging commit has a passing \`e2e (staging)\`." ;;
@@ -141,7 +142,7 @@ jobs:
 
           if [ "$DRY_RUN" = "true" ] || [ "${MODE:-live}" = "dry-run" ]; then
             LINE="Dry run, nothing written or dispatched. ${LINE}"
-            if [ "$RESULT" = "due" ] || [ -n "${HOLD:-}" ]; then
+            if [ "$RESULT" = "due" ]; then
               LINE="${LINE} Would open the release pull request for \`${SHA}\`."
             fi
             if [ -n "$MERGED_SHA" ]; then

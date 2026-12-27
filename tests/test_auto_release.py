@@ -55,6 +55,24 @@ def load_planner() -> ModuleType:
 planner = load_planner()
 
 
+def compare_page(body: object, page: int) -> object:
+    """Serve one page of a canned compare, counting its commits as the total.
+
+    Args:
+        body: The canned compare body.
+        page: The page asked for.
+
+    Returns:
+        The body for page one, and the body with no commits for later pages.
+    """
+    if not isinstance(body, dict):
+        return body
+    commits = body.get("commits", [])
+    total = len(commits) if isinstance(commits, list) else 0
+    served = {"total_commits": total} | body
+    return served if page == 1 else served | {"commits": []}
+
+
 class FakeGitHub:
     """Serves canned API bodies by exact path and records each request.
 
@@ -103,8 +121,13 @@ class FakeGitHub:
             return self.bodies[path]
         if "/check-runs?" in path:
             return {"check_runs": []}
-        if re.search(r"/commits/[0-9a-f]{40}/pulls$", path):
+        if re.search(r"/commits/[0-9a-f]{40}/pulls(\?per_page=100&page=\d+)?$", path):
             return []
+        paged = re.fullmatch(r"(.+)[?&]per_page=100&page=(\d+)", path)
+        if paged and "/compare/" in paged[1] and paged[1] in self.bodies:
+            return compare_page(self.bodies[paged[1]], int(paged[2]))
+        if paged and re.search(r"/commits/[0-9a-f]{40}$|/reviews$", paged[1]):
+            return {"files": []} if "/commits/" in paged[1] else []
         message = f"GET {path} returned HTTP 404"
         raise planner.ApiError(message, status=404, rate_limited=False)
 
@@ -989,6 +1012,7 @@ def merge_bodies(
             "files": files if files is not None else [{"filename": "app/main.py"}],
         },
         f"repos/{REPO}/compare/staging...{NEW}": {"status": "behind"},
+        f"repos/{REPO}/commits/{NEW}?per_page=100&page=1": {"files": files or []},
         f"repos/{REPO}/commits/{STAGING_HEAD}/status": {"statuses": []},
         f"repos/{REPO}/commits/{NEW}/status": {"statuses": []},
     }
@@ -1289,23 +1313,272 @@ def test_a_failed_ancestry_check_fails_loudly_and_lifts_the_freeze() -> None:
     assert freezes(api) == ["pending", "success"]
 
 
-def test_a_release_with_workflow_changes_is_left_for_an_orchestrator() -> None:
-    """The release App holds no Workflows permission, so it never tries such a merge."""
-    api = FakeGitHub(
-        merge_bodies(files=[{"filename": "app/main.py"}, {"filename": ".github/workflows/ci.yml"}])
-    )
+PR_HEAD = "e" * 40
+REVIEWER = "webbpulse-reviewer[bot]"
+WORKFLOW_FILES = [{"filename": ".github/workflows/ci.yml"}]
+
+
+def review(
+    number: int, state: str, commit: str = PR_HEAD, login: str = REVIEWER, kind: str = "Bot"
+) -> dict[str, object]:
+    """Build one pull request review.
+
+    Args:
+        number: The review id; a higher id is a later review.
+        state: The review state.
+        commit: The head the review was left on.
+        login: The reviewer's login.
+        kind: The reviewer's account type.
+
+    Returns:
+        The review mapping.
+    """
+    return {"id": number, "state": state, "commit_id": commit, "user": {"login": login, "type": kind}}
+
+
+def merged_pull(
+    number: int = 13,
+    merge_commit: str = NEW,
+    *,
+    base: str = "staging",
+    merged: bool = True,
+) -> dict[str, object]:
+    """Build a pull request as the commit-to-pulls API lists it.
+
+    Args:
+        number: The pull request number.
+        merge_commit: Its merge commit.
+        base: The branch it targets.
+        merged: Whether it merged.
+
+    Returns:
+        The pull request mapping.
+    """
+    return {
+        "number": number,
+        "merged_at": "2026-12-26T00:00:00Z" if merged else None,
+        "merge_commit_sha": merge_commit,
+        "base": {"ref": base},
+        "head": {"sha": PR_HEAD},
+    }
+
+
+def workflow_commit(
+    reviews: list[dict[str, object]] | None,
+    *,
+    pulls: list[dict[str, object]] | None = None,
+    sha: str = NEW,
+) -> dict[str, object]:
+    """Serve one release commit that changes a workflow, its pull request and its reviews.
+
+    Args:
+        reviews: The reviews of pull request 13; None serves no review list at all.
+        pulls: The pull requests associated with the commit; default the one it merged as.
+        sha: The commit.
+
+    Returns:
+        Path mapped to body.
+    """
+    bodies: dict[str, object] = {
+        f"repos/{REPO}/commits/{sha}?per_page=100&page=1": {"files": WORKFLOW_FILES},
+        f"repos/{REPO}/commits/{sha}/pulls?per_page=100&page=1": (
+            pulls if pulls is not None else [merged_pull(merge_commit=sha)]
+        ),
+    }
+    if reviews is not None:
+        bodies[f"repos/{REPO}/pulls/13/reviews?per_page=100&page=1"] = reviews
+    return bodies
+
+
+def workflow_gate(api: FakeGitHub) -> Any:
+    """Merge with the nightly merger and return its workflow-changes gate.
+
+    Args:
+        api: The fake client.
+
+    Returns:
+        The workflow-changes gate.
+    """
+    return gate_named(merge(api), "workflow-changes")
+
+
+def test_a_workflow_change_approved_at_the_merged_head_is_released() -> None:
+    """The Reviewer App approved the exact head the pull request merged at."""
+    api = FakeGitHub(merge_bodies() | workflow_commit([review(1, "APPROVED")]))
     merger = FakeMerger(api)
 
     report = merge(api, merger=merger)
 
-    assert report.outcome == "held"
+    assert report.outcome == "merged", report.detail
+    assert merger.merges == [(REPO, 50, NEW)]
+    assert "approved by webbpulse-reviewer[bot]: #13" in gate_named(report, "workflow-changes").detail
+
+
+def test_a_release_with_no_workflow_change_is_released() -> None:
+    """No commit touches a workflow, so no approval is needed."""
+    api = FakeGitHub(merge_bodies())
+
+    gate = workflow_gate(api)
+
+    assert gate.passed
+    assert gate.detail == "It changes no workflow."
+
+
+@pytest.mark.parametrize(
+    ("reviews", "why"),
+    [
+        pytest.param([], "none", id="not-approved"),
+        pytest.param([review(1, "APPROVED", "d" * 40)], "earlier-head", id="earlier-head"),
+        pytest.param([review(1, "DISMISSED")], "dismissed", id="dismissed"),
+        pytest.param(
+            [review(1, "APPROVED"), review(2, "CHANGES_REQUESTED")], "changes", id="changes-later"
+        ),
+        pytest.param(
+            [review(1, "APPROVED", login="tylerwebb", kind="User")], "user", id="non-app-user"
+        ),
+        pytest.param(
+            [review(1, "APPROVED", login="other-reviewer[bot]")], "bot", id="another-bot"
+        ),
+        pytest.param([review(1, "APPROVED", kind="User")], "spoof", id="bot-login-as-user"),
+        pytest.param([review(1, "COMMENTED"), review(2, "PENDING")], "comment", id="comments"),
+    ],
+)
+def test_a_workflow_change_without_a_standing_app_approval_is_held(
+    reviews: list[dict[str, object]], why: str
+) -> None:
+    """Only the Reviewer App's standing approval of the merged head releases a workflow change."""
+    api = FakeGitHub(merge_bodies() | workflow_commit(reviews))
+    merger = FakeMerger(api)
+
+    report = merge(api, merger=merger)
+
+    assert report.outcome == "held", why
     assert merger.merges == []
-    (gate,) = [gate for gate in report.gates if not gate.passed]
-    assert gate.name == "workflow-changes"
-    assert "contains workflow changes" in gate.detail
-    assert "needs an orchestrator merge" in gate.detail
-    ((_, _, body),) = comments(api)
-    assert "needs an orchestrator merge" in body
+    detail = gate_named(report, "workflow-changes").detail
+    assert "#13 (ccccccc) changes .github/workflows/ci.yml" in detail
+    assert f"merged head {PR_HEAD[:7]}" in detail
+
+
+def test_an_approval_superseded_by_a_later_approval_of_the_head_is_released() -> None:
+    """An earlier request for changes stands aside once the App approves the merged head."""
+    api = FakeGitHub(
+        merge_bodies()
+        | workflow_commit([review(1, "CHANGES_REQUESTED"), review(2, "COMMENTED"), review(3, "APPROVED")])
+    )
+
+    assert workflow_gate(api).passed
+
+
+@pytest.mark.parametrize(
+    "pulls",
+    [
+        pytest.param([], id="no-pull-request"),
+        pytest.param([merged_pull(merge_commit="f" * 40)], id="unrelated-merged-pull"),
+        pytest.param([merged_pull(merged=False)], id="open-pull"),
+        pytest.param([merged_pull(base="main")], id="pull-into-main"),
+    ],
+)
+def test_a_workflow_commit_no_merged_staging_pull_request_made_is_held(
+    pulls: list[dict[str, object]],
+) -> None:
+    """A pull request only counts when it merged into staging as this very commit."""
+    api = FakeGitHub(merge_bodies() | workflow_commit([review(1, "APPROVED")], pulls=pulls))
+
+    gate = workflow_gate(api)
+
+    assert not gate.passed
+    assert "no merged pull request into staging made it" in gate.detail
+
+
+def test_a_review_read_that_fails_holds_the_release() -> None:
+    """An API error while reading approvals fails closed."""
+    path = f"repos/{REPO}/pulls/13/reviews?per_page=100&page=1"
+    api = FakeGitHub(
+        merge_bodies() | workflow_commit(None),
+        {path: planner.ApiError("HTTP 502", status=502, rate_limited=False)},
+    )
+
+    gate = workflow_gate(api)
+
+    assert not gate.passed
+    assert gate.detail.startswith("The workflow approvals could not be read: HTTP 502")
+
+
+def test_a_compare_short_of_its_total_holds_the_release() -> None:
+    """Incomplete pagination of the release commits fails closed."""
+    bodies = merge_bodies()
+    compare = bodies[f"repos/{REPO}/compare/main...{NEW}"]
+    assert isinstance(compare, dict)
+    bodies[f"repos/{REPO}/compare/main...{NEW}"] = compare | {"total_commits": 400}
+
+    gate = workflow_gate(FakeGitHub(bodies))
+
+    assert not gate.passed
+    assert "could not be read" in gate.detail
+
+
+def test_a_workflow_file_past_the_first_page_of_a_commit_is_found() -> None:
+    """A commit with more than 100 files is read page by page."""
+    first: list[dict[str, object]] = [{"filename": f"app/{index}.py"} for index in range(100)]
+    api = FakeGitHub(
+        merge_bodies()
+        | workflow_commit([])
+        | {
+            f"repos/{REPO}/commits/{NEW}?per_page=100&page=1": {"files": first},
+            f"repos/{REPO}/commits/{NEW}?per_page=100&page=2": {"files": WORKFLOW_FILES},
+        }
+    )
+
+    gate = workflow_gate(api)
+
+    assert not gate.passed
+    assert "#13 (ccccccc) changes .github/workflows/ci.yml" in gate.detail
+
+
+def test_a_commit_too_large_to_list_holds_the_release() -> None:
+    """GitHub lists at most 3000 files of a commit, so a larger one cannot be cleared."""
+    bodies = merge_bodies()
+    for page in range(1, 31):
+        files = [{"filename": f"app/{page}-{index}.py"} for index in range(100)]
+        bodies[f"repos/{REPO}/commits/{NEW}?per_page=100&page={page}"] = {"files": files}
+    bodies[f"repos/{REPO}/commits/{NEW}?per_page=100&page=31"] = {"files": []}
+
+    gate = workflow_gate(FakeGitHub(bodies))
+
+    assert not gate.passed
+    assert "too many to read in full" in gate.detail
+
+
+@pytest.mark.parametrize(
+    ("first_parent_files", "passed"),
+    [
+        pytest.param(WORKFLOW_FILES, False, id="changes-a-workflow"),
+        pytest.param([{"filename": "app/main.py"}], True, id="changes-no-workflow"),
+    ],
+)
+def test_a_merge_commit_is_judged_against_its_first_parent(
+    first_parent_files: list[dict[str, object]], *, passed: bool
+) -> None:
+    """A back-merge from main is checked for the workflows it changes on staging."""
+    bodies = merge_bodies()
+    parent = "a" * 40
+    merge_commit = {
+        "sha": NEW,
+        "commit": {"message": "Merge main into staging"},
+        "parents": [{"sha": parent}, {"sha": MAIN_BEFORE}],
+    }
+    compare = bodies[f"repos/{REPO}/compare/main...{NEW}"]
+    assert isinstance(compare, dict)
+    bodies[f"repos/{REPO}/compare/main...{NEW}"] = compare | {
+        "commits": [*DEFAULT_COMMITS[:2], merge_commit]
+    }
+    bodies[f"repos/{REPO}/compare/{parent}...{NEW}"] = {"files": first_parent_files}
+
+    gate = workflow_gate(FakeGitHub(bodies))
+
+    assert gate.passed is passed
+    if not passed:
+        assert "ccccccc changes .github/workflows/ci.yml but no merged pull request" in gate.detail
 
 
 def test_a_workflow_renamed_away_still_counts_as_a_workflow_change() -> None:
@@ -1317,19 +1590,6 @@ def test_a_workflow_renamed_away_still_counts_as_a_workflow_change() -> None:
     )
 
     assert merge(api).outcome == "held"
-
-
-def test_a_diff_too_large_to_list_is_left_for_an_orchestrator() -> None:
-    """The compare API lists at most 300 files, so a larger diff cannot be cleared."""
-    files: list[dict[str, object]] = [
-        {"filename": f"app/{index}.py"} for index in range(planner.COMPARE_FILE_LIMIT)
-    ]
-    api = FakeGitHub(merge_bodies(files=files))
-
-    report = merge(api)
-
-    assert report.outcome == "held"
-    assert "too many to rule out" in report.gates[-1].detail
 
 
 def test_a_merge_that_is_not_a_merge_commit_of_the_release_fails_loudly() -> None:
@@ -2472,7 +2732,6 @@ def test_promote_merges_a_green_release_then_makes_the_newer_green_commit_due(
     assert values["result"] == "due"
     assert values["mode"] == "live"
     assert values["open"] == "true"
-    assert values["hold"] == ""
     assert values["merged-sha"].startswith("1111111")
     assert values["sha"] == NEWER
     assert values["title"] == "STUP-960: Release 2026-12-09"
@@ -2504,41 +2763,34 @@ def test_promote_reports_a_held_release_and_cuts_no_new_one(
     assert "| merge-state | FAIL |" in text
 
 
-@pytest.mark.parametrize(
-    ("files", "named"),
-    [
-        ((".github/workflows/ci.yml", "app/main.py"), ".github/workflows/ci.yml"),
-        (tuple(f"app/{index}.py" for index in range(planner.COMPARE_FILE_LIMIT)), "or more files"),
-    ],
-    ids=["workflow-file", "diff-too-large"],
-)
-def test_promote_holds_a_due_release_that_changes_a_workflow_but_still_opens_it(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    files: tuple[str, ...],
-    named: str,
+def test_promote_merges_a_green_release_that_changes_a_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Its own token cannot merge workflow changes, so it is opened for an orchestrator."""
-    api = FakeGitHub(responses() | green(NEW) | diff(NEW, *files))
+    """Promote merges a workflow change the Reviewer App approved at its merged head."""
+    workflow: list[dict[str, object]] = [
+        {"filename": "app/main.py"},
+        {"filename": ".github/workflows/ci.yml"},
+    ]
+    api = FakeGitHub(
+        merge_bodies(files=workflow)
+        | workflow_commit([review(1, "APPROVED")])
+        | {f"repos/{REPO}/commits/{NEW}?per_page=100&page=1": {"files": workflow}}
+        | responses(pulls=[RELEASE_PULL])
+        | green(NEWER)
+        | diff(NEWER, ".github/workflows/deploy.yml")
+    )
+    merger = PromotingMerger(api)
 
-    code, values, text = promote(tmp_path, monkeypatch, api)
-
-    warning = capsys.readouterr().out
-    expected = f"::warning::{REPO}: release of {NEW[:7]} held by workflow-changes."
-    assert expected in warning
+    code, values, text = promote(tmp_path, monkeypatch, api, merger=merger)
 
     assert code == 0
-    assert values["result"] == "held"
-    assert values["merged-sha"] == ""
+    assert merger.merges == [(REPO, 50, NEW)]
+    assert values["result"] == "due"
     assert values["open"] == "true"
-    assert values["hold"] == "workflow-changes"
-    assert values["sha"] == NEW
-    assert json.loads(values["release"])["sha"] == NEW
-    assert "Opened for an orchestrator merge: held by workflow-changes." in text
-    assert "| workflow-changes | FAIL |" in text
-    assert named in text
-    assert api.writes == []
+    assert values["sha"] == NEWER
+    assert "hold" not in values
+    assert "Every workflow change is approved by webbpulse-reviewer[bot]: #13." in text
+    assert "::warning::" not in capsys.readouterr().out
 
 
 def test_every_status_the_merger_posts_is_the_release_freeze(

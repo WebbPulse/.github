@@ -497,7 +497,6 @@ def summarise(tmp_path: Path, **env: str) -> Result:
         "MODE": "live",
         "DRY_RUN": "false",
         "MERGED_SHA": "",
-        "HOLD": "",
         "SHA": "",
         "TITLE": "",
         "SUPERSEDE": "",
@@ -517,14 +516,6 @@ def test_every_non_release_states_its_reason(tmp_path: Path) -> None:
         outcome = summarise(scratch, RESULT=result)
         assert outcome.process.returncode == 0, outcome.log
         assert "Not promoted: " in outcome.summary, result
-
-
-def test_a_workflow_hold_names_the_gate_and_the_opened_release(tmp_path: Path) -> None:
-    """A release held by workflow-changes says it is opened for an orchestrator merge."""
-    outcome = summarise(tmp_path, RESULT="held", HOLD="workflow-changes", SHA="c" * 40)
-    assert outcome.process.returncode == 0, outcome.log
-    assert "held by `workflow-changes`" in outcome.summary
-    assert "opened for an orchestrator merge" in outcome.summary
 
 
 def test_an_error_verdict_is_red(tmp_path: Path) -> None:
