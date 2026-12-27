@@ -444,3 +444,147 @@ def test_unpublished_targets_skip_when_unprovisioned_is_allowed(tmp_path: Path) 
     assert process.returncode == 0, process.stdout + process.stderr
     assert "::notice::vars.LAMBDA_DEPLOY_TARGETS is unpublished on production" in process.stdout
     assert "skipped=true" in outputs_file(tmp_path)
+
+
+PREFLIGHT_STEP = "Check the new version before any alias moves"
+ROLLBACK_STEP = "Roll back the moved aliases"
+SUMMARY_STEP = "Summarise the deploy"
+
+
+def step_names() -> list[str]:
+    """Return the deploy job's step names in order.
+
+    Returns:
+        Each step's name.
+    """
+    return [str(step.get("name")) for step in steps()]
+
+
+def test_the_pre_shift_check_runs_after_publishing_and_before_any_alias_moves() -> None:
+    """The published version is invoked by number between the publish and the first alias move."""
+    names = step_names()
+    assert names.index("Publish a version of each function") < names.index(PREFLIGHT_STEP) < names.index(MOVE_STEP)
+    step = named_step(PREFLIGHT_STEP)
+    assert step["if"] == "inputs.smoke-invoke-function != '' && steps.presence.outputs.any-present == 'true'"
+    script = step["run"]
+    assert isinstance(script, str)
+    assert "deploy_targets.py preflight" in script
+    assert '--published "$STATE_DIR/published.json"' in script
+
+
+def test_the_rollback_runs_after_every_post_shift_check_on_failure() -> None:
+    """The rollback follows the verify and both smokes, and runs only when the job failed or was cancelled."""
+    names = step_names()
+    for check in ("Verify the aliases serve the published code", "Smoke the published alias by invoke", "Smoke check"):
+        assert names.index(check) < names.index(ROLLBACK_STEP)
+    assert names.index(ROLLBACK_STEP) < names.index(SUMMARY_STEP)
+    step = named_step(ROLLBACK_STEP)
+    assert step["if"] == "(failure() || cancelled()) && steps.presence.outputs.any-present == 'true'"
+    script = step["run"]
+    assert isinstance(script, str)
+    assert "deploy_targets.py rollback" in script
+    assert "canary-deployment.json" in script
+
+
+def in_flight_file(tmp_path: Path) -> Path:
+    """Return where the move step records a canary deployment still in flight.
+
+    Args:
+        tmp_path: The working directory.
+
+    Returns:
+        The canary-deployment.json path.
+    """
+    return tmp_path / "lambda-api-deploy" / "canary-deployment.json"
+
+
+@pytest.mark.parametrize("status", ["Succeeded", "Failed", "Stopped"])
+def test_a_canary_that_ended_leaves_nothing_in_flight(tmp_path: Path, status: str) -> None:
+    """Once CodeDeploy reports an end state the in-flight record is gone, so the rollback does not stop it."""
+    move(tmp_path, canary=VALIDATED_CANARY, STUB_STATUSES=f"InProgress,{status}")
+    assert not in_flight_file(tmp_path).exists()
+
+
+def test_a_canary_past_its_wait_stays_recorded_for_the_rollback(tmp_path: Path) -> None:
+    """A deployment the step gave up on stays recorded with both versions, so the rollback pins the alias back."""
+    move(tmp_path, canary=VALIDATED_CANARY, STUB_STATUSES="InProgress", CANARY_WAIT_MINUTES="0")
+    assert json.loads(in_flight_file(tmp_path).read_text(encoding="utf-8")) == {
+        "deployment_id": "d-TEST123",
+        "function": "app-production-api",
+        "alias": "live",
+        "from": "4",
+        "to": "5",
+    }
+
+
+def summarise(tmp_path: Path, *, rollback_line: str | None, rolled: list[dict[str, str]]) -> str:
+    """Run the summary step over a run that moved the api alias from 4 to 5.
+
+    Args:
+        tmp_path: The working directory.
+        rollback_line: The rollback step's result line, or None when it did not run.
+        rolled: The rolled-back.jsonl entries.
+
+    Returns:
+        The job summary written.
+    """
+    state = tmp_path / "lambda-api-deploy"
+    state.mkdir(exist_ok=True)
+    (state / "plan.jsonl").write_text(json.dumps({"function": "app-api", "alias": "live", "from": "4"}) + "\n")
+    (state / "moved.jsonl").write_text(
+        json.dumps({"function": "app-api", "alias": "live", "from": "4", "to": "5"}) + "\n", encoding="utf-8"
+    )
+    (state / "published.json").write_text(json.dumps({"app-api": {"version": "5", "code_sha256": "x"}}))
+    (state / "decisions.json").write_text(json.dumps({"app-api": {"action": "code", "drift": []}}))
+    (state / "preflight.txt").write_text("preflight=app-api version 5 answered GET /health with 200\n")
+    (state / "rolled-back.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rolled))
+    if rollback_line is not None:
+        (state / "rollback.txt").write_text(f"rollback={rollback_line}\n")
+    summary = tmp_path / "summary.md"
+    env = {
+        "ENVIRONMENT": "staging",
+        "BUCKET": "artifacts",
+        "KEY": "lambda/app.zip",
+        "OBJECT_VERSION": "",
+        "SOURCE_CODE_HASH": "",
+        "SKIPPED": "false",
+        "SKIP_REASON": "",
+        "REQUIRE_DEPLOY": "false",
+        "TARGETS_VARIABLE": "LAMBDA_DEPLOY_TARGETS",
+        "SKIPPED_FUNCTIONS": "[]",
+        "ANY_PRESENT": "true",
+    }
+    declared = named_step(SUMMARY_STEP)["env"]
+    assert isinstance(declared, dict)
+    assert set(env) == set(declared)
+    process = run_script(SUMMARY_STEP, tmp_path, {**env, "GITHUB_STEP_SUMMARY": str(summary)})
+    assert process.returncode == 0, process.stdout + process.stderr
+    return summary.read_text(encoding="utf-8")
+
+
+def test_a_rolled_back_deploy_says_so_and_drops_the_manual_commands(tmp_path: Path) -> None:
+    """After a full rollback the table and the summary say rolled back, from which version to which."""
+    text = summarise(
+        tmp_path,
+        rollback_line="rolled back, The deploy failed after the shift, so it was rolled back: app-api:live v5 to v4",
+        rolled=[{"function": "app-api", "alias": "live", "to": "4"}],
+    )
+    assert "moved, then **rolled back** to 4" in text
+    assert "Rollback: rolled back, The deploy failed after the shift" in text
+    assert "Pre-shift health: app-api version 5 answered GET /health with 200" in text
+    assert "### Rollback" not in text
+
+
+def test_a_healthy_deploy_keeps_the_manual_rollback_commands(tmp_path: Path) -> None:
+    """With no rollback the summary is as before: the move, and the commands to undo it by hand."""
+    text = summarise(tmp_path, rollback_line=None, rolled=[])
+    assert "| `app-api` | `live` | 4 | 5 | moved |" in text
+    assert "### Rollback" in text
+    assert "--function-name app-api --name live --function-version 4" in text
+
+
+def test_an_incomplete_rollback_keeps_the_manual_commands(tmp_path: Path) -> None:
+    """When the rollback could not restore an alias the summary still carries the commands."""
+    text = summarise(tmp_path, rollback_line="FAILED, NOT rolled back: app-api:live", rolled=[])
+    assert "Rollback: FAILED" in text
+    assert "### Rollback" in text
