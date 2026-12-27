@@ -943,6 +943,27 @@ def test_prepare_lists_the_opted_in_repositories_without_calling_the_api(
     assert api.calls == []
 
 
+@pytest.mark.parametrize("stage", ["prepare", "plan"])
+@pytest.mark.parametrize("only", ["WebbPulse/Unknown", f"{REPO},WebbPulse/Unknown", "Other/Example"])
+def test_a_repositories_input_naming_an_unlisted_repository_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, only: str
+) -> None:
+    """One name missing from the config stops the run before any read or output."""
+    config = write_config(tmp_path, [target(REPO, auto_merge=True)])
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    api = FakeGitHub({})
+
+    code = planner.run(
+        ["--stage", stage, "--config", str(config), "--has-client-id", "true", "--only", only],
+        api,
+    )
+
+    assert code == 1
+    assert not output.exists()
+    assert api.calls == []
+
+
 def test_a_dry_run_makes_every_opted_in_repository_a_dry_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

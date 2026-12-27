@@ -1,0 +1,225 @@
+name: Promote hub
+
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: >-
+          Repository to promote, as owner/name, exactly as tools/auto-release/repos.json
+          lists it. Everything else is read from GitHub.
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: ${{ format('promote-{0}', inputs.repository) }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Check the repository is enrolled
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      repository: ${{ steps.validate.outputs.repository }}
+      name: ${{ steps.validate.outputs.name }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Refuse a repository that is not enrolled
+        id: validate
+        env:
+          REPOSITORY: ${{ inputs.repository }}
+          RUN_REF: ${{ github.ref }}
+          CONFIG: tools/auto-release/repos.json
+        run: |
+          set -euo pipefail
+          if [ "$RUN_REF" != "refs/heads/main" ]; then
+            echo "::error::Promote hub runs only from refs/heads/main."
+            exit 1
+          fi
+          if ! [[ "$REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::repository must be owner/name."
+            exit 1
+          fi
+          if ! jq -e --arg repository "$REPOSITORY" \
+            '[.repositories[] | select(.repository == $repository and .auto_merge == true)] | length == 1' \
+            "$CONFIG" > /dev/null; then
+            echo "::error::${REPOSITORY} is not enrolled for live promotion in ${CONFIG}."
+            exit 1
+          fi
+          {
+            echo "repository=${REPOSITORY}"
+            echo "name=${REPOSITORY#*/}"
+          } >> "$GITHUB_OUTPUT"
+
+  promote:
+    name: Judge and merge the open release
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.stage.outputs.result }}
+      mode: ${{ steps.stage.outputs.mode }}
+      open: ${{ steps.stage.outputs.open }}
+      sha: ${{ steps.stage.outputs.sha }}
+      title: ${{ steps.stage.outputs.title }}
+      supersede: ${{ steps.stage.outputs.supersede }}
+      notes: ${{ steps.stage.outputs.notes }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Mint the release App token
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.validate.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+
+      - name: Run the promote stage
+        id: stage
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ needs.validate.outputs.repository }}
+        run: |
+          set -euo pipefail
+          python -I tools/auto-release/auto_release.py \
+            --stage promote \
+            --mode live \
+            --repository "$REPOSITORY"
+
+  release:
+    name: Open the release pull request
+    needs: [validate, promote]
+    if: ${{ needs.promote.outputs.open == 'true' && needs.promote.outputs.mode == 'live' }}
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    uses: ./.github/workflows/release-branch.yml
+    with:
+      repository: ${{ needs.validate.outputs.repository }}
+      sha: ${{ needs.promote.outputs.sha }}
+      title: ${{ needs.promote.outputs.title }}
+      supersede: ${{ needs.promote.outputs.supersede == 'true' }}
+      notes: ${{ needs.promote.outputs.notes }}
+      environment: release
+    secrets: inherit
+
+  settle:
+    name: Wait for the release pull request's checks
+    needs: [validate, release]
+    if: ${{ needs.release.outputs.pull-request != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Wait until every check on the head has finished
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ needs.validate.outputs.repository }}
+          NUMBER: ${{ needs.release.outputs.pull-request }}
+          MAX_POLLS: "25"
+          POLL_SECONDS: "120"
+        run: |
+          set -euo pipefail
+          QUIET=0
+          for POLL in $(seq 1 "$MAX_POLLS"); do
+            sleep "$POLL_SECONDS"
+            if ! PULL=$(gh api "repos/${REPOSITORY}/pulls/${NUMBER}"); then
+              echo "Poll ${POLL}: the pull request could not be read."
+              QUIET=0
+              continue
+            fi
+            if [ "$(jq -r '.state' <<< "$PULL")" != "open" ]; then
+              echo "Release pull request #${NUMBER} is no longer open."
+              exit 0
+            fi
+            HEAD=$(jq -r '.head.sha' <<< "$PULL")
+            if ! RUNS=$(gh api --paginate --slurp "repos/${REPOSITORY}/commits/${HEAD}/check-runs?per_page=100"); then
+              echo "Poll ${POLL}: the check runs could not be read."
+              QUIET=0
+              continue
+            fi
+            PENDING=$(jq '[.[].check_runs[] | select(.status != "completed")] | length' <<< "$RUNS")
+            echo "Poll ${POLL}: ${PENDING} checks are still running on ${HEAD}."
+            if [ "$PENDING" -eq 0 ]; then
+              QUIET=$((QUIET + 1))
+            else
+              QUIET=0
+            fi
+            if [ "$QUIET" -ge 2 ]; then
+              exit 0
+            fi
+          done
+          echo "::warning::Checks on release pull request #${NUMBER} were still running when the wait ended; the next pass judges it as it stands."
+
+  finish:
+    name: Judge and merge the new release
+    needs: [validate, settle]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.stage.outputs.result }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Mint the release App token
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ needs.validate.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: write
+          permission-checks: read
+
+      - name: Run the promote stage
+        id: stage
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          REPOSITORY: ${{ needs.validate.outputs.repository }}
+        run: |
+          set -euo pipefail
+          python -I tools/auto-release/auto_release.py \
+            --stage promote \
+            --mode live \
+            --repository "$REPOSITORY"
