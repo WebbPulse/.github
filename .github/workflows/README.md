@@ -5321,6 +5321,82 @@ To enforce:
 
 ---
 
+## `main-review.yml`
+
+Reports whether the code in a pull request into `production-branch` was reviewed (PLAT-980).
+It passes in exactly two cases:
+
+| Pull request head | Verdict |
+| --- | --- |
+| Contained in `staging-branch`: a pull request from it, or an auto-release `release/<date>-<sha>` snapshot | pass |
+| A hotfix the WebbPulse Reviewer App approved at that exact head | pass |
+| Anything else, including an approval at an older head | fail |
+| GitHub could not be read | unknown, never a pass |
+
+Containment is the compare API's answer about the commit; the branch name plays no part. A
+hotfix is a branch of the same repository whose merge base with `staging-branch` is on
+`production-branch`, so it carries no staging-only commits. The Reviewer App's newest
+approval, change request or dismissal must be an approval at the head; comments do not
+count.
+
+The check is **report-only by default**: a `fail` or `unknown` verdict is a warning and the
+job passes. With `enforce: true` anything but `pass` fails the job. It waits on no other
+check, uses only the read-only `GITHUB_TOKEN`, and never checks out the pull request.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `enforce` | boolean | `false` | Fail unless the verdict is `pass`. |
+| `staging-branch` | string | `staging` | Where code is reviewed. |
+| `production-branch` | string | `main` | The only base branch that can pass. |
+| `runs-on` | string | `ubuntu-latest` | |
+
+The output `verdict` is `pass`, `fail` or `unknown`.
+
+### The caller
+
+Call it from its own workflow file on `pull_request_target`, which GitHub reads from the
+default branch, so a pull request cannot change the check that judges it. The job fails on
+any other event. Never add a step that checks out or runs the pull request's code to that
+file. zizmor's `dangerous-triggers` audit flags the trigger and needs a one line ignore.
+
+```yaml
+name: Main review
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers]
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited, auto_merge_enabled]
+
+permissions: {}
+
+jobs:
+  main-review:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: WebbPulse/.github/.github/workflows/main-review.yml@v3
+```
+
+`edited` covers a pull request retargeted to `main`. No event read from the default branch
+fires on a review, so after a hotfix is approved, re-run the job or arm auto-merge. For the
+same reason a dismissed approval leaves an earlier pass in place until the job runs again.
+
+To enforce:
+
+```yaml
+    uses: WebbPulse/.github/.github/workflows/main-review.yml@v3
+    with:
+      enforce: true
+```
+
+A required status check matches on the check's name and the GitHub Actions app, so a pull
+request that adds its own job of the same name could satisfy it. Settle that before making
+this check required.
+
+---
+
 ## `auto-release.yml`
 
 Since 3.73.0 (PLAT-378). Every night, promotes each product's last known good `staging`

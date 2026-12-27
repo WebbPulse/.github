@@ -1,0 +1,111 @@
+name: Main Review
+
+on:
+  workflow_call:
+    inputs:
+      enforce:
+        description: >-
+          Fail the check unless the verdict is a pass. Off, the default, a failing or unknown
+          verdict is a warning and the job passes, as every new gate does until it has been
+          calibrated on real releases.
+        type: boolean
+        required: false
+        default: false
+      staging-branch:
+        description: "The staging branch, where code is reviewed before it is released."
+        type: string
+        required: false
+        default: staging
+      production-branch:
+        description: "The production branch. Only pull requests into it can pass."
+        type: string
+        required: false
+        default: main
+      runs-on:
+        description: "Runner label."
+        type: string
+        required: false
+        default: ubuntu-latest
+    outputs:
+      verdict:
+        description: "`pass`, `fail`, or `unknown` when GitHub could not be read."
+        value: ${{ jobs.review.outputs.verdict }}
+
+permissions: {}
+
+concurrency:
+  group: ${{ format('main-review-{0}-{1}', github.workflow, github.event.pull_request.number || github.run_id) }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: main review
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      verdict: ${{ steps.judge.outputs.verdict }}
+    steps:
+      - name: Require the base branch's workflow
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request_target" ]; then
+            echo "::error::Call main-review.yml from pull_request_target only. On any other event the pull request could change the workflow that judges it."
+            exit 1
+          fi
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        shell: bash
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the main review tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .main-review-tooling
+          sparse-checkout: tools/main-review
+          persist-credentials: false
+
+      - name: Judge the pull request
+        id: judge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PULL_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          STAGING_BRANCH: ${{ inputs.staging-branch }}
+          PRODUCTION_BRANCH: ${{ inputs.production-branch }}
+          ENFORCE: ${{ inputs.enforce }}
+        run: |
+          set -euo pipefail
+          args=(
+            "--repository=$REPOSITORY"
+            "--pull-number=$PULL_NUMBER"
+            "--head-sha=$HEAD_SHA"
+            "--head-repository=$HEAD_REPOSITORY"
+            "--base-ref=$BASE_REF"
+            "--staging-branch=$STAGING_BRANCH"
+            "--production-branch=$PRODUCTION_BRANCH"
+          )
+          if [ "$ENFORCE" = "true" ]; then
+            args+=(--enforce)
+          fi
+          python3 -I .main-review-tooling/tools/main-review/main_review.py "${args[@]}"
