@@ -164,6 +164,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      issues: write
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -186,10 +187,12 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || '' }}
           ONLY: ${{ inputs.repositories }}
           HAS_CLIENT_ID: ${{ vars.RELEASE_APP_CLIENT_ID != '' }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           python -I tools/auto-release/auto_release.py \
             --stage plan \
+            --report-repository "$REPOSITORY" \
             --event "$EVENT" \
             --dry-run-input "$DRY_RUN" \
             --has-client-id "$HAS_CLIENT_ID" \

@@ -14,6 +14,12 @@ pass never supersedes or repeats the first. A due release is written as a JSON m
 request body that lists the promoted commit, the pull requests and tickets it carries and
 the commits left behind.
 
+A repository the planner cannot release, because no unreleased commit is known good or it
+could not be judged, is listed in one open issue in the repository named by
+`--report-repository`, which auto-release.yml sets to WebbPulse/.github. A live run opens
+or updates that issue and closes it once every repository is released or up to date; a
+dry run only prints what it would write.
+
 The gate (`--stage gate`) picks those two runs. GitHub starts scheduled runs hours late,
 so auto-release.yml schedules a run every 20 minutes from 19:07 to 03:47 Pacific and lets
 the gate choose: the first pass is the earliest scheduled run created at or after 04:00
@@ -44,7 +50,7 @@ matrix without calling the API.
 
 A dry run makes only GitHub read calls and needs no AWS profile: the plane's applies are
 read from its GitHub check runs, and nothing is frozen, commented or merged. The planner
-never writes in either mode, since release-branch.yml opens the release pull requests.
+writes only that issue, since release-branch.yml opens the release pull requests.
 Every call is made as whoever owns the token in `GH_TOKEN`. auto-release.yml passes the
 workflow's read-only `GITHUB_TOKEN` to the planner and to a dry-run merger, and mints the
 release App token only for a live merger.
@@ -79,6 +85,9 @@ PLANE_CHECK = "webbpulse-terraform"
 FREEZE_CONTEXT = "release-freeze"
 FROZEN_STATES = frozenset({"failure", "error"})
 GATE_MARKER = "<!-- auto-release-gates -->"
+REPORT_MARKER = "<!-- auto-release-not-released -->"
+REPORT_TITLE = "Auto release: repositories not released"
+NOT_RELEASED: frozenset[str] = frozenset({"no-green-commit", "error", "rate-limited"})
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISSUE_PATTERN = re.compile(r"^([A-Z][A-Z0-9]*)-[1-9][0-9]*$")
 WORKSPACE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -2249,6 +2258,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--run-id", type=int, default=0, help="This run's id, for the gate.")
     parser.add_argument("--mode", choices=["dry-run", "live"], default="dry-run")
+    parser.add_argument(
+        "--report-repository",
+        default="",
+        help="Where the plan stage keeps its issue of repositories not released; empty skips.",
+    )
     return parser.parse_args(argv)
 
 
@@ -2336,7 +2350,102 @@ def _merge(
     return 1 if report.outcome == "error" else 0
 
 
-def _plan(args: argparse.Namespace, api: GitHub | None, applies: ApplyLookup | None) -> int:
+def not_released_report(decisions: list[Decision], run_url: str) -> str | None:
+    """Render the issue body that lists every repository the planner could not release.
+
+    Args:
+        decisions: Every decision.
+        run_url: This run's URL, or empty outside Actions.
+
+    Returns:
+        The Markdown body, or None when every repository was released, up to date or
+        already has a release open.
+    """
+    held = [decision for decision in decisions if decision.outcome in NOT_RELEASED]
+    if not held:
+        return None
+    lines = [
+        REPORT_MARKER,
+        (
+            "Auto release could not release these repositories. Fix their staging checks or "
+            "e2e; the next pass tries again and closes this issue once every repository is "
+            "released or up to date."
+        ),
+        "",
+        "| Repository | Outcome | Detail |",
+        "| --- | --- | --- |",
+    ]
+    for decision in held:
+        detail = decision.detail
+        if decision.left_behind:
+            reasons = "; ".join(
+                f"`{verdict.sha[:7]}` {', '.join(verdict.reasons)}"
+                for verdict in decision.left_behind
+            )
+            detail = f"{detail} {reasons}."
+        lines.append(f"| {decision.repository} | {decision.outcome} | {detail.replace('|', '/')} |")
+    if run_url:
+        lines.extend(["", f"Judged by [this run]({run_url})."])
+    return "\n".join(lines) + "\n"
+
+
+def _report_issue(api: GitHub, repository: str) -> dict[str, object] | None:
+    """Find the open not-released issue an earlier run opened.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository that holds the issue, as owner/name.
+
+    Returns:
+        The issue, or None when none is open.
+    """
+    issues = _as_list(api.get(f"repos/{repository}/issues?state=open&per_page=100"), "issues")
+    for issue in issues:
+        body = issue.get("body")
+        if "pull_request" not in issue and isinstance(body, str) and REPORT_MARKER in body:
+            return issue
+    return None
+
+
+def report_not_released(
+    api: GitHubWriter, repository: str, decisions: list[Decision], run_url: str
+) -> str:
+    """Open, update or close the issue that lists the repositories not released.
+
+    Args:
+        api: The GitHub client, able to write issues in `repository`.
+        repository: The repository that holds the issue, as owner/name.
+        decisions: Every decision.
+        run_url: This run's URL, or empty outside Actions.
+
+    Returns:
+        A sentence naming what was done, for the log.
+    """
+    body = not_released_report(decisions, run_url)
+    issue = _report_issue(api, repository)
+    if body is None:
+        if issue is None:
+            return "Every repository was released or is up to date; no issue is open."
+        number = _int(issue.get("number"))
+        api.post(
+            f"repos/{repository}/issues/{number}/comments",
+            {"body": "Every repository is released or up to date again."},
+        )
+        api.patch(f"repos/{repository}/issues/{number}", {"state": "closed"})
+        return f"Closed issue #{number}: every repository is released or up to date."
+    if issue is None:
+        created = _as_dict(
+            api.post(f"repos/{repository}/issues", {"title": REPORT_TITLE, "body": body}),
+            "issue",
+        )
+        return f"Opened issue #{created.get('number')} listing the repositories not released."
+    number = _int(issue.get("number"))
+    if issue.get("body") != body:
+        api.patch(f"repos/{repository}/issues/{number}", {"body": body})
+    return f"Updated issue #{number} listing the repositories not released."
+
+
+def _plan(args: argparse.Namespace, api: GitHubWriter | None, applies: ApplyLookup | None) -> int:
     """Plan the releases and write the matrix, mode and summary.
 
     Args:
@@ -2370,6 +2479,20 @@ def _plan(args: argparse.Namespace, api: GitHub | None, applies: ApplyLookup | N
         for verdict in decision.left_behind:
             sys.stdout.write(f"  left behind {verdict.sha[:7]}: {'; '.join(verdict.reasons)}\n")
     sys.stdout.write(f"Mode: {mode}. {len(releases)} release pull requests due.\n")
+    if args.report_repository:
+        if mode == "live":
+            try:
+                note = report_not_released(client, args.report_repository, decisions, _run_url())
+            except ApiError as error:
+                note = f"::error::Could not report the repositories not released: {error}"
+        else:
+            body = not_released_report(decisions, _run_url())
+            note = (
+                "Dry run: no repository would be reported as not released."
+                if body is None
+                else f"Dry run: would report these in {args.report_repository}:\n{body}"
+            )
+        sys.stdout.write(f"{note}\n")
 
     _append(
         os.environ.get("GITHUB_OUTPUT"),
