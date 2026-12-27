@@ -4596,7 +4596,7 @@ policy_exceptions:
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `working-directories` | `terraform` | Space or newline separated root directories or globs. Globs skip dot directories and directories without `.tf` files. |
+| `working-directories` | `terraform` | Space or newline separated root directories or globs. Globs skip dot directories and directories without `.tf` files; `.` is the repository root and is checked (the policy and state-secrets gates skipped it before 3.161.0). |
 | `module-directories` | empty | Module directories or globs, such as `modules/*`. Always initialised with `-backend=false`. |
 | `terraform-version` | `.terraform-version`, else `1.16.4` | Terraform version to install. |
 | `tflint-version` | `v0.66.0` | tflint release to install. |

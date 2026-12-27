@@ -388,6 +388,19 @@ def test_each_directory_is_tested_once_in_the_state_secrets_namespace(
     assert run.outputs == {"failed-gates": ""}
 
 
+def test_the_repository_root_is_checked_when_named(tmp_path: Path) -> None:
+    """A working directory of . is the repository root, not a dot directory."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    make_tree(root)
+    (root / "main.tf").write_text("", encoding="utf-8")
+    run = run_state_step(
+        root, {"WORKING_DIRECTORIES": ". ./", "MODULE_DIRECTORIES": ""}
+    )
+    assert run.returncode == 0, run.stdout
+    assert [call.split()[-1] for call in run.calls] == ["./main.tf"]
+
+
 def test_an_exceptions_file_is_checked_and_loaded_as_data(tmp_path: Path) -> None:
     """The exceptions file is validated, then passed to every directory's run."""
     root = tmp_path / "repo"

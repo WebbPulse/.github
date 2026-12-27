@@ -350,7 +350,7 @@ jobs:
             while IFS= read -r directory; do
               directory="${directory%/}"
               directory="${directory#./}"
-              if [ ! -d "$directory" ] || [[ "/$directory/" == */.* ]] || [ -n "${seen[$directory]:-}" ]; then
+              if [ ! -d "$directory" ] || { [ "$directory" != "." ] && [[ "/$directory/" == */.* ]]; } || [ -n "${seen[$directory]:-}" ]; then
                 continue
               fi
               if [ -z "$(find "$directory" -maxdepth 1 -name '*.tf' -print -quit)" ]; then
@@ -428,7 +428,7 @@ jobs:
             while IFS= read -r directory; do
               directory="${directory%/}"
               directory="${directory#./}"
-              if [ ! -d "$directory" ] || [[ "/$directory/" == */.* ]] || [ -n "${seen[$directory]:-}" ]; then
+              if [ ! -d "$directory" ] || { [ "$directory" != "." ] && [[ "/$directory/" == */.* ]]; } || [ -n "${seen[$directory]:-}" ]; then
                 continue
               fi
               if [ -z "$(find "$directory" -maxdepth 1 -name '*.tf' -print -quit)" ]; then

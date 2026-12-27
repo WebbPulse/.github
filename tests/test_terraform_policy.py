@@ -383,6 +383,21 @@ def test_policy_step_tests_each_directory_once_with_the_starter_set(
     assert run.outputs == {"failed-gates": ""}
 
 
+def test_policy_step_checks_the_repository_root_when_named(tmp_path: Path) -> None:
+    """A working directory of . is the repository root, not a dot directory."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    make_tree(root)
+    (root / "main.tf").write_text("", encoding="utf-8")
+    run = run_policy_step(
+        root, {"WORKING_DIRECTORIES": ". ./", "MODULE_DIRECTORIES": ""}
+    )
+    assert run.returncode == 0, run.stdout
+    assert [call.split()[-1] for call in run.calls if call.startswith("test ")] == [
+        "./main.tf"
+    ]
+
+
 def test_policy_step_adds_the_caller_directory_and_exceptions(tmp_path: Path) -> None:
     """A caller policy directory joins the starter set and an exceptions file is checked."""
     root = tmp_path / "repo"
