@@ -165,20 +165,19 @@ def exception_entries() -> list[dict[str, str]]:
     return entries
 
 
-def test_state_secrets_warns_by_default() -> None:
-    """The gate is a string input defaulting to warn, so no caller turns red."""
+def test_state_secrets_enforces_by_default() -> None:
+    """The gate defaults to enforce, the only mode it accepts."""
     state = workflow_inputs()["state-secrets"]
     assert state["type"] == "string"
-    assert state["default"] == "warn"
-    for mode in ("warn", "enforce", "off"):
-        assert mode in str(state["description"])
+    assert state["default"] == "enforce"
+    assert "Always enforce" in str(state["description"])
 
 
-def test_the_step_runs_unless_off_and_takes_inputs_through_env() -> None:
-    """The step is gated on state-secrets alone and interpolates no input."""
+def test_the_step_always_runs_and_takes_inputs_through_env() -> None:
+    """No input skips the step, and it interpolates no input."""
     current = state_step()
     assert current["id"] == "state-secrets"
-    assert current["if"] == "${{ !cancelled() && inputs.state-secrets != 'off' }}"
+    assert current["if"] == "${{ !cancelled() }}"
     assert "${{" not in str(current["run"])
     env = current["env"]
     assert isinstance(env, dict)
@@ -278,7 +277,7 @@ def test_ci_enforces_the_gate_and_tests_the_rule() -> None:
 def test_the_readme_documents_the_gate() -> None:
     """The terraform-lint section has the input row and the State secrets section."""
     text = (WORKFLOWS / "README.md").read_text(encoding="utf-8")
-    assert "| `state-secrets` | `warn` |" in text
+    assert "| `state-secrets` | `enforce` |" in text
     assert "### State secrets" in text
 
 
@@ -341,7 +340,7 @@ def run_state_step(
         "CONFTEST_FAIL_ON": fail_on,
         "GITHUB_OUTPUT": str(output),
         "GITHUB_STEP_SUMMARY": str(root.parent / "summary"),
-        "STATE_SECRETS": "warn",
+        "STATE_SECRETS": "enforce",
         "WORKING_DIRECTORIES": "terraform",
         "MODULE_DIRECTORIES": "modules/* .hidden/*",
         "POLICY_EXCEPTIONS": ".github/terraform-policy-exceptions.yaml",
@@ -428,19 +427,23 @@ def test_an_exceptions_file_is_checked_and_loaded_as_data(tmp_path: Path) -> Non
     ]
 
 
-def test_warn_turns_hits_into_warnings_and_passes(tmp_path: Path) -> None:
-    """In warn mode a hit is a warning annotation and the gate does not fail."""
+@pytest.mark.parametrize("mode", ["warn", "off", "", "strict"])
+def test_any_mode_but_enforce_fails_before_running_conftest(
+    tmp_path: Path, mode: str
+) -> None:
+    """warn and off are retired: a caller cannot relax or skip the gate."""
     root = tmp_path / "repo"
     root.mkdir()
     make_tree(root)
     run = run_state_step(
-        root, {"EARLIER_FAILED_GATES": "tflint"}, fail_on="terraform/main.tf"
+        root,
+        {"STATE_SECRETS": mode, "EARLIER_FAILED_GATES": "tflint"},
+        fail_on="terraform/main.tf",
     )
-    assert run.returncode == 0, run.stdout
-    assert "::warning file=terraform/main.tf::state-secrets: a hit" in run.stdout
-    assert "::error " not in run.stdout
-    assert "set state-secrets: enforce" in run.stdout
-    assert run.outputs == {"failed-gates": "tflint"}
+    assert run.returncode == 1
+    assert f'state-secrets "{mode}" is not enforce.' in run.stdout
+    assert run.calls == []
+    assert run.outputs == {"failed-gates": "tflint state-secrets"}
 
 
 def test_enforce_fails_the_gate_after_every_directory_runs(tmp_path: Path) -> None:
@@ -469,8 +472,8 @@ def test_enforce_passes_a_clean_repository(tmp_path: Path) -> None:
     assert run.outputs == {"failed-gates": ""}
 
 
-def test_an_invalid_exceptions_file_fails_only_when_enforcing(tmp_path: Path) -> None:
-    """A bad exceptions file warns in warn mode and fails in enforce mode."""
+def test_an_invalid_exceptions_file_fails_the_gate(tmp_path: Path) -> None:
+    """A bad exceptions file fails the gate."""
     root = tmp_path / "repo"
     root.mkdir()
     make_tree(root)
@@ -478,22 +481,6 @@ def test_an_invalid_exceptions_file_fails_only_when_enforcing(tmp_path: Path) ->
     (root / ".github" / "terraform-policy-exceptions.yaml").write_text(
         "policy_exceptions: []\n", encoding="utf-8"
     )
-    warned = run_state_step(root, fail_on="--parser yaml")
-    assert warned.returncode == 0, warned.stdout
-    enforced = run_state_step(
-        root, {"STATE_SECRETS": "enforce"}, fail_on="--parser yaml"
-    )
-    assert enforced.returncode == 1
-    assert enforced.outputs == {"failed-gates": "state-secrets"}
-
-
-def test_an_unknown_mode_fails_before_running_conftest(tmp_path: Path) -> None:
-    """A mode other than enforce, warn or off is an error, not a silent pass."""
-    root = tmp_path / "repo"
-    root.mkdir()
-    make_tree(root)
-    run = run_state_step(root, {"STATE_SECRETS": "strict"})
+    run = run_state_step(root, fail_on="--parser yaml")
     assert run.returncode == 1
-    assert 'state-secrets "strict" is not one of enforce, warn or off.' in run.stdout
-    assert run.calls == []
     assert run.outputs == {"failed-gates": "state-secrets"}

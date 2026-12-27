@@ -117,11 +117,9 @@ def test_policy_checks_are_opt_in_with_pinned_conftest() -> None:
 
 
 def test_policy_steps_run_only_when_opted_in_and_take_inputs_through_env() -> None:
-    """The policy step is gated on policy-checks, conftest also installs for state-secrets."""
+    """The policy step is gated on policy-checks; conftest always installs for state-secrets."""
     assert step(POLICY_STEP)["if"] == "${{ !cancelled() && inputs.policy-checks }}"
-    assert step(INSTALL_STEP)["if"] == (
-        "${{ !cancelled() && (inputs.policy-checks || inputs.state-secrets != 'off') }}"
-    )
+    assert step(INSTALL_STEP)["if"] == "${{ !cancelled() }}"
     for name in (INSTALL_STEP, POLICY_STEP):
         current = step(name)
         assert "${{" not in str(current["run"])

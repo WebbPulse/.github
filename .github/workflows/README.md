@@ -4602,8 +4602,11 @@ configuration only, so a secret that reaches state through a local, a `templatef
 module input or a sensitive variable passed to a plain argument is not seen; plan-time
 detection of those belongs to the control plane.
 
-`state-secrets: warn`, the default, annotates each hit as a warning and passes, because some
-callers had hits when it shipped; `enforce` fails the `state-secrets` gate; `off` skips it.
+Since 3.171.0 (PLAT-902) the gate always enforces: a hit fails the `state-secrets` gate,
+and with it the caller's required check. It ran as `warn` by default from 3.99.0 while
+callers cleared their hits. `warn` and `off` are retired, and any `state-secrets` value
+other than `enforce` fails the run, so no caller can opt out silently. A hit that must
+stay takes an exceptions entry, below, reviewed in the caller's repository.
 Write-only arguments need Terraform 1.11 or later and ephemeral blocks 1.10 or later, so a
 module that adopts one raises its `required_version` floor to match.
 
@@ -4638,7 +4641,7 @@ policy_exceptions:
 | `org-policies` | `true` | With `policy-checks`, evaluate the org starter set in `policies/terraform`. |
 | `policy-directory` | `""` | With `policy-checks`, a directory of the caller's own Rego policies, evaluated alongside the starter set. |
 | `policy-exceptions` | `.github/terraform-policy-exceptions.yaml` | With `policy-checks` or `state-secrets`, the YAML file of per-resource exceptions. A missing file means none. |
-| `state-secrets` | `warn` | `warn`, `enforce` or `off` for the `state-secrets` gate. See [State secrets](#state-secrets). Since 3.99.0. |
+| `state-secrets` | `enforce` | The `state-secrets` gate's mode. `enforce` is the only value accepted since 3.171.0; anything else fails. See [State secrets](#state-secrets). Since 3.99.0. |
 | `conftest-version` | `0.71.1` | conftest release to install. Change `conftest-checksums` with it. |
 | `conftest-checksums` | the 0.71.1 Linux x86_64 and arm64 archive SHA-256s | Newline separated checksums the conftest archive must match. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/terraform-lint` and preset run. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
@@ -4663,7 +4666,7 @@ A module repository:
       registry-modules: checkout
 ```
 
-With the policy gate, and the state-secrets gate failing instead of warning:
+With the policy gate; `state-secrets: enforce` is the default and may be left out:
 
 ```yaml
     with:
