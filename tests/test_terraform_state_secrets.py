@@ -30,6 +30,26 @@ REQUIRED_TYPES = (
     "azuread_application_password",
     "google_service_account_key",
     "aws_iam_user_login_profile",
+    "aws_docdb_cluster",
+    "aws_redshift_cluster",
+    "aws_redshiftserverless_namespace",
+    "aws_cognito_user",
+    "aws_kms_ciphertext",
+    "azurerm_key_vault_secret",
+    "google_secret_manager_secret_version",
+    "google_sql_user",
+    "azuread_service_principal_password",
+    "random_bytes",
+    "cloudflare_api_token",
+    "cloudflare_account_token",
+    "aws_api_gateway_api_key",
+    "aws_appsync_api_key",
+    "aws_iam_service_specific_credential",
+    "aws_cognito_user_pool_client",
+    "webbpulse_variable",
+    "aws_dynamodb_table_item",
+    "aws_kms_secrets",
+    "aws_ssm_parameters_by_path",
 )
 
 CONFTEST_STUB = """\
@@ -229,6 +249,10 @@ def test_the_passing_fixture_uses_write_only_and_ephemeral_forms() -> None:
         "pgp_key",
         'ephemeral "random_password"',
         'ephemeral "tls_private_key"',
+        'ephemeral "random_bytes"',
+        "secret_data_wo",
+        "generate_secret = false",
+        "with_decryption = false",
     ):
         assert form in text
 

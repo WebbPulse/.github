@@ -51,3 +51,95 @@ policy_exceptions:
     resource: data.aws_secretsmanager_secret_version.read
     ticket: SEC-56
     reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_docdb_cluster.docs
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_redshift_cluster.warehouse
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_redshiftserverless_namespace.warehouse
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_cognito_user.seeded
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_kms_ciphertext.sealed
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: azurerm_key_vault_secret.app
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: google_secret_manager_secret_version.app
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: google_sql_user.app
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: azuread_service_principal_password.ci
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: random_bytes.signing
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: cloudflare_api_token.ci
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: cloudflare_account_token.ci
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_api_gateway_api_key.partner
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_appsync_api_key.web
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_iam_service_specific_credential.git
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_cognito_user_pool_client.confidential
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: webbpulse_variable.token
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: aws_dynamodb_table_item.seed
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: data.aws_kms_secrets.sealed
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: data.aws_cognito_user_pool_client.server
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: data.azurerm_key_vault_secret.app
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: data.google_secret_manager_secret_version.app
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
+  - rule: state-secrets
+    resource: data.aws_ssm_parameters_by_path.app
+    ticket: PLAT-902
+    reason: Fixture for the exception path.
