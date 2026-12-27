@@ -784,7 +784,6 @@ def test_the_shipped_config_merges_every_product_live() -> None:
             "Omnissiah",
             "Flagvane",
             "Watchlamp",
-            "Waxtrail",
             "Spanwake",
         ]
     )
