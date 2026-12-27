@@ -364,3 +364,14 @@ def test_scope_is_a_safe_name(directory: str, scope: str) -> None:
         assert output.read_text(encoding="utf-8").strip() == f"scope={scope}"
     finally:
         output.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("text", ['{"tests/test_a.py": NaN}', '{"tests/test_a.py": Infinity}', '{"tests/test_a.py": -1}'])
+def test_non_finite_or_negative_durations_are_refused(tmp_path: Path, text: str) -> None:
+    """A poisoned durations file is rejected, and resolve falls through to the next candidate."""
+    poisoned, committed = tmp_path / "poisoned.json", tmp_path / "committed.json"
+    poisoned.write_text(text, encoding="utf-8")
+    committed.write_text(json.dumps({"tests/test_a.py": 2.0}), encoding="utf-8")
+    with pytest.raises(shards.ShardError, match="finite non-negative"):
+        shards.load_durations(poisoned)
+    assert shards.resolve([poisoned, committed])[1] == committed

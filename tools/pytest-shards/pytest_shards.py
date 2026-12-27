@@ -205,8 +205,8 @@ def load_durations(path: Path) -> dict[str, float]:
         raise ShardError(message)
     totals: dict[str, float] = {}
     for key, value in document.items():
-        if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
-            message = f"{path}: the duration of {key} must be a non-negative number."
+        if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
+            message = f"{path}: the duration of {key} must be a finite non-negative number."
             raise ShardError(message)
         file = str(key).split("::", 1)[0]
         totals[file] = totals.get(file, 0.0) + float(value)

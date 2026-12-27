@@ -24,6 +24,7 @@ CASES = {
         "playwright",
         "playwright-report",
         "property-tests",
+        "vitest-plan",
         "vitest-shards",
         "vitest-report",
         "all-checks-passed",
@@ -42,7 +43,7 @@ CASES = {
     },
 }
 SETUP_JOBS = {
-    "typescript-ci.yml": CASES["typescript-ci.yml"] - {"all-checks-passed"},
+    "typescript-ci.yml": CASES["typescript-ci.yml"] - {"all-checks-passed", "vitest-plan"},
     "python-ci.yml": {"lint", "typecheck", "security", "domain-tests", "shared-tests", "property-tests"},
 }
 
