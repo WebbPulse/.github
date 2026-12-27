@@ -2338,7 +2338,7 @@ Right after assuming the role, before any other step uses it, `Mask the access g
 reads the same parameter and registers the value with `::add-mask::`, so a failing test that
 prints it shows `***`. It never exports the value, and it fails the job when the parameter is
 set but cannot be read or is empty. A mask covers the log only, not `e2e-results.xml` or other
-artifacts; webbpulse-python keeps credentials out of those. Since 3.181.0 (PLAT-994). The e2e
+artifacts; webbpulse-python keeps credentials out of those. Since 3.180.0 (PLAT-994). The e2e
 user's password arrives as a secret, so GitHub masks it.
 
 **The gate cookie inputs.** The staging web origin sits behind the access gate, so browser and
