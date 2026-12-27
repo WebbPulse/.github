@@ -173,6 +173,7 @@ def test_single_job_runs_the_whole_test_root(tmp_path: Path) -> None:
     ("overrides", "message"),
     [
         ({"TEST_GROUPS": "single", "PYTEST_SHARDS": '{"shared": 2}'}, "pytest-shards"),
+        ({"TEST_GROUPS": "single", "SHARD_TARGET": "180"}, "pytest-shard-target-seconds"),
         ({"TEST_GROUPS": "single", "DOMAINS_FILTER": '["billing"]'}, "domains-filter or affected-domains"),
         ({"TEST_GROUPS": "single", "AFFECTED_DOMAINS": "true"}, "domains-filter or affected-domains"),
         ({"TEST_GROUPS": "single", "RUN_SHARED": "false"}, "would run no tests"),
