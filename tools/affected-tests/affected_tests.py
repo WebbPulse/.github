@@ -1,8 +1,8 @@
 """Select the unit and end to end tests a pull request can affect, and check that selection.
 
-typescript-ci.yml runs this with affected-tests set to report. The full suites still run
-and still gate; this only reports what a narrowed run would have selected and whether it
-would have caught every failure the full run found.
+typescript-ci.yml and e2e-local.yml run this with affected-tests set to report. The full
+suites still run and still gate; this only reports what a narrowed run would have selected
+and whether it would have caught every failure the full run found.
 
 `select` diffs the pull request's merge commit against its first parent. A change to a
 lockfile, a package manifest, a Vite, Vitest, TypeScript or Playwright config, a shared test
@@ -12,13 +12,16 @@ which follows the import graph from the changed files, and a deleted file inside
 directory selects every unit test, because no import graph holds it any more. The end to
 end tests are the caller's smoke set plus every test the e2e-test-map maps a changed path
 to; a changed path the map does not name selects every end to end test. Any event other
-than a pull request runs the full suites by policy and selects nothing.
+than a pull request runs the full suites by policy and selects nothing. With --e2e-runner
+pytest, as e2e-local.yml passes, a change to a Python project file, a uv or pip lockfile, a
+pytest config or a conftest.py also selects every test.
 
 `unit-command` and `playwright-command` add the blob and JSON reporters the comparison
 reads to the single-job Vitest command and to every Playwright command. `names` names the
 artifacts of one typescript-ci call. `report` reads the selection, the Vitest blob reports
 and the Playwright JSON reports, writes the comparison to the job summary and a JSON file,
-and never fails the job.
+and never fails the job. `pytest-report` does the same for e2e-local.yml's end to end suite
+from the JUnit XML pytest writes, pinning each failing test case to its test file.
 
 Every subcommand writes its results as step outputs to GITHUB_OUTPUT, or prints them when it
 is unset.
@@ -34,8 +37,9 @@ import re
 import shlex
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "test-shards"))
@@ -43,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "test-shards"))
 import test_shards
 
 SuiteStatus = Literal["off", "policy", "unavailable", "all", "selected"]
+SuiteName = Literal["unit", "e2e"]
 Verdict = Literal["caught", "missed", "unknown", "no-failures", "not-run", "no-selection"]
 
 SELECTION_VERSION = 1
@@ -83,6 +88,18 @@ RUN_ALL_PATTERNS = (
     "**/globalTeardown.*",
     "**/.env",
     "**/.env.*",
+)
+PYTEST_RUN_ALL_PATTERNS = (
+    "**/pyproject.toml",
+    "**/uv.lock",
+    "**/poetry.lock",
+    "**/requirements*.txt",
+    "**/requirements*.in",
+    "**/.python-version",
+    "**/pytest.ini",
+    "**/setup.cfg",
+    "**/tox.ini",
+    "**/conftest.py",
 )
 VERDICT_TEXT: dict[Verdict, str] = {
     "caught": "caught every failure",
@@ -572,7 +589,8 @@ def build_selection(arguments: argparse.Namespace, cwd: Path, workspace: Path) -
         document["unit"] = policy if unit_on else off
         document["e2e"] = policy if e2e_on else off
         return document
-    run_all = (*RUN_ALL_PATTERNS, *parse_patterns(arguments.run_all_paths))
+    runner_patterns = PYTEST_RUN_ALL_PATTERNS if arguments.e2e_runner == "pytest" else ()
+    run_all = (*RUN_ALL_PATTERNS, *runner_patterns, *parse_patterns(arguments.run_all_paths))
     try:
         base = resolve_base(arguments.base, cwd)
         changes = changed_files(base, cwd)
@@ -589,16 +607,34 @@ def build_selection(arguments: argparse.Namespace, cwd: Path, workspace: Path) -
         except SelectionError as error:
             document["e2e"] = {"status": "unavailable", "reason": str(error), "tests": []}
     if unit_on:
-        listed: list[str] | SelectionError
-        if run_all_reason(changes, run_all) is not None:
-            listed = []
-        else:
-            try:
-                listed = vitest_list(base, cwd, workspace, arguments.vitest_output)
-            except SelectionError as error:
-                listed = error
+        listed = unit_listing(changes, run_all, base, (cwd, workspace), arguments.vitest_output)
         document["unit"] = select_unit(changes, directory, run_all, listed)
     return document
+
+
+def unit_listing(
+    changes: list[Change], run_all: tuple[str, ...], base: str, directories: tuple[Path, Path], output: Path | None
+) -> list[str] | SelectionError:
+    """Ask Vitest for the unit tests unless a run-all path already selects them all.
+
+    Args:
+        changes: The changed files.
+        run_all: The globs that select every test.
+        base: The base commit.
+        directories: The working directory and the repository root.
+        output: Where Vitest writes its file list, or None when the caller gave no place.
+
+    Returns:
+        The listed test files, empty when a run-all path changed, or why Vitest could not list.
+    """
+    if run_all_reason(changes, run_all) is not None:
+        return []
+    if output is None:
+        return SelectionError("select needs --vitest-output to ask Vitest for the unit tests.")
+    try:
+        return vitest_list(base, directories[0], directories[1], output)
+    except SelectionError as error:
+        return error
 
 
 def unit_command(test_command: str, blob_dir: str, working_directory: str) -> tuple[str, str]:
@@ -681,6 +717,7 @@ def artifact_names(working_directory: str) -> dict[str, str]:
         "playwright-prefix": f"affected-playwright{suffix}-shard-",
         "playwright-pattern": f"affected-playwright{suffix}-shard-*",
         "report-artifact": f"affected-tests-report{suffix}",
+        "e2e-local-report-artifact": f"affected-e2e-local-report{suffix}",
     }
 
 
@@ -823,6 +860,111 @@ def playwright_outcome(reports: dict[str, bytes], root: Path) -> Outcome:
     return Outcome(files=frozenset(files), failing=frozenset(failing), unattributed=unattributed, reports=len(reports))
 
 
+def python_modules(root: Path, e2e_directory: str) -> dict[tuple[str, ...], str]:
+    """List the Python files pytest can collect under the e2e directory.
+
+    Args:
+        root: The working directory pytest ran in.
+        e2e_directory: The e2e-directory input, a directory or one file, relative to root.
+
+    Returns:
+        Each file's module path, its parts without the .py suffix, mapped to the file
+        relative to root.
+    """
+    base = root / e2e_directory
+    if base.is_file():
+        paths = [base]
+    elif base.is_dir():
+        paths = sorted(path for path in base.rglob("*.py") if path.is_file())
+    else:
+        paths = []
+    modules: dict[tuple[str, ...], str] = {}
+    for path in paths:
+        file = relative(str(path), root)
+        modules[PurePosixPath(file).with_suffix("").parts] = file
+    return modules
+
+
+def module_match(address: tuple[str, ...], module: tuple[str, ...]) -> int:
+    """Measure how well a JUnit test address names a module.
+
+    pytest writes the module path relative to its rootdir. When that rootdir is above the
+    working directory the whole module path appears in the address; when it is below, the
+    address starts with a tail of it.
+
+    Args:
+        address: The dotted test address, split into parts.
+        module: A module path, split into parts.
+
+    Returns:
+        How many module parts the address names, or 0 when it names none.
+    """
+    size = len(module)
+    if any(address[index : index + size] == module for index in range(len(address) - size + 1)):
+        return size
+    return next((count for count in range(size - 1, 0, -1) if address[:count] == module[-count:]), 0)
+
+
+def testcase_file(case: ET.Element, modules: dict[tuple[str, ...], str]) -> str | None:
+    """Pin a JUnit test case to the test file that holds it.
+
+    Args:
+        case: The testcase element.
+        modules: The collectable files by module path.
+
+    Returns:
+        The file relative to the working directory, or None when no single file matches.
+    """
+    file = case.get("file", "")
+    if file:
+        address = PurePosixPath(file).with_suffix("").parts
+    else:
+        dotted = case.get("classname", "") or case.get("name", "")
+        address = tuple(part for part in dotted.split(".") if part)
+    scores = {path: module_match(address, module) for module, path in modules.items()}
+    best = max(scores.values(), default=0)
+    winners = [path for path, score in scores.items() if score == best]
+    return winners[0] if best and len(winners) == 1 else None
+
+
+def junit_outcome(reports: dict[str, bytes], root: Path, e2e_directory: str) -> Outcome:
+    """Read the test files and failures out of pytest JUnit XML reports.
+
+    A test case with a failure or error element failed. pytest's default xunit2 family
+    names a case only by its dotted class name, so each case is matched against the Python
+    files under the e2e directory.
+
+    Args:
+        reports: Every JUnit report by file name.
+        root: The working directory pytest ran in.
+        e2e_directory: The e2e-directory input.
+
+    Returns:
+        The outcome; an unreadable report and each failing case no single file matches count
+        as unattributed.
+    """
+    modules = python_modules(root, e2e_directory)
+    files: set[str] = set()
+    failing: set[str] = set()
+    unattributed = 0
+    for name in sorted(reports):
+        try:
+            document = ET.fromstring(reports[name])
+        except ET.ParseError:
+            unattributed += 1
+            continue
+        for case in document.iter("testcase"):
+            failed = any(child.tag in {"failure", "error"} for child in case)
+            path = testcase_file(case, modules)
+            if path is None:
+                unattributed += int(failed)
+                continue
+            files.add(path)
+            if failed:
+                failing.add(path)
+    return Outcome(files=frozenset(files), failing=frozenset(failing), unattributed=unattributed, reports=len(reports))
+
+
 def covered(path: str, suite: SuiteDocument, *, globs: bool) -> bool:
     """Tell whether a selection would have run a test file.
 
@@ -892,9 +1034,6 @@ def verdict_for(suite: SuiteDocument, outcome: Outcome, full_result: str, missed
         (bool(outcome.unattributed) or not outcome.failing, "unknown"),
     )
     return next((verdict for condition, verdict in checks if condition), "caught")
-    if outcome.unattributed or not outcome.failing:
-        return "unknown"
-    return "caught"
 
 
 def suite_report(suite: SuiteDocument, outcome: Outcome, full_result: str, *, globs: bool) -> SuiteReport:
@@ -989,18 +1128,26 @@ def read_reports(directory: Path, suffix: str) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in sorted(directory.rglob(f"*{suffix}")) if path.is_file()}
 
 
-def summary_lines(selection: SelectionDocument | None, unit: SuiteReport, e2e: SuiteReport) -> list[str]:
+def summary_lines(
+    selection: SelectionDocument | None,
+    unit: SuiteReport,
+    e2e: SuiteReport,
+    suites: tuple[SuiteName, ...] = ("unit", "e2e"),
+    heading: str = "Affected test selection",
+) -> list[str]:
     """Describe the comparison for the job summary.
 
     Args:
         selection: The selection, or None when the selection step left none.
         unit: The unit test comparison.
         e2e: The end to end comparison.
+        suites: The suites the table shows, in order.
+        heading: The summary heading, before "(report-only)".
 
     Returns:
         The Markdown lines.
     """
-    lines = ["### Affected test selection (report-only)", ""]
+    lines = [f"### {heading} (report-only)", ""]
     if selection is None:
         lines.append("The selection step left no selection file, so there is nothing to compare. Its log says why.")
         return lines
@@ -1016,13 +1163,19 @@ def summary_lines(selection: SelectionDocument | None, unit: SuiteReport, e2e: S
             "| --- | --- | --- | --- | --- |",
         ]
     )
-    for title, entry in (("Unit tests", unit), ("Local end to end tests", e2e)):
+    rows: dict[SuiteName, tuple[str, str, SuiteReport]] = {
+        "unit": ("Unit tests", "unit", unit),
+        "e2e": ("Local end to end tests", "end to end", e2e),
+    }
+    for title, _, entry in (rows[name] for name in suites):
         would = f"{entry['selected']} of {entry['total']}" if entry["total"] else f"{entry['selected']} listed"
         selection_text = f"{entry['status']}: {entry['reason']}".replace("|", "\\|")
         lines.append(
             f"| {title} | {selection_text} | {would} | {entry['full_result']} | {VERDICT_TEXT[entry['verdict']]} |"
         )
-    for title, entry, suite in (("unit", unit, selection["unit"]), ("end to end", e2e, selection["e2e"])):
+    for name in suites:
+        _, title, entry = rows[name]
+        suite = selection[name]
         if entry["missed"]:
             lines.extend(["", f"Failing {title} test files the selection would have skipped:", ""])
             lines.extend(f"- `{path}`" for path in entry["missed"][:SUMMARY_LIMIT])
@@ -1057,8 +1210,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     select.add_argument("--run-all-paths", default="")
     select.add_argument("--e2e-map", default="")
     select.add_argument("--e2e-smoke", default="")
+    select.add_argument(
+        "--e2e-runner",
+        choices=("playwright", "pytest"),
+        default="playwright",
+        help="pytest adds the Python project, lockfile and pytest config paths to the run-all globs.",
+    )
     select.add_argument("--workspace", type=Path, default=Path())
-    select.add_argument("--vitest-output", type=Path, required=True)
+    select.add_argument("--vitest-output", type=Path, default=None)
     select.add_argument("--output", type=Path, required=True)
     unit = commands.add_parser("unit-command", help="Add the blob reporter to the single-job Vitest command.")
     unit.add_argument("--test-command", required=True)
@@ -1080,6 +1239,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     report.add_argument("--e2e-result", default="")
     report.add_argument("--root", type=Path, required=True)
     report.add_argument("--output", type=Path, required=True)
+    pytest_report = commands.add_parser(
+        "pytest-report", help="Compare the end to end selection with a pytest JUnit XML report."
+    )
+    pytest_report.add_argument("--selection", type=Path, required=True)
+    pytest_report.add_argument("--junit", type=Path, required=True)
+    pytest_report.add_argument("--e2e-directory", required=True)
+    pytest_report.add_argument("--e2e-result", default="")
+    pytest_report.add_argument("--root", type=Path, required=True)
+    pytest_report.add_argument("--output", type=Path, required=True)
     return parser.parse_args(argv)
 
 
@@ -1148,6 +1316,47 @@ def run_report(arguments: argparse.Namespace) -> dict[str, str]:
     return {"unit-verdict": unit["verdict"], "e2e-verdict": e2e["verdict"]}
 
 
+def run_pytest_report(arguments: argparse.Namespace) -> dict[str, str]:
+    """Compare the end to end selection with a pytest run, for the summary and the report file.
+
+    Args:
+        arguments: The parsed pytest-report command line.
+
+    Returns:
+        The end to end verdict as a step output.
+    """
+    selection = read_selection(arguments.selection)
+    missing: SuiteDocument = {"status": "unavailable", "reason": "no selection file", "tests": []}
+    off: SuiteDocument = {"status": "off", "reason": "e2e-local runs no unit tests", "tests": []}
+    junit: Path = arguments.junit
+    reports = {junit.name: junit.read_bytes()} if junit.is_file() else {}
+    e2e = suite_report(
+        selection["e2e"] if selection else missing,
+        junit_outcome(reports, arguments.root, arguments.e2e_directory),
+        arguments.e2e_result,
+        globs=True,
+    )
+    unit = suite_report(off, Outcome(frozenset(), frozenset(), 0, 0), "", globs=False)
+    document: ReportDocument = {
+        "version": REPORT_VERSION,
+        "base": selection["base"] if selection else "",
+        "changed": len(selection["changed"]) if selection else 0,
+        "unit": unit,
+        "e2e": e2e,
+    }
+    arguments.output.parent.mkdir(parents=True, exist_ok=True)
+    arguments.output.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    test_shards.write_summary(
+        summary_lines(selection, unit, e2e, suites=("e2e",), heading="Affected local end to end test selection")
+    )
+    if e2e["verdict"] == "missed":
+        print(
+            "::warning::The affected end to end test selection would have skipped failing files: "
+            f"{', '.join(e2e['missed'])}"
+        )
+    return {"e2e-verdict": e2e["verdict"]}
+
+
 def run_playwright_command(arguments: argparse.Namespace) -> dict[str, str]:
     """Build the Playwright command and report file of one Playwright job.
 
@@ -1190,6 +1399,8 @@ def run(arguments: argparse.Namespace) -> dict[str, str]:
             raise SelectionError(str(error)) from error
     if arguments.command == "names":
         return artifact_names(arguments.working_directory)
+    if arguments.command == "pytest-report":
+        return run_pytest_report(arguments)
     return run_report(arguments)
 
 

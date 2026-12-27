@@ -3076,6 +3076,12 @@ commit nobody is looking at.
 | `fail-on-suite-failure` | boolean | `false` | True fails the job when the suite did not succeed. See [Non required by default, blocking on opt in](#non-required-by-default-blocking-on-opt-in). |
 | `timeout-minutes` | number | `30` | |
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
+| `affected-tests` | string | `"off"` | `report` selects the pytest end to end tests a pull request can affect and writes to the job summary whether that selection would have caught every failure the full run found. The full suite, the check run and `fail-on-suite-failure` behave exactly as with `off`. Any other value than `off` or `report` fails the job. See [Affected end to end selection](#affected-end-to-end-selection). Since 3.155.0 (PLAT-876). |
+| `affected-tests-base` | string | `""` | Commit the selection diffs against. Empty uses the first parent of the pull request merge commit. Since 3.155.0 (PLAT-876). |
+| `affected-run-all-paths` | string | `""` | Newline-separated globs, from the repository root, whose change selects every test, on top of the built-in ones. Since 3.155.0 (PLAT-876). |
+| `e2e-test-map` | string | `""` | JSON object from changed-path globs, from the repository root, to pytest test files or globs, from `working-directory`. `[]` marks paths with no end to end tests; an unmapped change selects every test. Since 3.155.0 (PLAT-876). |
+| `e2e-smoke-tests` | string | `""` | Newline-separated pytest test files or globs, from `working-directory`, that every selection includes. Since 3.155.0 (PLAT-876). |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/affected-tests` runs in report mode. Empty uses the commit this workflow was called at (`job.workflow_sha`). Since 3.155.0 (PLAT-876). |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -3083,6 +3089,46 @@ commit nobody is looking at.
 | `codeartifact-domain-owner` | no | Same fallback as `python-ci.yml`. |
 
 Outputs: none. The result is the check run.
+
+### Affected end to end selection
+
+`affected-tests: report` does for the pytest suite what it does for `typescript-ci.yml`'s
+Playwright specs (see [Affected test selection](#affected-test-selection)), and is just as
+report-only: the suite still runs in full and nothing about the check run or the job's
+result changes (PLAT-876). Off, the default, skips every new step and checks out with
+`fetch-depth: 1` as before.
+
+On a pull request the job checks the merge commit out with `fetch-depth: 2`, before the
+stack starts, and diffs it against its first parent. The built-in run-all globs are
+`typescript-ci.yml`'s, because the suite drives the built SPA, plus `pyproject.toml`,
+`uv.lock`, `poetry.lock`, `requirements*.txt` and `.in`, `.python-version`, `pytest.ini`,
+`setup.cfg`, `tox.ini` and any `conftest.py`. Otherwise the selection is
+`e2e-smoke-tests` plus every test file `e2e-test-map` maps a changed path to, and a changed
+path no key matches selects every test. Pushes, schedules and dispatches report "full
+suite by policy".
+
+After the suite, the job reads the `e2e-results.xml` JUnit report the suite always writes,
+pins each test case to a Python file under `e2e-directory` (by its `file` attribute, or
+its dotted class name under pytest's default xunit2 family), and compares. It writes a
+table to the job summary and `selection.json` and `report.json` as the
+`affected-e2e-local-report-<dir>` artifact, with a `::warning` naming the failing files on
+a miss. The verdicts are the same: *caught every failure*, *MISSED a failure*, *cannot
+tell* when a failure is pinned to no single file or there is no JUnit report, *no failures
+to catch*, *no selection*. The verdict judges the pytest run itself, not the page-load
+budget. Every new step is `continue-on-error`, the job's permissions are unchanged, and no
+cache is saved.
+
+```yaml
+    with:
+      working-directory: backend
+      affected-tests: report
+      e2e-test-map: >-
+        {"backend/app/billing/**": ["e2e/test_billing*.py"],
+        "frontend/src/routes/billing/**": ["e2e/test_billing*.py"],
+        "docs/**": []}
+      e2e-smoke-tests: |
+        e2e/test_health.py
+```
 
 ### Environment the workflow sets itself
 
