@@ -315,7 +315,7 @@ default branch.
 | `lint-commands` | string | `""` | Extra lint commands, one per line. |
 | `typecheck-command` | string | `""` | Empty skips the type check job. |
 | `security-commands` | string | `""` | Security scans, one per line. Empty skips the job. |
-| `pytest-args` | string | `""` | Appended to every pytest run. **Not for paths.** |
+| `pytest-args` | string | `""` | Appended to every pytest run, after its own `--tb=short`. **Not for paths.** |
 | `pytest-workers` | string | `auto` | Value for xdist `-n`. Empty omits `-n` for a suite that is not xdist safe. |
 | `pytest-shards` | string | `""` | JSON object of group names (a domain, or `shared`) to shard counts from 1 to 32, such as `{"integrations": 3, "shared": 2}`. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps one job per group. Since 3.118.0 (PLAT-706). |
 | `pytest-durations-file` | string | `.test_durations` | Per-file seconds the shards balance by when the Actions cache holds none, relative to `working-directory`. Since 3.118.0 (PLAT-706). |
@@ -2408,7 +2408,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `seed-profile` | string | `""` | Staging seed profile as `module:object`, run with `python -m webbpulse.seed` before the suite. Staging only. See [Seeding staging before the suite](#seeding-staging-before-the-suite). Empty skips it. Since 3.118.0 (PLAT-714). |
 | `pre-suite-command` | string | `""` | Run in `working-directory` inside the suite job, after the role is assumed, the e2e group is installed and the browser is ready, and just before pytest. See [Preparing credentials before the suite](#preparing-credentials-before-the-suite). Empty skips it. Since 3.108.0 (PLAT-627). |
 | `python-version` | string | `3.13` | |
-| `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. |
+| `pytest-args` | string | `""` | Appended after the workflow's own arguments. Since 3.66.0 (PLAT-432) pytest always runs with `-rs`, so the log lists every skipped test with its reason. It also runs with `--tb=short`, even when this passes `-o addopts=`; a `--tb` here overrides it. |
 | `browser` | string | `chromium` | Playwright browser the suite drives. |
 | `page-budget-config` | string | `page-budget.json` | Page-load budget file under `working-directory`: timing thresholds, report-only counts and `runs`. The step logs the absolute path it resolved. Since 3.115.0 (PLAT-701) a missing or unreadable file, or an empty value, is an `::error` annotation and a job-summary line unless `page-budget-opt-out-reason` is set, and fails the job with `require-page-budget: true`. See [Frontend budgets](#frontend-budgets). Since 3.98.0 (PLAT-606). |
 | `enforce-page-budget` | boolean | `false` | True fails on a page whose median ready, LCP or INP time is over its threshold, or a timed page left unmeasured or short of `runs`. Request and depth counts never fail. False warns, and since 3.115.0 (PLAT-701) prints a warning that the budget file is warn-only. Since 3.98.0; timing only since 3.103.0 (PLAT-623). |
@@ -3092,7 +3092,7 @@ commit nobody is looking at.
 | `e2e-directory` | string | `e2e` | Directory pytest collects, relative to `working-directory`. |
 | `install-command` | string | `uv sync --locked --group e2e` | Run in `working-directory`. |
 | `python-version` | string | `3.13` | |
-| `pytest-args` | string | `""` | A project whose `pytest.ini` pins `--cov` in `addopts` passes `-o addopts=`. |
+| `pytest-args` | string | `""` | A project whose `pytest.ini` pins `--cov` in `addopts` passes `-o addopts=`; the run keeps its own `--tb=short`. |
 | `codeartifact-domain` | string | `""` | Empty skips both CodeArtifact auth steps. |
 | `codeartifact-index` | string | `codeartifact` | The `[[tool.uv.index]]` entry the token authenticates. |
 | `codeartifact-repository` | string | `""` | Empty skips the npm login. Required to resolve `@webbpulse/*`. |

@@ -24,7 +24,7 @@ on:
         required: false
         default: "3.13"
       pytest-args:
-        description: "Extra arguments appended to the pytest invocation."
+        description: "Extra arguments appended to the pytest invocation, after its own --tb=short."
         type: string
         required: false
         default: ""
@@ -933,6 +933,7 @@ jobs:
           set -euo pipefail
           eval "set -- $PYTEST_ARGS"
           python -m pytest "$E2E_DIRECTORY" \
+            --tb=short \
             --junitxml=e2e-results.xml \
             "$@"
 
