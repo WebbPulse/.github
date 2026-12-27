@@ -14,13 +14,15 @@ concurrency:
 
 jobs:
   monitor:
-    name: Check v3 against the newest release run
+    name: Check v3 and the release workflows
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read
       contents: read
+    outputs:
+      report: ${{ steps.check.outputs.report }}
     steps:
       - name: Check out the monitor
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,8 +35,38 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Compare v3 with the newest release run
+      - name: Compare v3 with the newest release run and read the workflow states
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
         run: python tools/major-tag-monitor/major_tag_monitor.py --repository "$REPOSITORY" --tag v3
+
+  alert:
+    name: Raise the failure as an issue
+    needs: monitor
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.monitor.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out the monitor
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tools/major-tag-monitor
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Open the tracking issue or comment on it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          REPORT: ${{ needs.monitor.outputs.report }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python tools/major-tag-monitor/monitor_alert.py --repository "$REPOSITORY" --run-url "$RUN_URL"

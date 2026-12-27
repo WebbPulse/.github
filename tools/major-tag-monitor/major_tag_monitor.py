@@ -13,10 +13,17 @@ run can move the tag and then fail to create the GitHub release.
 
 A release that lands between the reads looks like a mismatch for a moment, so a mismatch is
 read again before it is reported. The check only samples: a tag moved and put back between
-two runs is not seen. It reads with GET requests alone and changes nothing.
+two runs is not seen.
 
-The exit status is 0 when the tag is where the newest release run put it, 1 when it is not,
-and 2 when that could not be read.
+It also reads the state of the workflows named in `WATCHED_WORKFLOWS` and reports any that is
+not active, since a disabled workflow stops without a failed run. A disabled monitor cannot
+run, so it cannot report itself; its own entry only catches a listing that lost it.
+
+It reads with GET requests alone and changes nothing. What it found wrong is written to the
+`report` step output, which monitor_alert.py turns into an issue.
+
+The exit status is 0 when both checks pass, 1 when either found something wrong, and 2 when
+neither did but one could not be read.
 """
 
 from __future__ import annotations
@@ -29,6 +36,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
@@ -43,6 +51,13 @@ RELEASE_EVENT = "push"
 MOVE_STEP = "Move the major tag"
 RELEASE_SUBJECT = re.compile(r", release (\d+)\.\d+\.\d+( \(#\d+\))?$")
 MAJOR_TAG = re.compile(r"v(\d+)")
+WATCHED_WORKFLOWS = (
+    ".github/workflows/major-tag-monitor.yml",
+    ".github/workflows/auto-release.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/code-scanning-baseline.yml",
+)
+ACTIVE = "active"
 MAX_TAG_DEPTH = 5
 ATTEMPTS = 3
 RETRY_SECONDS = 60.0
@@ -106,14 +121,26 @@ class Job(TypedDict, total=False):
     steps: list[Step]
 
 
-@dataclass(frozen=True)
-class Verdict:
-    """Whether the major tag is where the newest release run put it.
+class Workflow(TypedDict, total=False):
+    """The fields of a workflow this tool reads.
 
     Attributes:
-        matches: True when it is.
+        path: The workflow file, from the repository root.
+        state: `active`, or how it was disabled.
+    """
+
+    path: str
+    state: str
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The outcome of one check.
+
+    Attributes:
+        matches: True when the state is the expected one.
         title: A one-line verdict.
-        summary: The verdict in Markdown, naming the commits and the release run.
+        summary: The verdict in Markdown, with its evidence.
     """
 
     matches: bool
@@ -172,9 +199,23 @@ class ReleaseApi(Protocol):
         """
         ...
 
+    def workflows(self, repository: str) -> list[Workflow]:
+        """List the repository's workflows with their states.
+
+        Args:
+            repository: The repository as owner/name.
+
+        Returns:
+            The workflows.
+
+        Raises:
+            ApiError: When the request fails.
+        """
+        ...
+
 
 class RestClient:
-    """A read-only GitHub REST client over urllib, authenticated with a bearer token."""
+    """A GitHub REST client over urllib whose public methods only read."""
 
     def __init__(self, token: str, *, base_url: str = API_URL) -> None:
         """Keep the token and API root.
@@ -254,6 +295,23 @@ class RestClient:
         )
         return cast("list[Job]", jobs)
 
+    def workflows(self, repository: str) -> list[Workflow]:
+        """List the repository's workflows with their states.
+
+        Args:
+            repository: The repository as owner/name.
+
+        Returns:
+            The workflows, up to 100.
+
+        Raises:
+            ApiError: When the request fails or the body is not a workflow listing.
+        """
+        workflows = self._listing(
+            f"repos/{repository}/actions/workflows?per_page=100", "workflows"
+        )
+        return cast("list[Workflow]", workflows)
+
     def _listing(self, path: str, key: str) -> list[JsonValue]:
         """Read a listing that wraps its items in an object.
 
@@ -287,9 +345,34 @@ class RestClient:
         Raises:
             ApiError: When the request does not succeed or the body is not JSON.
         """
+        return self._send("GET", path, missing_ok=missing_ok)
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, str] | None = None,
+        *,
+        missing_ok: bool = False,
+    ) -> JsonValue:
+        """Send one request.
+
+        Args:
+            method: The HTTP method.
+            path: The path after the API root, with its query string.
+            payload: The JSON body to send, if any.
+            missing_ok: Answer None for a 404 instead of raising.
+
+        Returns:
+            The decoded JSON body, or None for an allowed 404.
+
+        Raises:
+            ApiError: When the request does not succeed or the body is not JSON.
+        """
         request = urllib.request.Request(  # noqa: S310
             f"{self._base_url}/{path}",
-            method="GET",
+            method=method,
+            data=None if payload is None else json.dumps(payload).encode(),
             headers={
                 "Accept": "application/vnd.github+json",
                 "Authorization": f"Bearer {self._token}",
@@ -303,10 +386,10 @@ class RestClient:
         except urllib.error.HTTPError as error:
             if missing_ok and error.code == 404:  # noqa: PLR2004
                 return None
-            message = f"GET {path} returned HTTP {error.code}"
+            message = f"{method} {path} returned HTTP {error.code}"
             raise ApiError(message) from error
         except (OSError, ValueError) as error:
-            message = f"GET {path} failed: {error}"
+            message = f"{method} {path} failed: {error}"
             raise ApiError(message) from error
 
 
@@ -437,6 +520,54 @@ def settle(
     return verdict
 
 
+def judge_workflows(api: ReleaseApi, repository: str) -> Verdict:
+    """Check that every watched workflow is active.
+
+    Args:
+        api: The GitHub reads.
+        repository: The repository as owner/name.
+
+    Returns:
+        The verdict, naming each workflow that is disabled or not listed.
+
+    Raises:
+        ApiError: When the read fails.
+    """
+    states = {
+        workflow.get("path"): workflow.get("state", "unknown")
+        for workflow in api.workflows(repository)
+    }
+    found = {path: states.get(path, "not listed") for path in WATCHED_WORKFLOWS}
+    evidence = "\n".join(f"- `{path}`: `{state}`" for path, state in found.items())
+    if all(state == ACTIVE for state in found.values()):
+        return Verdict(
+            matches=True, title="Every watched workflow is active.", summary=evidence
+        )
+    return Verdict(
+        matches=False,
+        title="A watched workflow is not active.",
+        summary=(
+            f"{evidence}\n\n"
+            "Find out who disabled it before enabling it again. If nobody did, treat every "
+            "key that can write to Actions here as exposed."
+        ),
+    )
+
+
+def write_report(sections: Sequence[str]) -> None:
+    """Write what was found wrong to the `report` step output, where one exists.
+
+    Args:
+        sections: The Markdown of each failed check.
+    """
+    output_file = os.environ.get("GITHUB_OUTPUT")
+    if output_file and sections:
+        delimiter = f"report-{uuid.uuid4()}"
+        body = "\n\n".join(sections)
+        with Path(output_file).open("a", encoding="utf-8") as handle:
+            handle.write(f"report<<{delimiter}\n{body}\n{delimiter}\n")
+
+
 def write_summary(title: str, body: str) -> None:
     """Append a heading and text to the step summary, where one exists.
 
@@ -481,32 +612,47 @@ def main(
         sleep: Waits the given number of seconds between reads.
 
     Returns:
-        0 when the tag matches, 1 when it does not, 2 when it could not be read.
+        0 when both checks pass, 1 when either found something wrong, 2 when neither did
+        but one could not be read.
     """
     parser = argparse.ArgumentParser(
-        description="Report when a major tag moved outside a release run."
+        description="Report a moved major tag or a disabled release workflow."
     )
     parser.add_argument("--repository", required=True)
     parser.add_argument("--tag", required=True, type=major_tag)
     namespace = parser.parse_args(argv)
     repository = cast("str", namespace.repository)
     tag = cast("str", namespace.tag)
-    if api is None:
-        api = RestClient(os.environ.get("GH_TOKEN", ""))
-    try:
-        verdict = settle(api, repository, tag, sleep)
-    except ApiError as error:
-        title = f"{tag} could not be checked."
-        write_summary(title, f"{error}")
-        print(f"::error title=Major tag monitor::{title} {error}")
-        return 2
-    write_summary(verdict.title, verdict.summary)
-    print(verdict.summary)
-    if verdict.matches:
-        print(verdict.title)
-        return 0
-    print(f"::error title=Major tag monitor::{verdict.title}")
-    return 1
+    reads = api or RestClient(os.environ.get("GH_TOKEN", ""))
+    checks: tuple[tuple[str, Callable[[], Verdict]], ...] = (
+        (tag, lambda: settle(reads, repository, tag, sleep)),
+        ("The workflow states", lambda: judge_workflows(reads, repository)),
+    )
+    statuses: set[int] = set()
+    failed: list[str] = []
+    for subject, check in checks:
+        try:
+            verdict = check()
+            status = 0 if verdict.matches else 1
+        except ApiError as error:
+            verdict = Verdict(
+                matches=False,
+                title=f"{subject} could not be checked.",
+                summary=f"{error}",
+            )
+            status = 2
+        statuses.add(status)
+        write_summary(verdict.title, verdict.summary)
+        print(verdict.summary)
+        if verdict.matches:
+            print(verdict.title)
+        else:
+            failed.append(f"### {verdict.title}\n\n{verdict.summary}")
+            print(f"::error title=Major tag monitor::{verdict.title}")
+    write_report(failed)
+    if 1 in statuses:
+        return 1
+    return max(statuses)
 
 
 if __name__ == "__main__":
