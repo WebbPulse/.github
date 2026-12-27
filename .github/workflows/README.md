@@ -5182,6 +5182,19 @@ merging a `, release X.Y.Z` pull request tags `vX.Y.Z` and moves `v3`.
 
 ---
 
+## `major-tag-monitor.yml`
+
+Not reusable: it runs only in this repository, hourly and on `workflow_dispatch`, and only
+on `main`. It checks that `v3` points at the commit of the newest `release.yml` run on a push
+to `main` whose `Move the major tag` step succeeded (SEC-77). A commit no release run tagged
+fails it, and so does an older release that `v3` was moved back to.
+
+It is report-only. It is not a required check, nothing waits for it, and it reads with the
+repository's own token (`contents: read`, `actions: read`). A mismatch is read three times a
+minute apart, so a release landing at that moment is not reported, then fails the job and
+writes both commits and the release run to the step summary. It samples once an hour, so a
+tag moved and put back between two runs is not seen.
+
 ## `release-freeze.yml`
 
 Since 3.141.0 (PLAT-726). Freezes `staging` while a release is in its final gates, and
