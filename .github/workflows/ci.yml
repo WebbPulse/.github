@@ -301,7 +301,7 @@ jobs:
         run: |
           set -euo pipefail
           uv venv "$RUNNER_TEMP/semgrep-venv"
-          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r tools/semgrep/requirements.txt
+          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r tools/semgrep/requirements.txt --no-deps
           echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
 
       - name: Scan the fixture and expect the gate's exit status
@@ -346,7 +346,7 @@ jobs:
         run: |
           set -euo pipefail
           uv venv "$RUNNER_TEMP/semgrep-venv"
-          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r tools/semgrep/requirements.txt
+          VIRTUAL_ENV="$RUNNER_TEMP/semgrep-venv" uv pip install --require-hashes -r tools/semgrep/requirements.txt --no-deps
           echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
 
       - name: Test the org rules against their annotated fixtures
@@ -422,7 +422,7 @@ jobs:
         run: |
           set -euo pipefail
           uv venv "$RUNNER_TEMP/org-semgrep-venv"
-          VIRTUAL_ENV="$RUNNER_TEMP/org-semgrep-venv" uv pip install --require-hashes -r "$REQUIREMENTS"
+          VIRTUAL_ENV="$RUNNER_TEMP/org-semgrep-venv" uv pip install --require-hashes -r "$REQUIREMENTS" --no-deps
 
       - name: Run the org Semgrep rules on the Terraform files, report-only
         shell: bash
