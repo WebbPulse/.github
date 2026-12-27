@@ -31,6 +31,7 @@ OUTPUTS = {
     "created-function-image-map",
 }
 INPUTS = {
+    "tooling-ref",
     "production-branch",
     "production-environment",
     "staging-environment",
@@ -227,7 +228,7 @@ def test_the_workflow_outputs_are_unchanged_and_resolve() -> None:
 
 
 def test_the_inputs_stay_backward_compatible() -> None:
-    """No input was added, removed or made required."""
+    """No input was removed or made required; only the optional tooling-ref was added."""
     inputs = call()["inputs"]
     assert set(inputs) == INPUTS
     assert {name for name, spec in inputs.items() if spec.get("required")} == REQUIRED_INPUTS
@@ -243,7 +244,7 @@ def test_no_job_asks_for_a_permission_callers_do_not_grant() -> None:
 def test_the_warm_up_is_a_resolve_step_skipped_for_a_single_leg() -> None:
     """The warm up runs inside the resolve job, honours its input and skips one leg."""
     warm = step("resolve-env", "warm")
-    assert warm["uses"] == "WebbPulse/.github/actions/base-image-cache@v3"
+    assert warm["uses"] == "./.lambda-domains-deploy-tooling/actions/base-image-cache"
     condition = str(warm["if"])
     assert "steps.matrix.outputs.leg-count != '1'" in condition
     assert "inputs.warm-base-image" in condition

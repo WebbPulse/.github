@@ -152,7 +152,7 @@ def test_every_image_build_gets_the_commit_as_a_build_arg() -> None:
 def test_lambda_domains_builds_its_images_through_container_image() -> None:
     """lambda-domains-deploy builds through container-image.yml, so its images carry the stamp too."""
     jobs = workflow("lambda-domains-deploy.yml")["jobs"]
-    assert any(str(job.get("uses", "")).startswith("WebbPulse/.github/.github/workflows/container-image.yml@") for job in jobs.values())
+    assert any(job.get("uses") == "./.github/workflows/container-image.yml" for job in jobs.values())
 
 
 def test_lambda_image_deploy_builds_no_image() -> None:

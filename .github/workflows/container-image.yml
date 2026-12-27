@@ -107,6 +107,16 @@ on:
         type: string
         required: false
         default: ""
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose actions/base-image-cache this workflow checks out and runs. Empty,
+          the default, uses the commit this workflow was called at (job.workflow_sha), so a
+          caller that pins uses: by SHA runs that same SHA one level down. Set it only to
+          override that commit. On WebbPulse/.github itself the commit under test is used
+          instead.
+        type: string
+        required: false
+        default: ""
       runs-on:
         description: "Runner label."
         type: string
@@ -273,15 +283,49 @@ jobs:
         if: steps.existing.outputs.exists != 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        if: steps.existing.outputs.exists != 'true'
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the base image cache action
+        if: steps.existing.outputs.exists != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .container-image-tooling
+          sparse-checkout: |
+            /actions/base-image-cache/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Restore or warm the base image layout
         id: layout
         if: steps.existing.outputs.exists != 'true'
-        uses: WebbPulse/.github/actions/base-image-cache@v3
+        uses: ./.container-image-tooling/actions/base-image-cache
         with:
           dockerfile: ${{ inputs.dockerfile }}
           platform: ${{ inputs.platform }}
           aws-region: ${{ inputs.aws-region }}
           skip-login: "true"
+
+      - name: Move the base image cache action out of the build context
+        if: always() && steps.existing.outputs.exists != 'true'
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d .container-image-tooling ]; then
+            mv .container-image-tooling "$RUNNER_TEMP/container-image-tooling"
+          fi
 
       - name: Mint a CodeArtifact token
         if: inputs.codeartifact-domain != '' && steps.existing.outputs.exists != 'true'
@@ -442,3 +486,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
+
+      - name: Put the base image cache action back for the post steps
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/container-image-tooling" ]; then
+            rm -rf .container-image-tooling
+            mv "$RUNNER_TEMP/container-image-tooling" .container-image-tooling
+          fi

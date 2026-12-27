@@ -46,6 +46,16 @@ on:
         type: string
         required: false
         default: ""
+      tooling-ref:
+        description: >-
+          Ref of WebbPulse/.github whose actions/base-image-cache this workflow checks out and runs. Empty,
+          the default, uses the commit this workflow was called at (job.workflow_sha), so a
+          caller that pins uses: by SHA runs that same SHA one level down. Set it only to
+          override that commit. On WebbPulse/.github itself the commit under test is used
+          instead.
+        type: string
+        required: false
+        default: ""
       runs-on:
         description: "Runner label."
         type: string
@@ -92,9 +102,32 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the base image cache action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .base-image-cache-tooling
+          sparse-checkout: |
+            /actions/base-image-cache/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Warm the base image cache
         id: warm
-        uses: WebbPulse/.github/actions/base-image-cache@v3
+        uses: ./.base-image-cache-tooling/actions/base-image-cache
         with:
           dockerfile: ${{ inputs.dockerfile }}
           working-directory: ${{ inputs.working-directory }}

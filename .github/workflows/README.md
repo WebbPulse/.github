@@ -887,6 +887,7 @@ a single directory, and assembles the `function-image-map` that
 | `upload-manifest-artifact` | boolean | `false` | Upload the per leg JSON manifest. |
 | `artifact-name` | string | `""` | Overrides the default `image-<sanitised repository>-<tag>`. |
 | `environment` | string | `""` | GitHub Environment the build job binds to. Set it here rather than on the caller job: GitHub rejects a job that both `uses:` a reusable workflow and declares `environment:`. |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `actions/base-image-cache` runs. Empty uses `job.workflow_sha`, the commit the caller pinned. Since PLAT-933. |
 | `runs-on` | string | `ubuntu-latest` | |
 
 | Secret | Required | Notes |
@@ -1050,6 +1051,7 @@ change: one job block plus one `needs` entry.
 | `additional-ecr-registries` | `""` | Further registry account ids to log in to. The caller's own account is always included. |
 | `ecr-public-login` | `false` | Log in to `public.ecr.aws` with the assumed role before the pull, for an ECR Public base image. Needs `ecr-public:GetAuthorizationToken` and `sts:GetServiceBearerToken` on `*`. |
 | `environment` | `""` | GitHub Environment to bind the job to. |
+| `tooling-ref` | `""` | Ref of WebbPulse/.github whose `actions/base-image-cache` runs. Empty uses `job.workflow_sha`, the commit the caller pinned. Since PLAT-933. |
 | `runs-on` | `ubuntu-latest` | Runner label. |
 
 | Secret | Notes |
@@ -1249,10 +1251,11 @@ Two GitHub rules shape the design and are worth knowing before changing it:
   hold whichever leg finished last. The build legs therefore each upload a one file
   manifest and `deploy-images` collects them, exactly as `container-image.yml` documents.
 
-**The inner calls pin `@v3`, not the caller's ref.** A product that pins this workflow to an
-exact `v3.x.y` still runs the composed workflows and actions at whatever `v3` points to, because a
-reusable workflow names its own dependencies. Moving the `v3` tag therefore changes what an
-exactly pinned caller runs one level down.
+**The inner calls follow the caller's ref.** `container-image.yml` and `lambda-image-deploy.yml`
+are called by local path, which resolves at the commit the caller pinned, and
+`actions/affected-domains` and `actions/base-image-cache` run from a checkout of this repository
+at `job.workflow_sha`. A product that pins this workflow to a SHA therefore runs that same SHA at
+every level below it. Since PLAT-933.
 
 **Secrets do not propagate through nesting.** In the chain caller to this workflow to
 `container-image.yml`, a secret reaches the innermost workflow only because it is passed
@@ -1452,6 +1455,7 @@ environment both skip the wait, so a caller that sets neither behaves as before.
 | `plane-wait-minutes-production` | number | `45` | Minutes the wait may take on production before failing. |
 | `plane-wait-minutes-staging` | number | `20` | Minutes the wait may take on staging before failing. |
 | `plane-poll-seconds` | number | `20` | Seconds between check run reads. |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `actions/affected-domains` and `actions/base-image-cache` run, and which `container-image.yml` receives. Empty uses `job.workflow_sha`, the commit the caller pinned. Since PLAT-933. |
 | `runs-on` | string | `ubuntu-latest` | Runner label. |
 
 `bootstrap-note` defaults to "The first apply that creates the functions is what the next
@@ -2524,7 +2528,7 @@ jobs:
       actions: read
       id-token: write
       checks: write
-    uses: WebbPulse/.github/.github/workflows/e2e.yml@v3
+    uses: WebbPulse/.github/.github/workflows/e2e.yml@99294ae4226e3d5de8d091744a8dae16b119c094 # v3.169.0
     with:
       deploy-workflows: "Deploy Backend, Frontend Deploy"
       newest-commit-only: true
@@ -3259,7 +3263,7 @@ Configure what is mutated in the project: `[tool.mutmut]` in `pyproject.toml`, o
 | `linear-state-id` | `""` | Linear workflow state to file into, such as the team's Triage state; empty uses the team's default |
 | `timeout-minutes` | `120` | Job timeout |
 | `codeartifact-*`, `aws-region` | as in the CI workflows | CodeArtifact login for private packages |
-| `tooling-ref` | `v3` | Ref of this repository the tools install from |
+| `tooling-ref` | `""` | Ref of this repository the tools install from; empty uses `job.workflow_sha`, the commit the caller pinned (PLAT-933) |
 
 Secrets: `standupless-api-key`, a Standupless workspace API key allowed to create issues in
 the team, required with `file-ticket` and `tracker: standupless` (store it as the repository
