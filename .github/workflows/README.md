@@ -5189,8 +5189,17 @@ on `main`. It checks that `v3` points at the commit of the newest `release.yml` 
 to `main` whose `Move the major tag` step succeeded (SEC-77). A commit no release run tagged
 fails it, and so does an older release that `v3` was moved back to.
 
-It is report-only. It is not a required check, nothing waits for it, and it reads with the
-repository's own token (`contents: read`, `actions: read`). A mismatch is read three times a
+It also fails when `major-tag-monitor.yml`, `auto-release.yml`, `release.yml` or
+`code-scanning-baseline.yml` is not `active` in the repository's workflow listing (SEC-80). A
+disabled monitor does not run, so it cannot report itself.
+
+A failure opens one issue in this repository, or comments on it when it says something the
+issue does not. The `alert` job does that with `issues: write`, the only write scope here. The
+issue is never closed automatically. It needs Issues enabled on this repository; without that
+the `alert` job fails too and the failure shows only in the Actions tab.
+
+It is report-only. It is not a required check, nothing waits for it, and the check reads with
+the repository's own token (`contents: read`, `actions: read`). A mismatch is read three times a
 minute apart, so a release landing at that moment is not reported, then fails the job and
 writes both commits and the release run to the step summary. It samples once an hour, so a
 tag moved and put back between two runs is not seen.

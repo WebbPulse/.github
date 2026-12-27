@@ -1,4 +1,4 @@
-"""SEC-77: tools/major-tag-monitor reports a major tag that moved outside a release run."""
+"""SEC-77, SEC-80: tools/major-tag-monitor reports a moved tag or a disabled workflow."""
 
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "major-tag-monitor"))
 
 import major_tag_monitor  # noqa: E402
+import monitor_alert  # noqa: E402
 from major_tag_monitor import ApiError, RestClient, main  # noqa: E402
 
 if TYPE_CHECKING:
-    from major_tag_monitor import Job, WorkflowRun
+    from major_tag_monitor import Job, Workflow, WorkflowRun
+    from monitor_alert import Post
 
 WORKFLOWS = ROOT / ".github" / "workflows"
 REPOSITORY = "WebbPulse/Example"
@@ -79,6 +81,23 @@ def moved(conclusion: str | None = "success") -> list[Job]:
     ]
 
 
+def listed(**states: str) -> list[Workflow]:
+    """Build a workflow listing in which every watched workflow is active.
+
+    Args:
+        **states: Other states, keyed by file stem with underscores; empty leaves it out.
+
+    Returns:
+        The workflows.
+    """
+    found: list[Workflow] = []
+    for path in major_tag_monitor.WATCHED_WORKFLOWS:
+        state = states.get(Path(path).stem.replace("-", "_"), "active")
+        if state:
+            found.append({"path": path, "state": state})
+    return found
+
+
 class FakeApi:
     """Answers the reads from fixed data, one tag commit per read."""
 
@@ -87,6 +106,7 @@ class FakeApi:
         tags: list[str | None],
         runs: list[WorkflowRun],
         jobs: dict[int, list[Job]],
+        workflows: list[Workflow] | None = None,
     ) -> None:
         """Keep the scripted answers.
 
@@ -94,10 +114,12 @@ class FakeApi:
             tags: The commit answered on each read of the tag; the last one repeats.
             runs: The release runs, newest first.
             jobs: The jobs of each run.
+            workflows: The workflow listing, or None for one that is all active.
         """
         self.tags = tags
         self.runs = runs
         self.jobs = jobs
+        self.listing = listed() if workflows is None else workflows
 
     def tag_commit(self, repository: str, tag: str) -> str | None:
         """Answer the next scripted tag commit.
@@ -136,6 +158,18 @@ class FakeApi:
         """
         assert repository == REPOSITORY
         return self.jobs.get(run_id, [])
+
+    def workflows(self, repository: str) -> list[Workflow]:
+        """Answer the scripted workflow listing.
+
+        Args:
+            repository: The repository as owner/name.
+
+        Returns:
+            The workflows.
+        """
+        assert repository == REPOSITORY
+        return self.listing
 
 
 @pytest.fixture
@@ -223,6 +257,53 @@ def test_no_release_run_is_an_unreadable_state(summary: Path) -> None:
     assert "v3 could not be checked." in summary.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize(
+    "path", [Path(path).stem for path in major_tag_monitor.WATCHED_WORKFLOWS]
+)
+@pytest.mark.parametrize("state", ["disabled_manually", "disabled_inactivity", ""])
+def test_fails_when_a_watched_workflow_is_not_active(
+    summary: Path, path: str, state: str
+) -> None:
+    """A disabled or unlisted workflow fails and is named, though the tag is right."""
+    listing = listed(**{path.replace("-", "_"): state})
+    assert check(FakeApi([NEW], [run(2, NEW)], {2: moved()}, listing)) == (1, [])
+    text = summary.read_text(encoding="utf-8")
+    assert "A watched workflow is not active." in text
+    assert f"{path}.yml`: `{state or 'not listed'}`" in text
+
+
+def test_a_disabled_workflow_is_reported_when_the_tag_cannot_be_read(
+    summary: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One check failing to read does not hide the other, and both reach the output."""
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    listing = listed(release="disabled_manually")
+    assert check(FakeApi([NEW], [], {}, listing)) == (1, [])
+    for path in (summary, output):
+        text = path.read_text(encoding="utf-8")
+        assert "v3 could not be checked." in text
+        assert "A watched workflow is not active." in text
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == f"report<<{lines[-1]}"
+
+
+def test_a_pass_writes_no_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing reaches the output when both checks pass."""
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert check(FakeApi([NEW], [run(2, NEW)], {2: moved()})) == (0, [])
+    assert not output.exists()
+
+
+def test_the_watched_workflows_exist() -> None:
+    """Renaming a watched workflow fails here before it fails the monitor."""
+    for path in major_tag_monitor.WATCHED_WORKFLOWS:
+        assert (ROOT / path).is_file()
+
+
 def test_refuses_a_tag_that_is_not_a_major_tag() -> None:
     """A full version is a usage error."""
     with pytest.raises(SystemExit):
@@ -299,11 +380,13 @@ def test_client_reads_runs_and_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
             "actions/workflows/release.yml/runs": {"workflow_runs": [run(2, NEW)]},
             "actions/runs/2/jobs": {"jobs": moved()},
             "actions/runs/3/jobs": {"message": "odd"},
+            "actions/workflows": {"workflows": listed()},
         },
     )
     client = RestClient("token")
     assert client.release_runs(REPOSITORY) == [run(2, NEW)]
     assert client.run_jobs(REPOSITORY, 2) == moved()
+    assert client.workflows(REPOSITORY) == listed()
     with pytest.raises(ApiError):
         client.run_jobs(REPOSITORY, 3)
 
@@ -320,8 +403,8 @@ def test_the_names_it_reads_exist_in_the_release_workflows() -> None:
     assert major_tag_monitor.MOVE_STEP in names
 
 
-def test_the_workflow_only_reads() -> None:
-    """The monitor runs hourly or by hand, never on a pull request, with read scopes."""
+def test_only_the_alert_job_writes_and_only_issues() -> None:
+    """The monitor runs hourly or by hand, never on a pull request, and only reads."""
     path = WORKFLOWS / "major-tag-monitor.yml"
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert set(workflow[True]) == {"schedule", "workflow_dispatch"}
@@ -329,3 +412,148 @@ def test_the_workflow_only_reads() -> None:
     job = workflow["jobs"]["monitor"]
     assert job["permissions"] == {"actions": "read", "contents": "read"}
     assert "environment" not in job
+    alert = workflow["jobs"]["alert"]
+    assert alert["needs"] == "monitor"
+    assert "needs.monitor.result != 'success'" in alert["if"]
+    assert alert["permissions"] == {"contents": "read", "issues": "write"}
+    assert set(workflow["jobs"]) == {"monitor", "alert"}
+
+
+class FakeIssues:
+    """Keeps one repository's issues in memory."""
+
+    def __init__(self, issues: list[Post] | None = None) -> None:
+        """Start from the given open issues.
+
+        Args:
+            issues: The open issues.
+        """
+        self.issues = issues or []
+        self.replies: list[Post] = []
+
+    def open_issues(self, repository: str) -> list[Post]:
+        """Answer the open issues.
+
+        Args:
+            repository: The repository as owner/name.
+
+        Returns:
+            The issues.
+        """
+        assert repository == REPOSITORY
+        return self.issues
+
+    def comments(self, repository: str, number: int) -> list[Post]:
+        """Answer the comments on the monitor's issue.
+
+        Args:
+            repository: The repository as owner/name.
+            number: The issue.
+
+        Returns:
+            The comments.
+        """
+        assert (repository, number) == (REPOSITORY, 7)
+        return self.replies
+
+    def open_issue(self, repository: str, title: str, body: str) -> None:
+        """Keep a new issue as number 7.
+
+        Args:
+            repository: The repository as owner/name.
+            title: The title.
+            body: The body.
+        """
+        assert (repository, title) == (REPOSITORY, monitor_alert.ISSUE_TITLE)
+        self.issues.append({"number": 7, "body": body, "user": BOT})
+
+    def comment(self, repository: str, number: int, body: str) -> None:
+        """Keep a new comment.
+
+        Args:
+            repository: The repository as owner/name.
+            number: The issue.
+            body: The body.
+        """
+        assert (repository, number) == (REPOSITORY, 7)
+        self.replies.append({"body": body, "user": BOT})
+
+
+BOT: monitor_alert.User = {"login": "github-actions[bot]"}
+ALERT_ARGS = ["--repository", REPOSITORY, "--run-url", "https://example.test/runs/9"]
+
+
+def test_alert_opens_one_issue_and_adds_only_what_is_new(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repeated failure is not repeated, and a new one is a comment."""
+    issues = FakeIssues()
+    for report in ("v3 moved", "v3 moved", "release disabled", "release disabled", ""):
+        monkeypatch.setenv("REPORT", report)
+        assert monitor_alert.main(ALERT_ARGS, issues) == 0
+    assert len(issues.issues) == 1
+    opened = issues.issues[0].get("body") or ""
+    assert "v3 moved" in opened
+    assert "https://example.test/runs/9" in opened
+    replies = [reply.get("body") or "" for reply in issues.replies]
+    assert len(replies) == 2
+    assert "release disabled" in replies[0]
+    assert monitor_alert.NO_REPORT in replies[1]
+
+
+def test_alert_ignores_a_marker_somebody_else_wrote() -> None:
+    """A stranger's issue or a pull request with the marker cannot swallow the alert."""
+    marker = monitor_alert.ISSUE_MARKER
+    issues = FakeIssues(
+        [
+            {"number": 1, "body": marker, "user": {"login": "stranger"}},
+            {"number": 2, "body": marker, "user": BOT, "pull_request": {}},
+            {"number": 3, "body": None, "user": None},
+        ]
+    )
+    assert monitor_alert.main(ALERT_ARGS, issues) == 0
+    assert issues.issues[-1].get("number") == 7
+
+
+def test_alert_sends_the_issue_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The client posts the title and body, and reads both listings."""
+    sent: list[tuple[str, str, object]] = []
+
+    def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+        """Record one request and answer an empty listing.
+
+        Args:
+            request: The request.
+            timeout: The timeout it was sent with.
+
+        Returns:
+            The response body.
+        """
+        assert timeout > 0
+        data = request.data
+        payload = json.loads(data) if isinstance(data, bytes) else None
+        path = request.full_url.partition(f"{REPOSITORY}/")[2].partition("?")[0]
+        sent.append((request.get_method(), path, payload))
+        return io.BytesIO(b"[]")
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    client = monitor_alert.IssueClient("token")
+    assert client.open_issues(REPOSITORY) == []
+    assert client.comments(REPOSITORY, 7) == []
+    client.open_issue(REPOSITORY, "Title", "Body")
+    client.comment(REPOSITORY, 7, "More")
+    assert sent == [
+        ("GET", "issues", None),
+        ("GET", "issues/7/comments", None),
+        ("POST", "issues", {"title": "Title", "body": "Body"}),
+        ("POST", "issues/7/comments", {"body": "More"}),
+    ]
+
+
+@pytest.mark.parametrize("answer", [410, {"message": "odd"}])
+def test_alert_that_cannot_be_raised_fails(
+    monkeypatch: pytest.MonkeyPatch, answer: object
+) -> None:
+    """Issues being disabled, or an odd answer, fails the alert job too."""
+    script_http(monkeypatch, {"issues": answer})
+    assert monitor_alert.main(ALERT_ARGS) == 1
