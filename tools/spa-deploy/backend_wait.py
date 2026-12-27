@@ -5,6 +5,12 @@ among the workflow runs for this commit on this branch. Its newest run must conc
 which means its own jobs, the Terraform wait and the /health smoke among them, all passed. A
 workflow with no run for the commit had nothing to deploy, because its push path filter did not
 match, so it is not waited on once the grace period after this run's creation has passed.
+
+A newest run that was cancelled is usually one that concurrency superseded with a run for a
+newer push. The wait then follows the newest run of that workflow on the same branch, created
+after the cancelled one, whose head contains this commit: its success lets the SPA deploy and
+its failure fails it. Until such a run appears the wait goes on, so a cancelled run with no
+successor fails at the timeout and never counts as a pass on its own.
 """
 
 from __future__ import annotations
@@ -18,18 +24,24 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from http import HTTPStatus
 from typing import Literal
 
 MINIMUM_POLL_SECONDS = 120
 MAXIMUM_WAIT_MINUTES = 110
 PASSING_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+SUPERSEDED_CONCLUSION = "cancelled"
+CONTAINING_STATUSES = frozenset({"ahead", "identical"})
+STAND_IN_EVENTS = frozenset({"push", "workflow_dispatch"})
 USER_AGENT = "webbpulse-spa-deploy-backend-wait"
 
 State = Literal["ready", "waiting", "failed"]
 Payload = Mapping[str, object]
 Fetcher = Callable[[], Payload]
+BranchFetcher = Callable[[float], Payload]
+AncestryCheck = Callable[[str], bool]
 Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
 Logger = Callable[[str], None]
@@ -37,6 +49,10 @@ Logger = Callable[[str], None]
 
 class FetchError(Exception):
     """The workflow runs could not be read and waiting longer will not fix it."""
+
+
+class MissingError(FetchError):
+    """The API answered 404 for what was asked."""
 
 
 class TransientFetchError(Exception):
@@ -55,6 +71,10 @@ class Run:
         conclusion: The conclusion once completed, otherwise empty.
         created_at: When the run was created, in seconds since the epoch.
         html_url: The run's page.
+        head_sha: The commit the run was triggered on.
+        event: The event that triggered the run, such as push.
+        workflow_id: The id of the workflow file the run belongs to.
+        head_repository: The full name of the repository the run's head came from.
     """
 
     run_id: int
@@ -64,6 +84,39 @@ class Run:
     conclusion: str
     created_at: float
     html_url: str
+    head_sha: str = ""
+    event: str = ""
+    workflow_id: int = 0
+    head_repository: str = ""
+
+    def may_stand_in_for(self, cancelled: Run) -> bool:
+        """Tell whether this run is the same workflow, from the same repository, on a trusted event as a cancelled run.
+
+        Args:
+            cancelled: The cancelled run it would stand in for.
+
+        Returns:
+            True when the workflow id and head repository match the cancelled run's, both are known,
+            and this run was triggered by a push or a workflow_dispatch, never a pull request from a fork.
+        """
+        return (
+            self.event in STAND_IN_EVENTS
+            and self.workflow_id != 0
+            and self.workflow_id == cancelled.workflow_id
+            and self.head_repository != ""
+            and self.head_repository == cancelled.head_repository
+        )
+
+    def is_newer_than(self, other: Run) -> bool:
+        """Tell whether this run was created after another.
+
+        Args:
+            other: The run to compare with.
+
+        Returns:
+            True when this run is newer, ties broken by run id.
+        """
+        return (self.created_at, self.run_id) > (other.created_at, other.run_id)
 
 
 @dataclass(frozen=True)
@@ -176,6 +229,21 @@ def parse_timestamp(value: object) -> float:
     return moment.timestamp()
 
 
+def head_repository_name(value: object) -> str:
+    """Read the full name out of a run's head_repository.
+
+    Args:
+        value: The head_repository object of a run entry.
+
+    Returns:
+        Its full_name, or empty when it is missing.
+    """
+    if not isinstance(value, dict):
+        return ""
+    name = value.get("full_name")
+    return name if isinstance(name, str) else ""
+
+
 def parse_runs(payload: Payload) -> list[Run]:
     """Read the runs out of a list-workflow-runs answer.
 
@@ -196,6 +264,7 @@ def parse_runs(payload: Payload) -> list[Run]:
         name = entry.get("name")
         if not isinstance(run_id, int) or not isinstance(name, str):
             continue
+        workflow_id = entry.get("workflow_id")
         runs.append(
             Run(
                 run_id=run_id,
@@ -205,6 +274,10 @@ def parse_runs(payload: Payload) -> list[Run]:
                 conclusion=str(entry.get("conclusion") or ""),
                 created_at=parse_timestamp(entry.get("created_at")),
                 html_url=str(entry.get("html_url") or ""),
+                head_sha=str(entry.get("head_sha") or ""),
+                event=str(entry.get("event") or ""),
+                workflow_id=workflow_id if isinstance(workflow_id, int) else 0,
+                head_repository=head_repository_name(entry.get("head_repository")),
             )
         )
     return runs
@@ -227,16 +300,163 @@ def newest_runs(runs: Sequence[Run], workflows: Sequence[str], branch: str, own_
         if run.run_id == own_run_id or run.name not in workflows or run.head_branch != branch:
             continue
         current = newest.get(run.name)
-        if current is None or (run.created_at, run.run_id) > (current.created_at, current.run_id):
+        if current is None or run.is_newer_than(current):
             newest[run.name] = run
     return newest
 
 
-def assess(runs: Sequence[Run], settings: Settings, branch: str, own_run_id: int, now: float) -> Assessment:
-    """Decide whether the SPA may deploy, must keep waiting, or must fail.
+def cancelled_runs(runs: Sequence[Run], workflows: Sequence[str], branch: str, own_run_id: int) -> list[Run]:
+    """Find the backend workflows whose newest run on the commit was cancelled.
 
     Args:
         runs: Every run on the commit.
+        workflows: The backend workflow names.
+        branch: The branch this SPA deploy runs on.
+        own_run_id: This SPA deploy's own run.
+
+    Returns:
+        The newest run of each such workflow.
+    """
+    newest = newest_runs(runs, workflows, branch, own_run_id)
+    return [run for run in newest.values() if run.status == "completed" and run.conclusion == SUPERSEDED_CONCLUSION]
+
+
+def superseding_runs(
+    branch_runs: Sequence[Run],
+    cancelled: Sequence[Run],
+    branch: str,
+    own_run_id: int,
+    contains: AncestryCheck,
+) -> list[Run]:
+    """Keep the branch runs that may stand in for a cancelled run on the commit.
+
+    Args:
+        branch_runs: Runs on the branch created since the oldest cancelled run.
+        cancelled: The cancelled newest run of each backend workflow on the commit.
+        branch: The branch this SPA deploy runs on.
+        own_run_id: This SPA deploy's own run.
+        contains: Tells whether a commit has this SPA deploy's commit in its history.
+
+    Returns:
+        The runs of a cancelled workflow on the branch, newer than its cancelled run, of the same
+        workflow file and head repository on a push or workflow_dispatch, whose head contains this
+        commit. The compare is asked only for runs that pass every other check.
+    """
+    by_name = {run.name: run for run in cancelled}
+    kept: list[Run] = []
+    for run in branch_runs:
+        original = by_name.get(run.name)
+        if original is None or run.run_id == own_run_id or run.head_branch != branch:
+            continue
+        if not run.is_newer_than(original) or not run.may_stand_in_for(original) or not run.head_sha:
+            continue
+        if contains(run.head_sha):
+            kept.append(run)
+    return kept
+
+
+def assess_superseded(cancelled: Run, successors: Sequence[Run], branch: str) -> tuple[State, str]:
+    """Judge a cancelled backend run by the newest run that superseded it.
+
+    Args:
+        cancelled: The cancelled newest run of the workflow on the commit.
+        successors: Runs on the branch that may stand in for it, from superseding_runs.
+        branch: The branch this SPA deploy runs on.
+
+    Returns:
+        The state and the log line: waiting while no successor has finished or none has
+        appeared, ready when the newest passed, failed when it did not pass.
+    """
+    newest: Run | None = None
+    for run in successors:
+        if run.name == cancelled.name and (newest is None or run.is_newer_than(newest)):
+            newest = run
+    prefix = f"{cancelled.name}: run {cancelled.run_id} was cancelled"
+    if newest is None:
+        return "waiting", f"{prefix}; waiting for a newer run on {branch} whose head contains this commit."
+    if newest.status != "completed":
+        return "waiting", f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]} is {newest.status} ({newest.html_url})."
+    if newest.conclusion in PASSING_CONCLUSIONS:
+        return "ready", (
+            f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]}, which contains this commit, concluded "
+            f"{newest.conclusion}, so the backend is live and its smoke passed."
+        )
+    if newest.conclusion == SUPERSEDED_CONCLUSION:
+        return "waiting", f"{prefix}; newer run {newest.run_id} was cancelled too, waiting for the run that superseded it."
+    return "failed", (
+        f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]} concluded "
+        f"{newest.conclusion or 'without a conclusion'} ({newest.html_url})."
+    )
+
+
+@dataclass(frozen=True)
+class Observation:
+    """The runs one read found.
+
+    Attributes:
+        runs: Every run on the commit.
+        successors: Runs on the branch that may stand in for a cancelled run, from superseding_runs.
+    """
+
+    runs: tuple[Run, ...]
+    successors: tuple[Run, ...] = ()
+
+
+@dataclass
+class RunReader:
+    """Reads the runs the wait judges, looking past the commit only while a backend run is cancelled.
+
+    Attributes:
+        commit: Reads the list-workflow-runs answer for the commit.
+        branch: Reads the runs on the branch created since a time. None never looks past the commit.
+        contains: Tells whether a commit has this commit in its history.
+        known: The ancestry answers so far, kept for the rest of the wait.
+    """
+
+    commit: Fetcher
+    branch: BranchFetcher | None = None
+    contains: AncestryCheck | None = None
+    known: dict[str, bool] = field(default_factory=dict[str, bool])
+
+    def contains_commit(self, sha: str) -> bool:
+        """Answer the ancestry check, asking the API once per commit.
+
+        Args:
+            sha: The head commit to check.
+
+        Returns:
+            Whether it contains this commit; False when no ancestry check was given.
+        """
+        if sha not in self.known and self.contains is not None:
+            self.known[sha] = self.contains(sha)
+        return self.known.get(sha, False)
+
+    def observe(self, settings: Settings, branch: str, own_run_id: int) -> Observation:
+        """Read the runs on the commit, and the successors of any cancelled backend run.
+
+        Args:
+            settings: The wait settings.
+            branch: The branch this SPA deploy runs on.
+            own_run_id: This SPA deploy's own run.
+
+        Returns:
+            What the read found.
+        """
+        runs = parse_runs(self.commit())
+        cancelled = cancelled_runs(runs, settings.workflows, branch, own_run_id)
+        if not cancelled or self.branch is None:
+            return Observation(tuple(runs))
+        since = min(run.created_at for run in cancelled)
+        branch_runs = parse_runs(self.branch(since))
+        successors = superseding_runs(branch_runs, cancelled, branch, own_run_id, self.contains_commit)
+        return Observation(tuple(runs), tuple(successors))
+
+
+def assess(observed: Observation, settings: Settings, branch: str, own_run_id: int, now: float) -> Assessment:
+    """Decide whether the SPA may deploy, must keep waiting, or must fail.
+
+    Args:
+        observed: The runs one read found.
         settings: The wait settings.
         branch: The branch this SPA deploy runs on.
         own_run_id: This SPA deploy's own run.
@@ -244,11 +464,11 @@ def assess(runs: Sequence[Run], settings: Settings, branch: str, own_run_id: int
 
     Returns:
         The assessment, failed when any backend run did not pass, else waiting when any is still
-        going or may yet appear, else ready.
+        going or may yet appear, else ready. A cancelled run is judged by its newest successor.
     """
-    own = next((run for run in runs if run.run_id == own_run_id), None)
+    own = next((run for run in observed.runs if run.run_id == own_run_id), None)
     in_grace = own is not None and own.created_at > 0 and now - own.created_at < settings.grace_seconds
-    newest = newest_runs(runs, settings.workflows, branch, own_run_id)
+    newest = newest_runs(observed.runs, settings.workflows, branch, own_run_id)
     states: list[State] = []
     lines: list[str] = []
     for name in settings.workflows:
@@ -265,6 +485,10 @@ def assess(runs: Sequence[Run], settings: Settings, branch: str, own_run_id: int
         elif run.conclusion in PASSING_CONCLUSIONS:
             states.append("ready")
             lines.append(f"{name}: run {run.run_id} concluded {run.conclusion}, so the backend is live and its smoke passed.")
+        elif run.conclusion == SUPERSEDED_CONCLUSION:
+            state, line = assess_superseded(run, observed.successors, branch)
+            states.append(state)
+            lines.append(line)
         else:
             states.append("failed")
             lines.append(f"{name}: run {run.run_id} concluded {run.conclusion or 'without a conclusion'} ({run.html_url}).")
@@ -276,7 +500,7 @@ def assess(runs: Sequence[Run], settings: Settings, branch: str, own_run_id: int
 
 
 def wait(
-    fetch: Fetcher,
+    reader: RunReader,
     settings: Settings,
     branch: str,
     own_run_id: int,
@@ -288,7 +512,7 @@ def wait(
     """Poll the runs on the commit until the backend deploys are done, one failed, or the wait runs out.
 
     Args:
-        fetch: Reads the list-workflow-runs answer for the commit.
+        reader: Reads the runs on the commit and the successors of a cancelled one.
         settings: The wait settings.
         branch: The branch this SPA deploy runs on.
         own_run_id: This SPA deploy's own run.
@@ -305,7 +529,7 @@ def wait(
     last: tuple[str, ...] = ()
     while True:
         try:
-            assessment = assess(parse_runs(fetch()), settings, branch, own_run_id, clock())
+            assessment = assess(reader.observe(settings, branch, own_run_id), settings, branch, own_run_id, clock())
         except FetchError as error:
             log(f"::error::{error} The SPA is not deployed.")
             return 1
@@ -333,6 +557,68 @@ def wait(
         sleep(settings.poll_seconds)
 
 
+def read_json(url: str, token: str, refusal: str) -> Payload:
+    """Read one GitHub REST answer.
+
+    Args:
+        url: The full URL to read.
+        token: The job's GITHUB_TOKEN.
+        refusal: What to say when the token may not read it.
+
+    Returns:
+        The decoded JSON object.
+
+    Raises:
+        MissingError: The API answered 404.
+        FetchError: The token may not read it.
+        TransientFetchError: The API failed or rate limited this read.
+    """
+    request = urllib.request.Request(  # noqa: S310
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": USER_AGENT,
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+            decoded = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if error.code == HTTPStatus.NOT_FOUND:
+            message = f"{refusal} (HTTP 404)"
+            raise MissingError(message) from error
+        refused = error.code == HTTPStatus.FORBIDDEN and error.headers.get("x-ratelimit-remaining") != "0"
+        if error.code == HTTPStatus.UNAUTHORIZED or refused:
+            message = f"HTTP {error.code}. {refusal}"
+            raise FetchError(message) from error
+        message = f"HTTP {error.code}"
+        raise TransientFetchError(message) from error
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise TransientFetchError(str(error)) from error
+    if not isinstance(decoded, dict):
+        message = "a body that is not a JSON object"
+        raise TransientFetchError(message)
+    return decoded
+
+
+def runs_refusal(repository: str, sha: str) -> str:
+    """Say what the job must grant to read the workflow runs.
+
+    Args:
+        repository: owner/repo.
+        sha: The commit.
+
+    Returns:
+        The message.
+    """
+    return (
+        f"Reading the workflow runs of {repository} at {sha} was refused. The job that calls "
+        "spa-deploy.yml with backend-workflows must grant actions: read."
+    )
+
+
 def github_fetcher(api_url: str, repository: str, sha: str, token: str) -> Fetcher:
     """Build a fetcher for the workflow runs on one commit.
 
@@ -353,40 +639,77 @@ def github_fetcher(api_url: str, repository: str, sha: str, token: str) -> Fetch
 
         Returns:
             The decoded JSON answer.
-
-        Raises:
-            FetchError: The token may not read the runs.
-            TransientFetchError: The API failed or rate limited this read.
         """
-        request = urllib.request.Request(  # noqa: S310
-            url,
-            headers={
-                "Accept": "application/vnd.github+json",
-                "Authorization": f"Bearer {token}",
-                "User-Agent": USER_AGENT,
-                "X-GitHub-Api-Version": "2022-11-28",
-            },
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
-                decoded = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as error:
-            if error.code in (401, 404) or (error.code == 403 and error.headers.get("x-ratelimit-remaining") != "0"):
-                message = (
-                    f"Reading the workflow runs of {repository} at {sha} answered HTTP {error.code}. The job that calls "
-                    "spa-deploy.yml with backend-workflows must grant actions: read."
-                )
-                raise FetchError(message) from error
-            message = f"HTTP {error.code}"
-            raise TransientFetchError(message) from error
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
-            raise TransientFetchError(str(error)) from error
-        if not isinstance(decoded, dict):
-            message = "a body that is not a JSON object"
-            raise TransientFetchError(message)
-        return decoded
+        return read_json(url, token, runs_refusal(repository, sha))
 
     return fetch
+
+
+def github_branch_fetcher(api_url: str, repository: str, branch: str, token: str) -> BranchFetcher:
+    """Build a fetcher for the workflow runs on a branch created since a time.
+
+    Args:
+        api_url: The REST API root, for example https://api.github.com.
+        repository: owner/repo.
+        branch: The branch.
+        token: The job's GITHUB_TOKEN, which needs actions: read.
+
+    Returns:
+        A callable that takes seconds since the epoch and reads and decodes the runs created since.
+    """
+    root = f"{api_url.rstrip('/')}/repos/{repository}/actions/runs"
+
+    def fetch(since: float) -> Payload:
+        """Read the runs on the branch once.
+
+        Args:
+            since: The earliest creation time to list, in seconds since the epoch.
+
+        Returns:
+            The decoded JSON answer.
+        """
+        moment = datetime.fromtimestamp(since, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        query = urllib.parse.urlencode({"branch": branch, "created": f">={moment}", "per_page": "100"})
+        return read_json(f"{root}?{query}", token, runs_refusal(repository, branch))
+
+    return fetch
+
+
+def github_ancestry(api_url: str, repository: str, sha: str, token: str) -> AncestryCheck:
+    """Build a check of whether a commit has the given commit in its history.
+
+    Args:
+        api_url: The REST API root, for example https://api.github.com.
+        repository: owner/repo.
+        sha: The commit that must be contained.
+        token: The job's GITHUB_TOKEN, which needs contents: read.
+
+    Returns:
+        A callable that takes a head commit and tells whether it contains sha.
+    """
+    root = f"{api_url.rstrip('/')}/repos/{repository}/compare"
+    refusal = (
+        f"Comparing commits of {repository} was refused. The job that calls spa-deploy.yml with "
+        "backend-workflows must grant contents: read."
+    )
+
+    def contains(head: str) -> bool:
+        """Compare sha with one head.
+
+        Args:
+            head: The head commit.
+
+        Returns:
+            True when head is sha or a descendant of it; False when it is not, or the commits
+            share no history.
+        """
+        try:
+            answer = read_json(f"{root}/{sha}...{head}?per_page=1", token, refusal)
+        except MissingError:
+            return False
+        return answer.get("status") in CONTAINING_STATUSES
+
+    return contains
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -417,8 +740,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not token:
         print("::error::GH_TOKEN is empty, so the workflow runs cannot be read.")
         return 1
-    fetch = github_fetcher(os.environ.get("GITHUB_API_URL", "https://api.github.com"), arguments.repository, arguments.sha, token)
-    return wait(fetch, settings, arguments.branch, arguments.run_id)
+    api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    reader = RunReader(
+        commit=github_fetcher(api_url, arguments.repository, arguments.sha, token),
+        branch=github_branch_fetcher(api_url, arguments.repository, arguments.branch, token),
+        contains=github_ancestry(api_url, arguments.repository, arguments.sha, token),
+    )
+    return wait(reader, settings, arguments.branch, arguments.run_id)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Behaviour of spa-deploy.yml's backend wait and tools/spa-deploy/backend_wait.py behind it (PLAT-737)."""
+"""Behaviour of spa-deploy.yml's backend wait and tools/spa-deploy/backend_wait.py behind it (PLAT-737, PLAT-878)."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 SHA = "a" * 40
+NEWER = "b" * 40
+UNRELATED = "c" * 40
 OWN_RUN = 900
 START = 1_800_000_000.0
 
@@ -34,6 +36,10 @@ def run_entry(
     conclusion: str | None = "success",
     branch: str = "main",
     created: str = "2027-01-15T08:00:00Z",
+    head_sha: str = SHA,
+    event: str = "push",
+    workflow_id: int = 7,
+    head_repository: str = "o/r",
 ) -> dict[str, object]:
     """Build one workflow run as the list-workflow-runs API answers it.
 
@@ -44,14 +50,22 @@ def run_entry(
         conclusion: The run conclusion, None while it is not completed.
         branch: The head branch.
         created: The created_at timestamp.
+        head_sha: The commit the run was triggered on.
+        event: The triggering event.
+        workflow_id: The workflow file's id.
+        head_repository: The full name of the head repository.
 
     Returns:
         The run entry.
     """
     return {
+        "event": event,
+        "workflow_id": workflow_id,
+        "head_repository": {"full_name": head_repository},
         "id": run_id,
         "name": name,
         "head_branch": branch,
+        "head_sha": head_sha,
         "status": status,
         "conclusion": conclusion,
         "created_at": created,
@@ -137,20 +151,72 @@ def scripted(*answers: list[dict[str, object]]) -> subject.Fetcher:
     return fetch
 
 
-def run_wait(fetch: subject.Fetcher, wait_settings: subject.Settings, now: float) -> tuple[int, FakeClock, list[str]]:
+class FakeBranch:
+    """Answers the branch run reads and the compare reads, recording each."""
+
+    def __init__(self, *answers: list[dict[str, object]], descendants: frozenset[str] = frozenset({SHA, NEWER})) -> None:
+        """Script the branch answers.
+
+        Args:
+            answers: The run lists, one per read, repeating the last.
+            descendants: The head commits that contain the SPA deploy's commit.
+        """
+        self.answers = list(answers)
+        self.descendants = descendants
+        self.since: list[float] = []
+        self.compared: list[str] = []
+
+    def runs(self, since: float) -> subject.Payload:
+        """Answer one branch read.
+
+        Args:
+            since: The earliest creation time asked for.
+
+        Returns:
+            The next payload.
+        """
+        self.since.append(since)
+        runs = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        return {"total_count": len(runs), "workflow_runs": runs}
+
+    def contains(self, head: str) -> bool:
+        """Answer one compare read.
+
+        Args:
+            head: The head commit.
+
+        Returns:
+            Whether it contains the SPA deploy's commit.
+        """
+        self.compared.append(head)
+        return head in self.descendants
+
+
+def run_wait(
+    fetch: subject.Fetcher,
+    wait_settings: subject.Settings,
+    now: float,
+    branch: FakeBranch | None = None,
+) -> tuple[int, FakeClock, list[str]]:
     """Run the wait against a fake clock.
 
     Args:
-        fetch: The fetcher.
+        fetch: The fetcher for the commit's runs.
         wait_settings: The settings.
         now: The starting time.
+        branch: The fake branch and compare reads, or None to never look past the commit.
 
     Returns:
         The exit status, the clock and the log lines.
     """
     clock = FakeClock(now)
     lines: list[str] = []
-    status = subject.wait(fetch, wait_settings, "main", OWN_RUN, clock=clock.time, sleep=clock.sleep, log=lines.append)
+    reader = subject.RunReader(
+        commit=fetch,
+        branch=branch.runs if branch is not None else None,
+        contains=branch.contains if branch is not None else None,
+    )
+    status = subject.wait(reader, wait_settings, "main", OWN_RUN, clock=clock.time, sleep=clock.sleep, log=lines.append)
     return status, clock, lines
 
 
@@ -182,11 +248,172 @@ def test_a_failed_backend_run_fails_the_spa_deploy() -> None:
     assert any(line.startswith("::error::") and "did not pass" in line for line in lines)
 
 
-@pytest.mark.parametrize("conclusion", ["cancelled", "timed_out", "action_required", "startup_failure"])
+@pytest.mark.parametrize("conclusion", ["timed_out", "action_required", "startup_failure"])
 def test_every_unpassed_conclusion_fails(conclusion: str) -> None:
     """Only success, skipped and neutral count as passed."""
     status, _, _ = run_wait(scripted([own_run(), run_entry(1, conclusion=conclusion)]), settings(), LATE)
     assert status == 1
+
+
+CANCELLED = run_entry(1, conclusion="cancelled")
+
+
+def successor(  # noqa: PLR0913
+    run_id: int,
+    *,
+    status: str = "completed",
+    conclusion: str | None = "success",
+    head_sha: str = NEWER,
+    event: str = "push",
+    workflow_id: int = 7,
+    head_repository: str = "o/r",
+) -> dict[str, object]:
+    """Build a backend run on a newer push to the branch.
+
+    Args:
+        run_id: The run id.
+        status: The run status.
+        conclusion: The run conclusion.
+        head_sha: The commit it was triggered on.
+        event: The triggering event.
+        workflow_id: The workflow file's id.
+        head_repository: The full name of the head repository.
+
+    Returns:
+        The run entry.
+    """
+    return run_entry(
+        run_id,
+        status=status,
+        conclusion=conclusion,
+        created=f"2027-01-15T08:0{run_id}:00Z",
+        head_sha=head_sha,
+        event=event,
+        workflow_id=workflow_id,
+        head_repository=head_repository,
+    )
+
+
+def test_a_cancelled_run_superseded_by_a_passing_newer_run_lets_the_spa_deploy() -> None:
+    """The incident: concurrency cancelled the backend run for a newer push, whose run then passed."""
+    branch = FakeBranch([CANCELLED, successor(2)])
+    status, clock, lines = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 0
+    assert clock.sleeps == []
+    assert branch.since == [subject.parse_timestamp("2027-01-15T08:00:00Z")]
+    assert branch.compared == [NEWER]
+    assert any("newer run 2" in line and "concluded success" in line for line in lines)
+
+
+def test_a_newer_run_still_going_is_waited_on_until_it_passes() -> None:
+    """The superseding run is followed through its own apply and smoke, asking the compare API once."""
+    branch = FakeBranch(
+        [CANCELLED, successor(2, status="in_progress", conclusion=None)],
+        [CANCELLED, successor(2)],
+    )
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 0
+    assert clock.sleeps == [120]
+    assert branch.compared == [NEWER]
+
+
+def test_a_cancelled_run_with_no_successor_fails_at_the_timeout() -> None:
+    """A cancelled run alone never counts as a pass: with nothing newer the wait runs out and fails."""
+    branch = FakeBranch([CANCELLED])
+    wait_settings = subject.validate("Deploy Backend", "10", "120", "60")
+    status, clock, lines = run_wait(scripted([own_run(), CANCELLED]), wait_settings, LATE, branch)
+    assert status == 1
+    assert clock.sleeps
+    assert sum(clock.sleeps) <= 10 * 60
+    assert any("Waited 10 minutes" in line and "was cancelled" in line for line in lines)
+
+
+def test_a_cancelled_run_fails_at_the_timeout_without_a_branch_reader() -> None:
+    """Without the branch read a cancelled run is still never a pass."""
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), subject.validate("Deploy Backend", "10", "120", "60"), LATE)
+    assert status == 1
+    assert clock.sleeps
+
+
+def test_a_newer_run_whose_head_lacks_the_commit_is_ignored() -> None:
+    """A run on a head that does not contain this commit, such as after a force push, does not stand in for it."""
+    branch = FakeBranch([CANCELLED, successor(2, head_sha=UNRELATED)])
+    wait_settings = subject.validate("Deploy Backend", "10", "120", "60")
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), wait_settings, LATE, branch)
+    assert status == 1
+    assert clock.sleeps
+    assert branch.compared == [UNRELATED]
+
+
+@pytest.mark.parametrize(
+    "impostor",
+    [
+        successor(2, event="pull_request", head_repository="fork/r"),
+        successor(2, event="pull_request"),
+        successor(2, event="pull_request_target"),
+        successor(2, head_repository="fork/r"),
+        successor(2, head_repository=""),
+        successor(2, workflow_id=8),
+    ],
+    ids=["fork-pull-request", "pull-request", "pull-request-target", "other-head-repository", "no-head-repository", "other-workflow"],
+)
+def test_a_run_that_only_looks_like_the_backend_never_stands_in(impostor: dict[str, object]) -> None:
+    """A fork PR run named like the backend, on a branch named like this one, cannot fake a pass (SEC review of PLAT-878)."""
+    branch = FakeBranch([CANCELLED, impostor])
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), subject.validate("Deploy Backend", "10", "120", "60"), LATE, branch)
+    assert status == 1
+    assert clock.sleeps
+    assert branch.compared == []
+
+
+def test_a_dispatched_newer_run_may_stand_in() -> None:
+    """A workflow_dispatch of the backend on a containing head counts like a push."""
+    branch = FakeBranch([CANCELLED, successor(2, event="workflow_dispatch")])
+    status, _, _ = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 0
+
+
+def test_a_failing_newer_run_fails_the_spa_deploy() -> None:
+    """The superseding run's failure means the API is not live, so the SPA does not deploy."""
+    branch = FakeBranch([CANCELLED, successor(2, conclusion="failure")])
+    status, clock, lines = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 1
+    assert clock.sleeps == []
+    assert any(line.startswith("::error::") and "newer run 2" in line and "concluded failure" in line for line in lines)
+
+
+def test_a_chain_of_cancelled_runs_is_followed_to_the_newest() -> None:
+    """When the successor was itself superseded, the newest containing run decides."""
+    branch = FakeBranch([CANCELLED, successor(2, conclusion="cancelled"), successor(3, head_sha="d" * 40)])
+    branch.descendants = frozenset({NEWER, "d" * 40})
+    status, _, _ = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 0
+
+
+def test_a_cancelled_successor_with_nothing_newer_keeps_waiting() -> None:
+    """A successor that was cancelled too is not a pass either."""
+    branch = FakeBranch([CANCELLED, successor(2, conclusion="cancelled")])
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), subject.validate("Deploy Backend", "10", "120", "60"), LATE, branch)
+    assert status == 1
+    assert clock.sleeps
+
+
+def test_an_older_branch_run_never_stands_in() -> None:
+    """Only runs created after the cancelled one count, even on a containing head."""
+    older = run_entry(0, created="2027-01-15T07:55:00Z", head_sha=NEWER)
+    branch = FakeBranch([older, CANCELLED])
+    status, _, _ = run_wait(scripted([own_run(), CANCELLED]), subject.validate("Deploy Backend", "10", "120", "60"), LATE, branch)
+    assert status == 1
+    assert branch.compared == []
+
+
+def test_the_branch_is_not_read_when_nothing_was_cancelled() -> None:
+    """The extra reads happen only while a backend run is cancelled, to keep within the REST budget."""
+    branch = FakeBranch([successor(2)])
+    status, _, _ = run_wait(scripted([own_run(), run_entry(1)]), settings(), LATE, branch)
+    assert status == 0
+    assert branch.since == []
+    assert branch.compared == []
 
 
 def test_no_backend_run_after_the_grace_means_nothing_to_deploy() -> None:
@@ -372,6 +599,41 @@ def test_the_fetcher_retries_a_server_error(api: str) -> None:
     RunsHandler.body = b"{}"
     with pytest.raises(subject.TransientFetchError):
         subject.github_fetcher(api, "o/r", SHA, "token-value")()
+
+
+def test_the_branch_fetcher_reads_runs_created_since_the_cancelled_run(api: str) -> None:
+    """The branch read filters by branch and creation time with the job token."""
+    RunsHandler.status = 200
+    RunsHandler.body = json.dumps({"workflow_runs": [run_entry(2, head_sha=NEWER)]}).encode()
+    fetch = subject.github_branch_fetcher(api, "o/r", "staging", "token-value")
+    payload = fetch(subject.parse_timestamp("2027-01-15T08:00:00Z"))
+    assert subject.parse_runs(payload)[0].head_sha == NEWER
+    assert RunsHandler.paths == ["/repos/o/r/actions/runs?branch=staging&created=%3E%3D2027-01-15T08%3A00%3A00Z&per_page=100"]
+    assert RunsHandler.authorizations == ["Bearer token-value"]
+
+
+@pytest.mark.parametrize(("answer", "expected"), [("ahead", True), ("identical", True), ("behind", False), ("diverged", False)])
+def test_the_ancestry_check_reads_the_compare_status(api: str, answer: str, expected: bool) -> None:  # noqa: FBT001
+    """A head contains the commit only when it is the commit or ahead of it."""
+    RunsHandler.status = 200
+    RunsHandler.body = json.dumps({"status": answer}).encode()
+    assert subject.github_ancestry(api, "o/r", SHA, "token-value")(NEWER) is expected
+    assert RunsHandler.paths == [f"/repos/o/r/compare/{SHA}...{NEWER}?per_page=1"]
+
+
+def test_the_ancestry_check_treats_unrelated_history_as_not_contained(api: str) -> None:
+    """GitHub answers 404 for commits that share no history."""
+    RunsHandler.status = 404
+    RunsHandler.body = b'{"message": "No common ancestor"}'
+    assert subject.github_ancestry(api, "o/r", SHA, "token-value")(UNRELATED) is False
+
+
+def test_the_ancestry_check_names_the_permission_on_a_refusal(api: str) -> None:
+    """A refused compare fails with the grant it needs."""
+    RunsHandler.status = 403
+    RunsHandler.body = b'{"message": "Resource not accessible by integration"}'
+    with pytest.raises(subject.FetchError, match="contents: read"):
+        subject.github_ancestry(api, "o/r", SHA, "token-value")(NEWER)
 
 
 def load_workflow() -> dict[object, object]:
