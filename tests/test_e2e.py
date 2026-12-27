@@ -2292,7 +2292,7 @@ def test_browser_artifacts_upload_on_green_runs_the_suite_owned() -> None:
     assert len(uploads) == 1
     upload = uploads[0]
     assert upload["if"] == (
-        "always() && steps.deploy-recheck.outputs.yield != 'true'"
+        "always() && steps.scrub.outcome == 'success' && steps.deploy-recheck.outputs.yield != 'true'"
         " && !(needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true')"
     )
     with_block = upload["with"]
