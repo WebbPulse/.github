@@ -308,11 +308,11 @@ def test_the_deploy_follows_the_merged_sha_not_the_verdict() -> None:
     assert job("production")["needs"] == "promote"
 
 
-def test_a_release_opens_only_when_due_and_live() -> None:
+def test_a_release_opens_only_when_the_stage_says_open_and_live() -> None:
     """A repository repos.json keeps in dry-run, or a dry-run call, opens nothing."""
     condition = job("release")["if"]
     assert isinstance(condition, str)
-    assert "needs.promote.outputs.result == 'due'" in condition
+    assert "needs.promote.outputs.open == 'true'" in condition
     assert "needs.promote.outputs.mode == 'live'" in condition
     assert "!inputs.dry-run" in condition
 
@@ -497,6 +497,7 @@ def summarise(tmp_path: Path, **env: str) -> Result:
         "MODE": "live",
         "DRY_RUN": "false",
         "MERGED_SHA": "",
+        "HOLD": "",
         "SHA": "",
         "TITLE": "",
         "SUPERSEDE": "",
@@ -516,6 +517,14 @@ def test_every_non_release_states_its_reason(tmp_path: Path) -> None:
         outcome = summarise(scratch, RESULT=result)
         assert outcome.process.returncode == 0, outcome.log
         assert "Not promoted: " in outcome.summary, result
+
+
+def test_a_workflow_hold_names_the_gate_and_the_opened_release(tmp_path: Path) -> None:
+    """A release held by workflow-changes says it is opened for an orchestrator merge."""
+    outcome = summarise(tmp_path, RESULT="held", HOLD="workflow-changes", SHA="c" * 40)
+    assert outcome.process.returncode == 0, outcome.log
+    assert "held by `workflow-changes`" in outcome.summary
+    assert "opened for an orchestrator merge" in outcome.summary
 
 
 def test_an_error_verdict_is_red(tmp_path: Path) -> None:

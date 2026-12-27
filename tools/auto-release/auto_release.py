@@ -2474,8 +2474,8 @@ def promote_repository(
     The planner runs after the merger and reads the compare and pull requests afresh, so a
     release merged in this pass is followed by the newest green commit after it. It runs
     without the once-a-day rule. A due release whose diff from main changes a workflow is
-    held rather than opened: the repository's own token can never hold the Workflows
-    permission, so GitHub would refuse its merge.
+    held: the repository's own token can never hold the Workflows permission, so GitHub
+    would refuse its merge. It is still opened, for an orchestrator to merge.
 
     Args:
         api: The GitHub client; in live mode it can write the repository.
@@ -2515,7 +2515,7 @@ def promote_repository(
         return Promotion(repository, "error", mode, str(error), merge=report, decision=decision)
     if opening.passed:
         return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
-    held = f"{detail} Not opened: held by {opening.name}. {opening.detail}"
+    held = f"{detail} Opened for an orchestrator merge: held by {opening.name}. {opening.detail}"
     return Promotion(
         repository, "held", mode, held, merge=report, decision=decision, opening=opening
     )
@@ -2548,13 +2548,24 @@ def promote_outputs(promotion: Promotion) -> dict[str, str]:
         promotion: The promotion.
 
     Returns:
-        `result`, `mode` and `merged-sha`, the merge commit on main when this pass merged a
-        release and empty otherwise, and for a due release `sha`, `title`, `supersede`,
-        `notes` and `release`, the matrix entry the plan stage writes, as JSON.
+        `result`, `mode`, `merged-sha`, the merge commit on main when this pass merged a
+        release and empty otherwise, `open`, whether a release pull request should be
+        opened, and `hold`, the gate that keeps an opened release from auto-merging. When
+        `open` is true, also `sha`, `title`, `supersede`, `notes` and `release`, the matrix
+        entry the plan stage writes, as JSON. A release held only by `workflow-changes` is
+        still opened, so an orchestrator can merge it and the merger's gate comment names it.
     """
     merged = promotion.merge.merge_sha if promotion.merge is not None else None
-    values = {"result": promotion.outcome, "mode": promotion.mode, "merged-sha": merged or ""}
-    if promotion.outcome != "due" or promotion.decision is None:
+    hold = promotion.opening.name if promotion.opening is not None else ""
+    opens = promotion.outcome == "due" or bool(hold)
+    values = {
+        "result": promotion.outcome,
+        "mode": promotion.mode,
+        "merged-sha": merged or "",
+        "open": json.dumps(opens and promotion.decision is not None),
+        "hold": hold,
+    }
+    if not opens or promotion.decision is None:
         return values
     for entry in matrix([promotion.decision]):
         values |= {
@@ -2644,7 +2655,7 @@ def _promote(
     if promotion.opening is not None and promotion.decision is not None:
         sha = (promotion.decision.sha or "")[:7]
         sys.stdout.write(
-            f"::warning::{promotion.repository}: release of {sha} not opened, held by "
+            f"::warning::{promotion.repository}: release of {sha} held by "
             f"{promotion.opening.name}. {promotion.opening.detail}\n"
         )
     if promotion.decision is not None:
