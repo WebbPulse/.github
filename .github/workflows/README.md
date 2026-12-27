@@ -2511,7 +2511,7 @@ Since 3.81.0 (SEC-45).
   not conclude `success`, `neutral` or `skipped`, the environment does not hold the branch's
   code: the suite does not run and the check is published as a failure on the commit, naming
   that run. Re-run or fix the deploy to green and the next e2e run verifies the head. A refused
-  runs list leaves a warning and the push run owns the suite. Since 3.148.0 (PLAT-N)
+  runs list leaves a warning and the push run owns the suite. Since 3.148.0 (PLAT-855)
 - A deploy can still be queued after the push run's gate decided. The suite job therefore
   looks again once the `terraform-workspaces` wait has finished, and if a listed deploy now
   has a run on the commit it yields the same way, skipping the suite and the check run.
