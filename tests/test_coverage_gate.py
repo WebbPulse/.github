@@ -290,6 +290,8 @@ def test_typescript_tooling_checkout_fetches_the_gate_with_the_setup_action() ->
         "/actions/typescript-ci-setup/",
         "/tools/madge/",
         "/tools/coverage-gate/",
+        "/tools/test-shards/",
+        "/tools/affected-tests/",
     ]
     assert checkout["with"]["sparse-checkout-cone-mode"] is False
     move = step(job, "Move the check tooling out of the workspace")
