@@ -44,7 +44,7 @@ on:
         default: ""
       pytest-args:
         description: >-
-          Extra arguments appended to every pytest invocation. Never paths, since those would
+          Extra arguments appended to every pytest invocation, after its own --tb=short. Never paths, since those would
           apply to every job.
         type: string
         required: false
@@ -974,6 +974,7 @@ jobs:
             PYTEST_WORKERS=""
           fi
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
+            --tb=short \
             --cov=$COVERAGE_SOURCE ${COV_BRANCH:-} \
             --cov-report=term-missing \
             --cov-report=xml:coverage-$LABEL.xml \
@@ -1165,6 +1166,7 @@ jobs:
             PYTEST_WORKERS=""
           fi
           eval "python -m pytest ${PYTEST_WORKERS:+-n \"$PYTEST_WORKERS\"} \
+            --tb=short \
             --cov=$COVERAGE_SOURCE ${COV_BRANCH:-} \
             --cov-report=term-missing \
             --cov-report=xml:coverage-$LABEL.xml \
@@ -1581,6 +1583,7 @@ jobs:
           PYTHONPATH="$RUNNER_TEMP/property-tests${PYTHONPATH:+:$PYTHONPATH}" python -m pytest \
             -p webbpulse_hypothesis \
             -m property \
+            --tb=short \
             --hypothesis-profile=webbpulse \
             --hypothesis-seed="$WEBBPULSE_PROPERTY_SEED" \
             --hypothesis-show-statistics \

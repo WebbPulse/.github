@@ -210,7 +210,7 @@ on:
         required: false
         default: "3.13"
       pytest-args:
-        description: "Extra arguments appended to the pytest invocation."
+        description: "Extra arguments appended to the pytest invocation, after its own --tb=short."
         type: string
         required: false
         default: ""
@@ -1978,6 +1978,7 @@ jobs:
           if [ "${MAY_YIELD:-false}" != "true" ] || ! [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
             python -m pytest "$E2E_DIRECTORY" \
               -rs \
+              --tb=short \
               --junitxml=e2e-results.xml \
               "$@"
             exit 0
@@ -2005,6 +2006,7 @@ jobs:
 
           python -m pytest "$E2E_DIRECTORY" \
             -rs \
+            --tb=short \
             --junitxml=e2e-results.xml \
             "$@" &
           SUITE_PID=$!
@@ -2804,8 +2806,8 @@ jobs:
               lines.push("");
             }
 
-            const scrubbed = process.env.SCRUB_OUTCOME !== "failure";
-            if (!scrubbed) {
+            const scrubbed = process.env.SCRUB_OUTCOME === "success";
+            if (process.env.SCRUB_OUTCOME === "failure") {
               lines.push("The artifact scrub failed, so this run fails and uploaded no junit report or browser artifacts. The job log shows why.");
               lines.push("");
             }
