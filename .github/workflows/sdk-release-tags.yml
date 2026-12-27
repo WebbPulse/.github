@@ -1,0 +1,76 @@
+name: SDK release tags
+
+on:
+  schedule:
+    - cron: "17,37,57 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-release-tags
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Find untagged Flagvane SDK versions
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tags: ${{ steps.plan.outputs.tags }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Check main and list the missing tags
+        id: plan
+        env:
+          READ_TOKEN: ${{ github.token }}
+        run: python3 tools/sdk-release-tags/sdk_release_tags.py --stage plan
+
+  tag:
+    name: Tag the Flagvane SDK releases
+    needs: plan
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.tags != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release-tag
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Mint the release tag token for Flagvane
+        id: token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_TAG_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_TAG_APP_PRIVATE_KEY }}
+          owner: WebbPulse
+          repositories: Flagvane
+          permission-contents: write
+
+      - name: Recheck main and create the missing tags
+        env:
+          READ_TOKEN: ${{ github.token }}
+          WRITE_TOKEN: ${{ steps.token.outputs.token }}
+        run: python3 tools/sdk-release-tags/sdk_release_tags.py --stage tag
