@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import re
@@ -2337,6 +2338,8 @@ def test_the_readme_documents_the_workflow() -> None:
     assert "Since 3.73.0 (PLAT-378)" in text
     assert "Since 3.79.0 (PLAT-505)" in text
     assert "Since 3.97.0 (PLAT-505)" in text
+    assert "## `auto-release-enrollment.yml`" in text
+    assert "Since 3.166.0 (PLAT-894)" in text
 
 
 REPORT_REPO = "WebbPulse/.github"
@@ -2908,3 +2911,357 @@ def test_promote_fails_the_step_when_it_cannot_judge(
 
     assert refused == 1
     assert "::error::--repository must be owner/name" in capsys.readouterr().out
+
+
+ORG_REPOS = "orgs/WebbPulse/repos?type=public&per_page=100&page=1"
+
+
+def write_enrollment_config(
+    tmp_path: Path,
+    entries: list[object],
+    excluded: list[object] | None = None,
+) -> Path:
+    """Write a config file with an excluded list.
+
+    Args:
+        tmp_path: A scratch directory.
+        entries: The repositories list.
+        excluded: The excluded list.
+
+    Returns:
+        The config path.
+    """
+    document: dict[str, object] = {"repositories": entries, "excluded": excluded or []}
+    path = tmp_path / "repos.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def product(repo: str, *environments: str, staging_branch: bool = True) -> dict[str, object]:
+    """Serve one repository's Environments and, optionally, its staging branch.
+
+    Args:
+        repo: The repository.
+        *environments: Its Environment names.
+        staging_branch: Whether it has a staging branch.
+
+    Returns:
+        Path mapped to body for FakeGitHub.
+    """
+    bodies: dict[str, object] = {
+        f"repos/{repo}/environments?per_page=100": {
+            "environments": [{"name": name} for name in environments]
+        }
+    }
+    if staging_branch:
+        bodies[f"repos/{repo}/branches/staging"] = {"name": "staging"}
+    return bodies
+
+
+def planned(repo: str, branch: str, *workspaces: str) -> dict[str, object]:
+    """Serve a branch whose second newest commit has plane checks for some workspaces.
+
+    Args:
+        repo: The repository.
+        branch: The branch.
+        *workspaces: The workspaces that planned on it.
+
+    Returns:
+        Path mapped to body for FakeGitHub.
+    """
+    older, newer = ("d" * 40, "7" * 40) if branch == "main" else ("8" * 40, "6" * 40)
+    bodies: dict[str, object] = {
+        f"repos/{repo}/commits?sha={branch}&per_page=30": [{"sha": newer}, {"sha": older}]
+    }
+    for name in workspaces:
+        check = f"webbpulse-terraform/{name}"
+        bodies |= runs(older, check, run_of("success", app="webbpulse-terraform"), repo=repo)
+    forged = "webbpulse-terraform/Typo-production"
+    return bodies | runs(newer, forged, run_of("success"), repo=repo)
+
+
+def promotes(repo: str, uses: str = "WebbPulse/.github/.github/workflows/promote.yml@v3") -> (
+    dict[str, object]
+):
+    """Serve a main branch whose promote.yml uses one workflow, beside a README.
+
+    Args:
+        repo: The repository.
+        uses: The rest of the `uses:` line.
+
+    Returns:
+        Path mapped to body for FakeGitHub.
+    """
+    root = f"repos/{repo}/contents/.github/workflows"
+    text = f"jobs:\n  promote:\n    uses: {uses}\n"
+    return {
+        f"{root}?ref=main": [{"name": "README.md"}, {"name": "promote.yml"}],
+        f"{root}/promote.yml?ref=main": {"content": base64.b64encode(text.encode()).decode()},
+    }
+
+
+def org(*repos: dict[str, object]) -> dict[str, object]:
+    """Serve the organization's public repositories.
+
+    Args:
+        *repos: The repository objects.
+
+    Returns:
+        Path mapped to body for FakeGitHub.
+    """
+    return {ORG_REPOS: list(repos)}
+
+
+def listed_repo(repo: str, **flags: bool) -> dict[str, object]:
+    """Build one organization repository listing.
+
+    Args:
+        repo: The repository.
+        **flags: archived, fork or private.
+
+    Returns:
+        The listing.
+    """
+    return {"full_name": repo} | flags
+
+
+@pytest.mark.parametrize(
+    ("excluded", "message"),
+    [
+        ([{"repository": OTHER}], "needs a reason"),
+        ([{"repository": OTHER, "reason": "  "}], "needs a reason"),
+        ([{"reason": "why"}], "owner/name"),
+        ([{"repository": OTHER, "reason": "a"}, {"repository": OTHER, "reason": "b"}], "twice"),
+    ],
+)
+def test_every_exclusion_needs_a_reason_and_a_repository_listed_once(
+    tmp_path: Path, excluded: list[object], message: str
+) -> None:
+    """An exclusion names one repository once and says why."""
+    config = write_enrollment_config(tmp_path, [target(REPO)], excluded)
+
+    with pytest.raises(planner.ConfigError, match=message):
+        planner.load_exclusions(config)
+
+
+def test_the_release_stages_never_read_the_excluded_list(tmp_path: Path) -> None:
+    """A configured repository may be excluded, and a bad list cannot stop a release."""
+    config = write_enrollment_config(tmp_path, [target(REPO)], [{"repository": REPO}])
+
+    assert [entry["repository"] for entry in planner.load_targets(config)] == [REPO]
+
+
+def test_an_excluded_configured_repository_is_reported_as_excluded() -> None:
+    """Excluding a configured repository hides its findings behind the reason."""
+    api = FakeGitHub(org(listed_repo(REPO)) | product(REPO, "staging", "production"))
+
+    found = planner.discover(
+        api, "WebbPulse", [target(REPO)], [planner.Exclusion(REPO, "Hands on.")]
+    )
+
+    assert found.enrollments == [planner.Enrollment(REPO, "excluded", "Hands on.")]
+
+
+def test_discovery_judges_every_product_against_the_rule() -> None:
+    """Products with both Environments and a staging branch are found, and each is judged."""
+    live = planner.Target(
+        repository=REPO,
+        team="STUP",
+        tracking_issue="STUP-960",
+        auto_merge="live",
+        staging_workspace=STAGING_WORKSPACE,
+        production_workspace=PRODUCTION_WORKSPACE,
+        plan_allowlist=(),
+    )
+    typo = live | {"repository": "WebbPulse/Typo", "production_workspace": "Typo-production"}
+    pilot = live | {"repository": "WebbPulse/Pilot", "auto_merge": "dry-run"}
+    gone = live | {"repository": "WebbPulse/Gone"}
+    uncalled = live | {"repository": "WebbPulse/Uncalled"}
+    api = FakeGitHub(
+        org(
+            listed_repo(REPO),
+            listed_repo("WebbPulse/Typo"),
+            listed_repo("WebbPulse/Pilot"),
+            listed_repo("WebbPulse/New"),
+            listed_repo("WebbPulse/Kept"),
+            listed_repo("WebbPulse/Provider"),
+            listed_repo("WebbPulse/Library"),
+            listed_repo("WebbPulse/Old", archived=True),
+            listed_repo("WebbPulse/Forked", fork=True),
+        )
+        | product(REPO, "staging", "production")
+        | planned(REPO, "main", PRODUCTION_WORKSPACE)
+        | planned(REPO, "staging", STAGING_WORKSPACE)
+        | promotes(REPO)
+        | product("WebbPulse/Uncalled", "staging", "production")
+        | planned("WebbPulse/Uncalled", "main", PRODUCTION_WORKSPACE)
+        | planned("WebbPulse/Uncalled", "staging", STAGING_WORKSPACE)
+        | product("WebbPulse/Typo", "staging", "production")
+        | planned("WebbPulse/Typo", "main", "Typo")
+        | planned("WebbPulse/Typo", "staging", STAGING_WORKSPACE)
+        | product("WebbPulse/Pilot", "staging", "production", "e2e")
+        | product("WebbPulse/New", "staging", "production")
+        | product("WebbPulse/Kept", "staging", "production")
+        | product("WebbPulse/Provider", "staging", "production", staging_branch=False)
+        | product("WebbPulse/Library", "publish", "release-tag")
+        | product("WebbPulse/Gone", "production", staging_branch=False)
+    )
+
+    found = planner.discover(
+        api,
+        "WebbPulse",
+        [live, typo, pilot, gone, uncalled],
+        [planner.Exclusion("WebbPulse/Kept", "Released by hand")],
+    )
+
+    assert found.discovered == [
+        REPO,
+        "WebbPulse/Kept",
+        "WebbPulse/New",
+        "WebbPulse/Pilot",
+        "WebbPulse/Typo",
+        "WebbPulse/Uncalled",
+    ]
+    statuses = {line.repository: line.status for line in found.enrollments}
+    assert statuses == {
+        REPO: "live",
+        "WebbPulse/Gone": "missing-environments",
+        "WebbPulse/Kept": "excluded",
+        "WebbPulse/New": "not-enrolled",
+        "WebbPulse/Pilot": "not-live",
+        "WebbPulse/Provider": "no-staging-branch",
+        "WebbPulse/Typo": "unknown-workspace",
+        "WebbPulse/Uncalled": "no-promote-caller",
+    }
+    details = {line.repository: line.detail for line in found.enrollments}
+    assert (
+        "`Typo-production` has not planned on the last 30 `main` commits"
+        in details["WebbPulse/Typo"]
+    )
+    assert "no staging Environment and it has no staging branch" in details["WebbPulse/Gone"]
+    assert details["WebbPulse/Kept"] == "Released by hand"
+    assert not any("Old" in path or "Forked" in path for path in api.calls)
+    assert api.writes == []
+
+
+def test_a_failed_discovery_is_reported() -> None:
+    """A read failure discovers nothing and says so."""
+    api = FakeGitHub(
+        {},
+        {ORG_REPOS: planner.ApiError("rate limited", status=403, rate_limited=True)},
+    )
+
+    found = planner.discover(api, "WebbPulse", [], [])
+
+    assert found.discovered == []
+    ((line),) = found.enrollments
+    assert line.status == "discovery-failed"
+    assert "rate limited" in line.detail
+
+
+def enrollments() -> list[object]:
+    """Build a report with one line needing attention and one that does not.
+
+    Returns:
+        The report lines.
+    """
+    return [
+        planner.Enrollment(REPO, "live", "Configured and merging live."),
+        planner.Enrollment(OTHER, "not-enrolled", "Staging | production."),
+    ]
+
+
+def test_the_report_puts_what_needs_attention_first() -> None:
+    """The report counts and lists the lines needing attention before the rest."""
+    text = planner.enrollment_report(enrollments(), "https://example.test/run")
+
+    assert text.startswith("### Auto-release enrollment (report-only)\n")
+    assert "1 product repositories need attention." in text
+    assert text.index(OTHER) < text.index(REPO)
+    assert "Staging / production." in text
+    assert "Judged by [this run](https://example.test/run)." in text
+
+
+def test_the_enroll_stage_reports_without_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Enroll summarizes and annotates a product that is missing, and exits 0."""
+    config = write_enrollment_config(tmp_path, [target(REPO)])
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    api = FakeGitHub(org(listed_repo(OTHER)) | product(OTHER, "staging", "production"))
+
+    code = planner.run(["--stage", "enroll", "--config", str(config)], api)
+
+    assert code == 0
+    text = summary.read_text(encoding="utf-8")
+    assert f"| {OTHER} | not-enrolled |" in text
+    assert f"::warning::{OTHER} not-enrolled:" in capsys.readouterr().out
+    assert api.writes == []
+
+
+def test_the_shipped_config_excludes_the_products_kept_out_on_purpose() -> None:
+    """Omnissiah, Waxtrail and the provider are excluded with reasons."""
+    config = TOOL / "repos.json"
+
+    excluded = {entry.repository: entry.reason for entry in planner.load_exclusions(config)}
+
+    assert sorted(excluded) == [
+        "WebbPulse/Omnissiah",
+        "WebbPulse/Waxtrail",
+        "WebbPulse/terraform-provider-webbpulse",
+    ]
+    assert all(excluded.values())
+
+
+@pytest.mark.parametrize(
+    ("uses", "calls"),
+    [
+        ("WebbPulse/.github/.github/workflows/promote.yml@v3", True),
+        ("'WebbPulse/.github/.github/workflows/promote.yml@v3'", True),
+        ("WebbPulse/.github/.github/workflows/promote.yml@v30", False),
+        ("WebbPulse/.github/.github/workflows/e2e.yml@v3", False),
+        ("other # uses: WebbPulse/.github/.github/workflows/promote.yml@v3", False),
+    ],
+)
+def test_only_a_real_call_to_promote_counts(uses: str, *, calls: bool) -> None:
+    """A caller is a `uses:` of promote.yml at v3, not another workflow, tag or comment."""
+    assert planner.has_promote_caller(FakeGitHub(promotes(REPO, uses)), REPO) is calls
+
+
+def test_the_enrollment_workflow_is_read_only_and_has_no_schedule() -> None:
+    """The check runs on pushes to main and dispatch, and can write nothing on GitHub."""
+    path = WORKFLOW.with_name("auto-release-enrollment.yml")
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    (job,) = workflow["jobs"].values()
+
+    assert workflow[True] == {"push": {"branches": ["main"]}, "workflow_dispatch": None}
+    assert workflow["permissions"] == job["permissions"] == {"contents": "read"}
+    assert "--stage enroll" in job["steps"][-1]["run"]
+    assert "secrets." not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("rate_limited", "judged"), [(False, True), (True, False)])
+def test_one_failed_read_does_not_hide_the_other_products(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rate_limited: bool,
+    judged: bool,
+) -> None:
+    """Other products are still judged unless rate limited."""
+    config = write_enrollment_config(tmp_path, [target(REPO)])
+    summary = tmp_path / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    error = planner.ApiError("read failed", status=500, rate_limited=rate_limited)
+    api = FakeGitHub(
+        org(listed_repo(REPO), listed_repo(OTHER)) | product(OTHER, "staging", "production"),
+        {f"repos/{REPO}/environments?per_page=100": error},
+    )
+
+    code = planner.run(["--stage", "enroll", "--config", str(config)], api)
+
+    text = summary.read_text(encoding="utf-8")
+    assert code == 0
+    assert f"| {REPO} | discovery-failed | read failed. |" in text
+    assert (f"| {OTHER} | not-enrolled |" in text) is judged

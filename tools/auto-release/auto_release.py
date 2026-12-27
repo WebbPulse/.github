@@ -69,6 +69,7 @@ release App token only for a live merger.
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import json
 import os
@@ -102,6 +103,27 @@ REPORT_MARKER = "<!-- auto-release-not-released -->"
 REPORT_TITLE = "Auto release: repositories not released"
 REPORT_AUTHOR = "github-actions[bot]"
 NOT_RELEASED: frozenset[str] = frozenset({"no-green-commit", "error", "rate-limited"})
+PRODUCT_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "production"})
+DEFAULT_OWNER = "WebbPulse"
+WORKSPACE_LOOKBACK = 30
+WORKFLOWS_PATH = ".github/workflows"
+PROMOTE_CALLER = re.compile(
+    r"""^\s*(?:-\s+)?uses:\s*["']?WebbPulse/\.github/\.github/workflows/promote\.yml@v3(?=["'\s]|$)""",
+    re.MULTILINE,
+)
+NO_CALLER = "No workflow on `main` calls promote.yml@v3."
+ENROLLMENT_HEADING = "### Auto-release enrollment (report-only)"
+ATTENTION: frozenset[str] = frozenset(
+    {
+        "not-enrolled",
+        "not-live",
+        "no-staging-branch",
+        "missing-environments",
+        "unknown-workspace",
+        "no-promote-caller",
+        "discovery-failed",
+    }
+)
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISSUE_PATTERN = re.compile(r"^([A-Z][A-Z0-9]*)-[1-9][0-9]*$")
 WORKSPACE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -114,6 +136,8 @@ RESOURCE_REMOVAL_PATTERN = re.compile(
 )
 MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
+HTTP_NOT_FOUND = 404
+PAGE_SIZE = 100
 HTTP_TOO_MANY_REQUESTS = 429
 WORKFLOWS_PREFIX = ".github/workflows/"
 REVIEWER_APP_LOGIN = "webbpulse-reviewer[bot]"
@@ -138,7 +162,7 @@ Outcome = Literal[
 MergeOutcome = Literal["no-release", "merged", "would-merge", "held", "error"]
 Mode = Literal["dry-run", "live"]
 AutoMerge = Literal["off", "dry-run", "live"]
-Stage = Literal["gate", "prepare", "plan", "merge", "promote"]
+Stage = Literal["gate", "enroll", "prepare", "plan", "merge", "promote"]
 PromoteOutcome = Literal[
     "not-enrolled",
     "merged",
@@ -148,6 +172,17 @@ PromoteOutcome = Literal[
     "release-open",
     "no-green-commit",
     "error",
+]
+EnrollmentStatus = Literal[
+    "live",
+    "not-enrolled",
+    "not-live",
+    "excluded",
+    "no-staging-branch",
+    "missing-environments",
+    "unknown-workspace",
+    "no-promote-caller",
+    "discovery-failed",
 ]
 GateRole = Literal["dispatch", "first-pass", "second-pass", "skipped"]
 StatusState = Literal["pending", "success", "error"]
@@ -616,6 +651,76 @@ class GateVerdict:
     failed: bool = False
 
 
+@dataclass(frozen=True)
+class Exclusion:
+    """A product repository kept out of auto-release on purpose.
+
+    Attributes:
+        repository: The repository as owner/name.
+        reason: Why it is kept out, shown in the enrollment report.
+    """
+
+    repository: str
+    reason: str
+
+
+def _document(path: Path) -> dict[str, object]:
+    """Read the config file as a JSON object.
+
+    Args:
+        path: The JSON config file.
+
+    Returns:
+        The decoded object.
+
+    Raises:
+        ConfigError: When the file cannot be read or is not an object.
+    """
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        message = f"Cannot read {path}: {error}"
+        raise ConfigError(message) from error
+    if not isinstance(document, dict):
+        message = f"{path} must hold a JSON object."
+        raise ConfigError(message)
+    return cast("dict[str, object]", document)
+
+
+def _exclusions(document: object, path: Path) -> list[Exclusion]:
+    """Validate the `excluded` list of a decoded config.
+
+    Args:
+        document: The decoded config.
+        path: The config file, for error messages.
+
+    Returns:
+        The exclusions in file order; an absent list is empty.
+
+    Raises:
+        ConfigError: When an entry lacks a repository or a reason, or is listed twice.
+    """
+    entries = document.get("excluded", []) if isinstance(document, dict) else []
+    if not isinstance(entries, list):
+        message = f"{path}: excluded must be a list."
+        raise ConfigError(message)
+    exclusions: list[Exclusion] = []
+    for entry in cast("list[object]", entries):
+        fields = cast("dict[str, object]", entry) if isinstance(entry, dict) else {}
+        repository, reason = fields.get("repository"), fields.get("reason")
+        if not isinstance(repository, str) or not REPOSITORY_PATTERN.fullmatch(repository):
+            message = f"{path}: every excluded entry needs an owner/name repository."
+            raise ConfigError(message)
+        if not isinstance(reason, str) or not reason.strip():
+            message = f"{path}: excluded {repository} needs a reason."
+            raise ConfigError(message)
+        if any(exclusion.repository == repository for exclusion in exclusions):
+            message = f"{path}: excluded lists {repository} twice."
+            raise ConfigError(message)
+        exclusions.append(Exclusion(repository, reason.strip()))
+    return exclusions
+
+
 def load_targets(path: Path) -> list[Target]:
     """Read and validate the repository config.
 
@@ -647,6 +752,24 @@ def load_targets(path: Path) -> list[Target]:
         seen.add(target["repository"])
         targets.append(target)
     return targets
+
+
+def load_exclusions(path: Path) -> list[Exclusion]:
+    """Read the `excluded` list of the config.
+
+    Only the enroll stage reads it. An exclusion hides a repository from the report and
+    changes nothing about how the other stages treat a configured one.
+
+    Args:
+        path: The JSON config file.
+
+    Returns:
+        The exclusions in file order; an absent list is empty.
+
+    Raises:
+        ConfigError: When the file cannot be read or an entry is malformed.
+    """
+    return _exclusions(_document(path), path)
 
 
 def _workspace(fields: dict[str, object], key: str, repository: str, path: Path) -> str | None:
@@ -2473,6 +2596,417 @@ def gate(api: GitHub, repository: str, event: str, run_id: int) -> GateVerdict:
     return gate_decision(event, run_id, created, runs)
 
 
+@dataclass(frozen=True)
+class Enrollment:
+    """How one product repository stands against the enrollment rule.
+
+    Attributes:
+        repository: The repository as owner/name.
+        status: Where it stands.
+        detail: One sentence on why.
+    """
+
+    repository: str
+    status: EnrollmentStatus
+    detail: str
+
+
+@dataclass(frozen=True)
+class Discovery:
+    """What the enroll stage found.
+
+    Attributes:
+        discovered: Product repositories with both Environments and a staging branch.
+        enrollments: One line per product repository, configured or found.
+    """
+
+    discovered: list[str]
+    enrollments: list[Enrollment]
+
+
+def _absent(api: GitHub, path: str) -> bool:
+    """Tell whether an API path answers 404.
+
+    Args:
+        api: The GitHub client.
+        path: The path after the API root.
+
+    Returns:
+        True on a 404, False when the path answers.
+
+    Raises:
+        ApiError: On any other failure.
+    """
+    try:
+        api.get(path)
+    except ApiError as error:
+        if error.status == HTTP_NOT_FOUND:
+            return True
+        raise
+    return False
+
+
+def public_repositories(api: GitHub, owner: str) -> list[str]:
+    """List the owner's public, unarchived repositories that are not forks.
+
+    Args:
+        api: The GitHub client.
+        owner: The organization.
+
+    Returns:
+        The repositories as owner/name, in name order.
+
+    Raises:
+        ApiError: When a page cannot be read.
+    """
+    names: list[str] = []
+    page = 1
+    while True:
+        batch = _as_list(
+            api.get(f"orgs/{owner}/repos?type=public&per_page=100&page={page}"), "repositories"
+        )
+        names.extend(
+            str(repo.get("full_name"))
+            for repo in batch
+            if not repo.get("archived") and not repo.get("fork") and not repo.get("private")
+        )
+        if len(batch) < PAGE_SIZE:
+            return sorted(names)
+        page += 1
+
+
+def environment_names(api: GitHub, repository: str) -> frozenset[str]:
+    """Read a repository's GitHub Environments.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+
+    Returns:
+        The Environment names; none when the repository has none.
+
+    Raises:
+        ApiError: When the list cannot be read for a reason other than 404.
+    """
+    try:
+        body = _as_dict(api.get(f"repos/{repository}/environments?per_page=100"), "environments")
+    except ApiError as error:
+        if error.status == HTTP_NOT_FOUND:
+            return frozenset()
+        raise
+    return frozenset(
+        str(environment.get("name"))
+        for environment in _as_list(body.get("environments", []), "environments")
+    )
+
+
+def workspace_planned(api: GitHub, repository: str, branch: str, workspace: str) -> bool:
+    """Tell whether the plane planned a workspace on one of a branch's recent commits.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        branch: The branch whose newest commits are read, newest first.
+        workspace: The workspace name.
+
+    Returns:
+        True at the first commit with the plane's `webbpulse-terraform/<workspace>` check.
+
+    Raises:
+        ApiError: When the commit list or a check run list cannot be read.
+    """
+    commits = _as_list(
+        api.get(f"repos/{repository}/commits?sha={branch}&per_page={WORKSPACE_LOOKBACK}"),
+        "commits",
+    )
+    name = f"{PLANE_CHECK}/{workspace}"
+    return any(
+        newest_run(api, repository, str(commit.get("sha")), name, PLANE_APP) is not None
+        for commit in commits
+    )
+
+
+def workspace_problem(api: GitHub, target: Target) -> str | None:
+    """Check a live target's workspace names against what the plane has planned.
+
+    The production plan gate passes when the named workspace did not plan on the head,
+    so a misspelled name would wave every release through. A name is trusted once the
+    plane has posted a check under it on one of the branch's newest commits.
+
+    Args:
+        api: The GitHub client.
+        target: The configured repository.
+
+    Returns:
+        A sentence naming each unseen workspace, or None when every name was seen.
+
+    Raises:
+        ApiError: When the commits or checks cannot be read.
+    """
+    repository = target["repository"]
+    unseen: list[str] = []
+    for workspace, branch in (
+        (target["production_workspace"], "main"),
+        (target["staging_workspace"], "staging"),
+    ):
+        if workspace is None:
+            unseen.append(f"No workspace is named for `{branch}`.")
+        elif not workspace_planned(api, repository, branch, workspace):
+            unseen.append(
+                f"`{workspace}` has not planned on the last {WORKSPACE_LOOKBACK} `{branch}`"
+                " commits; check the name against the plane."
+            )
+    return " ".join(unseen) if unseen else None
+
+
+def has_promote_caller(api: GitHub, repository: str) -> bool:
+    """Tell whether a workflow on main calls the shared promote workflow.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+
+    Returns:
+        True when any workflow file has a `uses:` of promote.yml at v3.
+
+    Raises:
+        ApiError: When the workflows cannot be read for a reason other than 404.
+    """
+    root = f"repos/{repository}/contents/{WORKFLOWS_PATH}"
+    try:
+        listing = _as_list(api.get(f"{root}?ref=main"), "workflows")
+    except ApiError as error:
+        if error.status == HTTP_NOT_FOUND:
+            return False
+        raise
+    names = [str(entry.get("name")) for entry in listing]
+    workflows = [name for name in names if name.endswith((".yml", ".yaml"))]
+    for name in sorted(workflows, key=lambda name: (not name.startswith("promote"), name)):
+        path = f"{root}/{urllib.parse.quote(name)}?ref=main"
+        content = _as_dict(api.get(path), "workflow").get("content")
+        text = base64.b64decode(str(content or "")).decode("utf-8", errors="replace")
+        if PROMOTE_CALLER.search(text):
+            return True
+    return False
+
+
+def _configured_status(
+    api: GitHub, target: Target, *, eligible: bool, missing: str
+) -> Enrollment:
+    """Judge one configured repository.
+
+    Args:
+        api: The GitHub client.
+        target: The configured repository.
+        eligible: True when it has both Environments and a staging branch.
+        missing: What it lacks when it is not eligible.
+
+    Returns:
+        Its enrollment line.
+    """
+    repository = target["repository"]
+    if not eligible:
+        return Enrollment(
+            repository,
+            "missing-environments",
+            f"Configured, but {missing}; it still has a repos.json entry.",
+        )
+    if target["auto_merge"] != "live":
+        return Enrollment(
+            repository, "not-live", f"Configured with auto_merge {target['auto_merge']}."
+        )
+    problem = workspace_problem(api, target)
+    calls = has_promote_caller(api, repository)
+    if problem:
+        detail = problem if calls else f"{problem} {NO_CALLER}"
+        return Enrollment(repository, "unknown-workspace", detail)
+    if not calls:
+        return Enrollment(repository, "no-promote-caller", NO_CALLER)
+    return Enrollment(repository, "live", "Configured, live and calling promote.yml.")
+
+
+def _missing(environments: frozenset[str], *, has_branch: bool) -> str:
+    """Name what keeps a repository from the enrollment rule.
+
+    Args:
+        environments: Its Environment names.
+        has_branch: True when it has a staging branch.
+
+    Returns:
+        A clause such as `it has no production Environment`, or empty when nothing.
+    """
+    lacking = sorted(PRODUCT_ENVIRONMENTS - environments)
+    parts = [f"it has no {name} Environment" for name in lacking]
+    if not has_branch:
+        parts.append("it has no staging branch")
+    return " and ".join(parts)
+
+
+def _judge_product(
+    api: GitHub, repository: str, target: Target | None, reason: str | None
+) -> tuple[bool, Enrollment | None]:
+    """Judge one repository against the enrollment rule.
+
+    Args:
+        api: The GitHub client; read calls only.
+        repository: The repository as owner/name.
+        target: Its repos.json entry, or None.
+        reason: Why it is excluded, or None.
+
+    Returns:
+        Whether it has both Environments and a staging branch, and its report line, or
+        None for a repository that is neither a product nor configured.
+
+    Raises:
+        ApiError: When a read fails.
+    """
+    environments = environment_names(api, repository)
+    has_environments = PRODUCT_ENVIRONMENTS.issubset(environments)
+    if not has_environments and target is None:
+        return False, None
+    has_branch = not _absent(api, f"repos/{repository}/branches/staging")
+    eligible = has_environments and has_branch
+    if reason is not None:
+        return eligible, Enrollment(repository, "excluded", reason)
+    if target is not None:
+        missing = _missing(environments, has_branch=has_branch)
+        return eligible, _configured_status(api, target, eligible=eligible, missing=missing)
+    if eligible:
+        return True, Enrollment(
+            repository,
+            "not-enrolled",
+            "Has staging and production but no repos.json entry; add it with its"
+            " team, tracking issue and workspaces, or exclude it with a reason.",
+        )
+    return False, Enrollment(
+        repository,
+        "no-staging-branch",
+        "Has staging and production Environments but no staging branch;"
+        " exclude it with a reason or give it a staging branch.",
+    )
+
+
+def discover(
+    api: GitHub, owner: str, targets: list[Target], exclusions: list[Exclusion]
+) -> Discovery:
+    """Find the product repositories the enrollment rule covers and judge each one.
+
+    A product is a public repository with both a staging and a production Environment,
+    which WebbPulse-Platform vends, and a staging branch to release from. Every one
+    belongs in auto-release unless excluded with a reason.
+
+    Args:
+        api: The GitHub client; read calls only.
+        owner: The organization.
+        targets: The repos.json entries.
+        exclusions: The repositories kept out on purpose.
+
+    Returns:
+        The discovered repositories and one line for every product or configured
+        repository. A failed read gives that repository a `discovery-failed` line and the
+        rest are still judged, except that a rate limit refusal stops the reads.
+    """
+    excluded = {exclusion.repository: exclusion.reason for exclusion in exclusions}
+    configured = {target["repository"]: target for target in targets}
+    discovered: list[str] = []
+    lines: list[Enrollment] = []
+    try:
+        candidates = sorted(set(public_repositories(api, owner)) | set(configured))
+    except ApiError as error:
+        return Discovery([], [Enrollment(f"{owner}/*", "discovery-failed", f"{error}.")])
+    for repository in candidates:
+        try:
+            eligible, line = _judge_product(
+                api, repository, configured.get(repository), excluded.get(repository)
+            )
+        except ApiError as error:
+            lines.append(Enrollment(repository, "discovery-failed", f"{error}."))
+            if error.rate_limited:
+                break
+            continue
+        if eligible:
+            discovered.append(repository)
+        if line is not None:
+            lines.append(line)
+    return Discovery(discovered, lines)
+
+
+def enrollment_report(enrollments: list[Enrollment], run_url: str) -> str:
+    """Render the enrollment report as Markdown.
+
+    Args:
+        enrollments: The report lines.
+        run_url: This run's URL, or empty outside Actions.
+
+    Returns:
+        A heading, a count of the lines that need attention and a table.
+    """
+    attention = [line for line in enrollments if line.status in ATTENTION]
+    lines = [
+        ENROLLMENT_HEADING,
+        "",
+        (
+            f"{len(attention)} product repositories need attention."
+            if attention
+            else "Every product repository is enrolled or excluded with a reason."
+        ),
+        "",
+        "| Repository | Status | Detail |",
+        "| --- | --- | --- |",
+    ]
+    lines.extend(
+        f"| {line.repository} | {line.status} | {line.detail.replace('|', '/')} |"
+        for line in sorted(
+            enrollments, key=lambda line: (line.status not in ATTENTION, line.repository)
+        )
+    )
+    if run_url:
+        lines.extend(["", f"Judged by [this run]({run_url})."])
+    return "\n".join(lines) + "\n"
+
+
+def _annotation(line: Enrollment) -> str:
+    """Render one report line as a workflow annotation.
+
+    Args:
+        line: The report line.
+
+    Returns:
+        A `::warning::` line for one needing attention, else a `::notice::` line.
+    """
+    level = "warning" if line.status in ATTENTION else "notice"
+    return f"::{level}::{line.repository} {line.status}: {line.detail}\n"
+
+
+def _enroll(args: argparse.Namespace, api: GitHub | None) -> int:
+    """Report every product that is not in auto-release.
+
+    The report never fails the run: a product left out is a warning until the check has
+    proved itself.
+
+    Args:
+        args: The parsed arguments.
+        api: The GitHub client; None builds one from GH_TOKEN.
+
+    Returns:
+        0, or 1 when the config is malformed.
+    """
+    try:
+        targets = load_targets(args.config)
+        exclusions = load_exclusions(args.config)
+    except ConfigError as error:
+        sys.stdout.write(f"::error::{error}\n")
+        return 1
+    client = api or RestClient(os.environ.get("GH_TOKEN", ""))
+    found = discover(client, args.owner, targets, exclusions)
+    for line in found.enrollments:
+        sys.stdout.write(_annotation(line))
+    report = enrollment_report(found.enrollments, _run_url())
+    _append(os.environ.get("GITHUB_STEP_SUMMARY"), report)
+    sys.stdout.write(report)
+    return 0
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse the command line.
 
@@ -2489,7 +3023,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         )
     )
     parser.add_argument(
-        "--stage", choices=["gate", "prepare", "plan", "merge", "promote"], default="plan"
+        "--stage", choices=["gate", "enroll", "prepare", "plan", "merge", "promote"], default="plan"
     )
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("repos.json"))
     parser.add_argument("--only", default="", help="Comma separated repositories; empty is all.")
@@ -2505,6 +3039,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument("--run-id", type=int, default=0, help="This run's id, for the gate.")
     parser.add_argument("--mode", choices=["dry-run", "live"], default="dry-run")
+    parser.add_argument("--owner", default=DEFAULT_OWNER, help="The organization enroll reads.")
     parser.add_argument(
         "--report-repository",
         default="",
@@ -3070,6 +3605,8 @@ def run(
     stage = cast("Stage", args.stage)
     if stage == "gate":
         return _gate(args, api)
+    if stage == "enroll":
+        return _enroll(args, api)
     if stage == "prepare":
         return _prepare(args)
     if stage == "merge":
