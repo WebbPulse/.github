@@ -18,7 +18,9 @@ from __future__ import annotations
 import json
 import posixpath
 import re
+import time
 import tomllib
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
@@ -31,6 +33,9 @@ PYTHON_PRESET_URL = (
     "https://raw.githubusercontent.com/WebbPulse/webbpulse-python/v{version}/"
     f"{PRESET_SOURCE_DIRECTORY}/{{name}}"
 )
+FETCH_ATTEMPTS = 3
+FETCH_BACKOFF_SECONDS = 2.0
+RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 VENDOR_DIRECTORY = ".webbpulse"
 RUFF_PRESET = "ruff.toml"
 PYRIGHT_PRESET = "pyrightconfig.json"
@@ -115,8 +120,8 @@ class Tree:
         return (self.root / path).read_text(encoding="utf-8", errors="replace")
 
 
-def fetch_url(url: str) -> bytes:
-    """Download a public file.
+def open_url(url: str) -> bytes:
+    """Download a URL once.
 
     Args:
         url: An https URL.
@@ -124,16 +129,67 @@ def fetch_url(url: str) -> bytes:
     Returns:
         The response body.
 
+    """
+    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310
+        body: bytes = response.read()
+    return body
+
+
+def is_retryable(error: OSError) -> bool:
+    """Tell whether a failed download is worth another attempt.
+
+    Args:
+        error: The failure.
+
+    Returns:
+        True for a 429 or 5xx response and for a network failure, False for any other
+        HTTP status.
+
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in RETRYABLE_STATUSES
+    return True
+
+
+def fetch_url(
+    url: str,
+    *,
+    attempts: int = FETCH_ATTEMPTS,
+    opener: Callable[[str], bytes] = open_url,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """Download a public file, retrying transient failures with backoff.
+
+    Args:
+        url: An https URL.
+        attempts: How many times to try before giving up.
+        opener: Downloads the URL once.
+        sleep: Waits between attempts.
+
+    Returns:
+        The response body.
+
     Raises:
-        ValueError: When the URL is not https.
+        ValueError: When the URL is not https or attempts is below 1.
+        OSError: When the download fails with a status that is not retried, or every
+            attempt fails.
 
     """
     if not url.startswith("https://"):
         message = f"refusing to fetch a non-https URL: {url}"
         raise ValueError(message)
-    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310
-        body: bytes = response.read()
-    return body
+    for attempt in range(1, attempts + 1):
+        try:
+            return opener(url)
+        except OSError as error:
+            if not is_retryable(error):
+                raise
+            if attempt == attempts:
+                message = f"gave up after {attempts} attempts: {error}"
+                raise OSError(message) from error
+            sleep(FETCH_BACKOFF_SECONDS * 2 ** (attempt - 1))
+    message = f"attempts must be at least 1, got {attempts}"
+    raise ValueError(message)
 
 
 def line_of(text: str, pattern: str) -> int:
