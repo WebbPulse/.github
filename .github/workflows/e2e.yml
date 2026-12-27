@@ -2689,7 +2689,7 @@ jobs:
             const yieldedTo = process.env.YIELDED_TO || "";
             const supersededBy = yieldedTo === "" ? process.env.SUPERSEDED_BY || "" : "";
             const superseded = supersededBy !== "" && suiteConclusion !== "cancelled";
-            const supersededConclusion = suiteOutcome === "failure" ? "failure" : "neutral";
+            const supersededConclusion = suiteOutcome === "success" ? "neutral" : "failure";
             const conclusion = yieldedTo !== "" ? "cancelled" : superseded ? supersededConclusion : suiteConclusion;
 
             const lines = [];
@@ -2711,7 +2711,7 @@ jobs:
             }
 
             if (superseded && supersededConclusion === "failure") {
-              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The suite ran and failed, so the check reports failure; the newer commit's run publishes its own result.`);
+              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The suite did not pass (${suiteOutcome}), so the check reports failure; only a full pass on a replaced environment is neutral. The newer commit's run publishes its own result.`);
               lines.push("");
             } else if (superseded) {
               lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The environment no longer held this commit, so the suite's own result (${suiteConclusion}) is reported as neutral, neither a pass nor a failure. The newer commit's run publishes the real result.`);

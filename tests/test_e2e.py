@@ -2246,13 +2246,13 @@ def test_a_superseded_run_whose_suite_failed_publishes_failure(tmp_path: Path) -
     output = check["output"]
     assert isinstance(output, dict)
     assert output["title"] == f"e2e (staging): superseded by {NEWER_SHA[:7]} (full)"
-    assert "The suite ran and failed, so the check reports failure" in output["summary"]
+    assert "The suite did not pass (failure), so the check reports failure" in output["summary"]
 
 
-def test_a_superseded_run_whose_setup_failed_stays_neutral(tmp_path: Path) -> None:
-    """A run that never reached the suite on a replaced environment found nothing about the commit."""
+def test_a_superseded_run_that_never_finished_its_suite_publishes_failure(tmp_path: Path) -> None:
+    """An unfinished suite never counts as passing, so a setup failure on a replaced environment is a failure."""
     check = publish_check(tmp_path, JOB_STATUS="failure", SUITE_OUTCOME="skipped", SUPERSEDED_BY=NEWER_SHA)
-    assert check["conclusion"] == "neutral"
+    assert check["conclusion"] == "failure"
 
 
 def test_a_cancelled_superseded_run_stays_cancelled(tmp_path: Path) -> None:

@@ -2758,9 +2758,9 @@ runs that are still queued or concluded `skipped`. When the compare API reports 
 `ahead`, a descendant on the branch, the environment has moved on: the check run is published
 as **neutral**, titled `superseded by <sha>`, and the summary names the deploy and the suite's
 result. A superseded run never reports a pass, the ZAP baseline is skipped, and the newer
-commit's own run publishes the real result. A superseded run whose suite ran and failed
-publishes **failure**, since 3.150.0 (PLAT-868): the failure may be real, and a neutral would
-hide it. A deploy of an older commit, such as a re-run, never supersedes a newer one, so
+commit's own run publishes the real result. Since 3.150.0 (PLAT-868), only a superseded run
+whose suite fully passed is neutral; one whose suite failed, or that never finished it,
+publishes **failure**, because neutral counts as passing and an unfinished run never does. A deploy of an older commit, such as a re-run, never supersedes a newer one, so
 the branch head always gets a real result. A cancelled suite stays `cancelled`. An API error
 leaves a warning and keeps the suite's result. This replaces a per-environment
 `cancel-in-progress` group, which would cancel the older suite only once the newer commit's
