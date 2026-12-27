@@ -14,6 +14,15 @@ pass never supersedes or repeats the first. A due release is written as a JSON m
 request body that lists the promoted commit, the pull requests and tickets it carries and
 the commits left behind.
 
+Three guards keep a deliberately pulled change out of a release. A candidate that carries
+a commit a newer unreleased commit reverts is left behind, while the revert itself stays
+eligible; a revert is read from `This reverts commit <sha>`, GitHub's `Revert "<subject>"`
+title, or a `reverts #N` reference to the reverted pull request. A commit whose release pull
+request was closed without merging is never cut again, on the same night or a later one.
+Once a newer commit's `e2e (staging)` reached success or failure, an older commit counts
+only if its own run finished before that, so re-running a superseded commit's e2e cannot
+turn it into the candidate.
+
 A repository the planner cannot release, because no unreleased commit is known good or it
 could not be judged, is listed in one open issue in the repository named by
 `--report-repository`, which auto-release.yml sets to WebbPulse/.github. A live run opens
@@ -81,7 +90,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
@@ -129,6 +138,14 @@ ISSUE_PATTERN = re.compile(r"^([A-Z][A-Z0-9]*)-[1-9][0-9]*$")
 WORKSPACE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 TICKET_PATTERN = re.compile(r"\b([A-Z][A-Z0-9]+-[1-9][0-9]*)\b")
 PULL_PATTERN = re.compile(r"\(#([1-9][0-9]*)\)\s*$")
+REVERT_SHA_PATTERN = re.compile(
+    r"\breverts?\s+(?:commit\s+)?`?([0-9a-fA-F]{7,40})\b", re.IGNORECASE
+)
+REVERT_PULL_PATTERN = re.compile(
+    r"\breverts?\s+(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#([1-9][0-9]*)\b", re.IGNORECASE
+)
+REVERT_SUBJECT_PATTERN = re.compile(r'^Revert "(.+)"(?:\s*\(#[1-9][0-9]*\))?\s*$')
+TERMINAL_E2E: frozenset[str] = frozenset({"success", "failure"})
 DESTROY_PATTERN = re.compile(r"\b([0-9]+) to destroy\b")
 NO_CHANGES_PATTERN = re.compile(r"\bTerraform plan: no changes\.")
 RESOURCE_REMOVAL_PATTERN = re.compile(
@@ -558,11 +575,16 @@ class CommitVerdict:
         sha: The commit.
         subject: The first line of its message.
         reasons: Why it is not good; empty when it is.
+        e2e_finished: When its newest `e2e (staging)` run finished in success or failure;
+            None while that run is missing, running or ended any other way.
+        e2e_passed: Whether that run concluded success.
     """
 
     sha: str
     subject: str
     reasons: tuple[str, ...]
+    e2e_finished: datetime | None = None
+    e2e_passed: bool = False
 
     @property
     def good(self) -> bool:
@@ -1143,6 +1165,45 @@ def all_checks_state(api: GitHub, repository: str, sha: str) -> str:
     return "missing"
 
 
+def terminal_finish(run: dict[str, object] | None) -> datetime | None:
+    """Read when a check run reached a terminal success or failure.
+
+    Args:
+        run: The run, or None.
+
+    Returns:
+        The aware completion time of a run that concluded success or failure, or None for
+        a missing, running, cancelled or skipped run, or one without a readable time.
+    """
+    if run is None or run.get("status") != "completed":
+        return None
+    if run.get("conclusion") not in TERMINAL_E2E:
+        return None
+    value = run.get("completed_at")
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _superseded(verdict: CommitVerdict, horizon: CommitVerdict) -> bool:
+    """Decide whether a newer commit's terminal e2e supersedes an older commit's.
+
+    Args:
+        verdict: The older commit.
+        horizon: The newer commit whose run reached a terminal result first.
+
+    Returns:
+        True when the newer result exists and the older run did not finish before it.
+    """
+    if horizon.e2e_finished is None:
+        return False
+    return verdict.e2e_finished is None or verdict.e2e_finished >= horizon.e2e_finished
+
+
 def judge_commit(
     api: GitHub, target: Target, sha: str, subject: str, applies: ApplyLookup
 ) -> CommitVerdict:
@@ -1163,7 +1224,9 @@ def judge_commit(
     checks_passed = all_checks_state(api, repository, sha)
     if checks_passed != "success":
         reasons.append(f"`{ALL_CHECKS}` is {checks_passed}")
-    e2e = check_state(api, repository, sha, E2E_CHECK)
+    run = newest_run(api, repository, sha, E2E_CHECK, CHECK_APP)
+    e2e = run_state(run)
+    finished = terminal_finish(run)
     if e2e != "success":
         reasons.append(f"`{E2E_CHECK}` is {e2e}")
     workspace = target["staging_workspace"]
@@ -1171,7 +1234,7 @@ def judge_commit(
         problem = applies.staging_apply_problem(repository, workspace, sha)
         if problem is not None:
             reasons.append(problem)
-    return CommitVerdict(sha, subject, tuple(reasons))
+    return CommitVerdict(sha, subject, tuple(reasons), finished, e2e_passed=e2e == "success")
 
 
 def _release_pulls(api: GitHub, repository: str) -> list[dict[str, object]]:
@@ -1237,6 +1300,104 @@ def released_today(
         if same_repository and merged and str(_nested(pull, "head", "ref")).startswith(prefix):
             return _int(pull.get("number"))
     return None
+
+
+def rejected_releases(api: GitHub, repository: str) -> dict[str, int]:
+    """Find the release commits whose release pull request was closed without merging.
+
+    Closing a release pull request rejects the commit it pins, so no later pass or night
+    cuts that commit again. A release superseded by a newer one is closed the same way;
+    rejecting it is harmless, since only commits newer than it are released after it.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+
+    Returns:
+        Each rejected commit mapped to the number of the pull request that pinned it.
+    """
+    closed = _as_list(
+        api.get(
+            f"repos/{repository}/pulls?state=closed&base={PRODUCTION_BRANCH}"
+            "&sort=updated&direction=desc&per_page=30"
+        ),
+        "pulls",
+    )
+    rejected: dict[str, int] = {}
+    for pull in closed:
+        ref = _nested(pull, "head", "ref")
+        head = _nested(pull, "head", "sha")
+        if (
+            _nested(pull, "head", "repo", "full_name") == repository
+            and isinstance(ref, str)
+            and ref.startswith("release/")
+            and isinstance(head, str)
+            and pull.get("merged_at") is None
+        ):
+            rejected.setdefault(head, _int(pull.get("number")))
+    return rejected
+
+
+def _message(commit: dict[str, object]) -> str:
+    """Read a listed commit's whole message.
+
+    Args:
+        commit: A commit as the commits or compare API lists it.
+
+    Returns:
+        The message, empty when absent.
+    """
+    message = _nested(commit, "commit", "message")
+    return message if isinstance(message, str) else ""
+
+
+def _reverts(revert: dict[str, object], older: dict[str, object]) -> bool:
+    """Decide whether one commit's message says it reverts another.
+
+    Args:
+        revert: The newer commit.
+        older: The older commit it may revert.
+
+    Returns:
+        True when the message names the older commit's sha, its pull request, or quotes
+        its subject in GitHub's `Revert "<subject>"` title.
+    """
+    message = _message(revert)
+    sha = str(older.get("sha")).lower()
+    if any(sha.startswith(found.lower()) for found in REVERT_SHA_PATTERN.findall(message)):
+        return True
+    pulled = PULL_PATTERN.search(_subject(older))
+    if pulled and pulled.group(1) in REVERT_PULL_PATTERN.findall(message):
+        return True
+    quoted = REVERT_SUBJECT_PATTERN.match(_subject(revert))
+    return quoted is not None and quoted.group(1) == _subject(older)
+
+
+def revert_skips(commits: list[dict[str, object]]) -> dict[str, str]:
+    """Find the commits that carry a change a newer listed commit reverts.
+
+    Every commit from the reverted one up to, but not including, its revert carries the
+    change without the revert, so none of them may be released. The revert and the
+    commits newer than it are unaffected, and so is a reverted commit that is not listed.
+
+    Args:
+        commits: Staging commits, newest first.
+
+    Returns:
+        Each commit to leave behind mapped to the reason.
+    """
+    skips: dict[str, str] = {}
+    for index, revert in enumerate(commits):
+        for offset, older in enumerate(commits[index + 1 :], start=index + 1):
+            if not _reverts(revert, older):
+                continue
+            reason = (
+                f"it carries `{str(older.get('sha'))[:7]}`, which newer "
+                f"`{str(revert.get('sha'))[:7]}` reverts"
+            )
+            for between in commits[index + 1 : offset + 1]:
+                skips.setdefault(str(between.get("sha")), reason)
+    return skips
 
 
 def pull_numbers(subjects: list[str]) -> list[int]:
@@ -1333,6 +1494,56 @@ def _subject_of(number: int, subjects: list[str]) -> str:
     return ""
 
 
+def find_known_good(
+    api: GitHub,
+    target: Target,
+    candidates: list[dict[str, object]],
+    applies: ApplyLookup,
+    rejected: dict[str, int],
+) -> tuple[CommitVerdict | None, list[CommitVerdict]]:
+    """Walk the unreleased staging commits newest first to the newest known good one.
+
+    A commit is held back when it carries a change a newer candidate reverts, when its
+    release pull request was closed without merging, or when its green e2e finished after
+    a newer commit's e2e reached success or failure.
+
+    Args:
+        api: The GitHub client.
+        target: The repository.
+        candidates: The unreleased staging commits, newest first.
+        applies: Where the staging apply is read.
+        rejected: Release commits mapped to the pull request closed without merging.
+
+    Returns:
+        The newest known good commit, or None, and the commits newer than it, newest first.
+    """
+    reverted = revert_skips(candidates)
+    left_behind: list[CommitVerdict] = []
+    horizon: CommitVerdict | None = None
+    for candidate in candidates:
+        sha = str(candidate.get("sha"))
+        verdict = judge_commit(api, target, sha, _subject(candidate), applies)
+        held = [reverted[sha]] if sha in reverted else []
+        if verdict.e2e_passed and horizon is not None and _superseded(verdict, horizon):
+            held.append(
+                f"`{E2E_CHECK}` finished after newer `{horizon.sha[:7]}`'s terminal result, "
+                "which supersedes it"
+            )
+        if sha in rejected:
+            held.append(f"its release pull request #{rejected[sha]} was closed without merging")
+        if held:
+            verdict = replace(verdict, reasons=verdict.reasons + tuple(held))
+        if verdict.good:
+            return verdict, left_behind
+        left_behind.append(verdict)
+        finished = verdict.e2e_finished
+        if finished is not None and (
+            horizon is None or horizon.e2e_finished is None or finished < horizon.e2e_finished
+        ):
+            horizon = verdict
+    return None, left_behind
+
+
 def plan_repository(
     api: GitHub,
     target: Target,
@@ -1399,14 +1610,9 @@ def plan_repository(
     candidates = [
         candidate for candidate in listed if not complete or str(candidate.get("sha")) in known
     ]
-    left_behind: list[CommitVerdict] = []
-    chosen: CommitVerdict | None = None
-    for candidate in candidates:
-        verdict = judge_commit(api, target, str(candidate.get("sha")), _subject(candidate), applies)
-        if verdict.good:
-            chosen = verdict
-            break
-        left_behind.append(verdict)
+    chosen, left_behind = find_known_good(
+        api, target, candidates, applies, rejected_releases(api, repository)
+    )
     if chosen is None:
         return Decision(
             repository,
