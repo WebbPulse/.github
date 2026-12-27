@@ -271,6 +271,8 @@ def test_ci_enforces_the_gate_and_tests_the_rule() -> None:
     assert verify in script
     assert "--namespace terraform.state_secrets" in script
     assert '"$FIXTURES/passes/main.tf"' in script
+    assert '"$FIXTURES/watchlamp-112/before/main.tf"' in script
+    assert '"$FIXTURES/watchlamp-112/after/main.tf"' in script
 
 
 def test_the_readme_documents_the_gate() -> None:
