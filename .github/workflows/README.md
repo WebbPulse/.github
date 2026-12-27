@@ -2429,9 +2429,24 @@ cancel each other.
 With `newest-commit-only` the run-level group stays per commit, and the suite job adds its own
 group, one per caller workflow and environment, with `cancel-in-progress: false`. A running
 suite is never cancelled; GitHub keeps one suite job pending behind it, and a newer pending job
-replaces the older one, so a burst of staging merges runs the suite at most twice. A replaced
-pending job never starts, so it publishes nothing. Production and dispatched runs keep a group
-per run.
+replaces the older one, so a burst of staging merges runs the suite at most twice. Production
+and dispatched runs keep a group per run.
+
+**The check is open from the gate on.** Since 3.150.0 (PLAT-872), the gate creates
+`e2e (<environment>)` as `in_progress`, linked to the run, as soon as it accepts the run, and
+every later step updates that same check run. A run waiting for the suite slot says so and
+links the run that holds it. A `finalize` job, which needs only `checks: write`, completes the
+check on every path: a cancel, a timeout, a setup failure or a replaced pending job ends it
+`cancelled` or `failure`, never a pass and never left open.
+
+**The slot holder yields to a newer commit.** With `newest-commit-only`, the suite polls every
+two minutes for a newer commit on the branch whose check is waiting for the slot. When it finds
+one, it stops its own suite, publishes `cancelled` titled `yielded the suite slot to <sha>`, and
+the waiter starts. The bound is alternation: a run that received the slot from a run that
+yielded never yields itself, so at least every second slot holder finishes its suite, and the
+branch head gets a result within about two suite durations after merges stop. A run that
+cannot read the previous holder from the Checks API does not yield. No extra permission is
+involved: the yield is the holder stopping itself, never one run cancelling another.
 
 Two GitHub rules shape the caller. A `workflow_run` or `workflow_dispatch` workflow only exists
 once its file is on the default branch, so a caller merged to `staging` alone never fires; land
@@ -2741,10 +2756,11 @@ runs of every `deploy-workflows` name on the run's branch created since the veri
 committed. It compares the verified commit with each other commit those runs deploy, skipping
 runs that are still queued or concluded `skipped`. When the compare API reports one as
 `ahead`, a descendant on the branch, the environment has moved on: the check run is published
-as **neutral**, titled `superseded by <sha>`, whatever the suite's own result was, and the
-summary names the deploy and the suite's result. A superseded run therefore never reports a
-pass or a failure, the ZAP baseline is skipped, and the newer commit's own run publishes the
-real result. A deploy of an older commit, such as a re-run, never supersedes a newer one, so
+as **neutral**, titled `superseded by <sha>`, and the summary names the deploy and the suite's
+result. A superseded run never reports a pass, the ZAP baseline is skipped, and the newer
+commit's own run publishes the real result. Since 3.150.0 (PLAT-868), only a superseded run
+whose suite fully passed is neutral; one whose suite failed, or that never finished it,
+publishes **failure**, because neutral counts as passing and an unfinished run never does. A deploy of an older commit, such as a re-run, never supersedes a newer one, so
 the branch head always gets a real result. A cancelled suite stays `cancelled`. An API error
 leaves a warning and keeps the suite's result. This replaces a per-environment
 `cancel-in-progress` group, which would cancel the older suite only once the newer commit's

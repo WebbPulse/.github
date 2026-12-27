@@ -1561,9 +1561,10 @@ def test_zap_job_is_least_privilege_and_only_gates_when_asked() -> None:
     jobs = load_workflow()["jobs"]
     assert isinstance(jobs, dict)
     for name, other in jobs.items():
-        if name != "zap-baseline" and isinstance(other, dict):
+        if name not in ("zap-baseline", "finalize") and isinstance(other, dict):
             needs = other.get("needs", [])
             assert "zap-baseline" not in (needs if isinstance(needs, list) else [needs])
+    assert str(jobs["finalize"]["if"]).startswith("always()")
 
 
 def test_zap_reports_upload_with_short_retention() -> None:
@@ -2074,42 +2075,104 @@ def test_supersede_step_is_advisory_and_runs_right_before_publishing() -> None:
     assert "&& needs.e2e.outputs.superseded != 'true'" in condition
 
 
-PUBLISH_HARNESS = """\
+CHECKS_HARNESS = """\
 const fs = require("fs");
+const fixture = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 const created = [];
+const updated = [];
 const outputs = {};
-const github = { rest: { checks: { create: async (request) => { created.push(request); return { data: { id: 7 } }; } } } };
-const core = { setOutput: (key, value) => { outputs[key] = value; }, summary: { addRaw: () => ({ write: () => undefined }) } };
+const warnings = [];
+const fail = (what) => { throw new Error(`${what} failed`); };
+const github = {
+  rest: {
+    checks: {
+      create: async (request) => { created.push(request); return { data: { id: 7 } }; },
+      update: async (request) => { updated.push(request); return { data: { id: request.check_run_id } }; },
+      get: async () => ({ data: fixture.existing }),
+      listForRef: async ({ ref }) => {
+        if (fixture.failChecks) { fail("listForRef"); }
+        return { data: { check_runs: (fixture.checkRuns || {})[ref] || [] } };
+      },
+    },
+    repos: {
+      listCommits: async () => {
+        if (fixture.failCommits) { fail("listCommits"); }
+        return { data: (fixture.commits || []).map((sha) => ({ sha })) };
+      },
+    },
+  },
+};
+const core = {
+  setOutput: (key, value) => { outputs[key] = value; },
+  warning: (message) => { warnings.push(message); },
+  notice: () => undefined,
+  info: () => undefined,
+  summary: { addRaw: () => ({ write: () => undefined }) },
+};
 const context = { repo: { owner: "WebbPulse", repo: "Example" } };
 const body = fs.readFileSync(process.argv[2], "utf8");
 const run = new Function("require", "github", "core", "context", `return (async () => {\\n${body}\\n})();`);
 run(require, github, core, context).then(() => {
-  process.stdout.write(JSON.stringify({ created, outputs }));
+  process.stdout.write(JSON.stringify({ created, updated, outputs, warnings }));
 });
 """
 
 
-def publish_check(tmp_path: Path, **env: str) -> dict[str, object]:
-    """Run the publish step's script under node with a stubbed Checks API.
+def run_checks_script(
+    tmp_path: Path, script: str, env: dict[str, str], fixture: dict[str, object] | None = None
+) -> dict[str, list[dict[str, object]] | dict[str, str]]:
+    """Run a github-script body under node against a stubbed Checks and Commits API.
 
     Args:
         tmp_path: A scratch directory.
-        **env: Step environment variables.
+        script: The github-script body.
+        env: Step environment variables.
+        fixture: What the stubbed API serves: ``commits``, ``checkRuns`` by sha, ``existing``,
+            and ``failCommits`` or ``failChecks`` to make a call throw.
 
     Returns:
-        The single check run the script created.
+        The created and updated check requests, the step outputs and the warnings.
     """
     node = shutil.which("node")
-    assert node, "node is required to run the publish script"
-    script = tmp_path / "publish.js"
-    script.write_text(str(suite_step("Publish the check run")["with"]["script"]), encoding="utf-8")
+    assert node, "node is required to run the github-script steps"
+    script_path = tmp_path / "script.js"
+    script_path.write_text(script, encoding="utf-8")
     harness = tmp_path / "harness.js"
-    harness.write_text(PUBLISH_HARNESS, encoding="utf-8")
+    harness.write_text(CHECKS_HARNESS, encoding="utf-8")
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text(json.dumps(fixture or {}), encoding="utf-8")
     environment = {
         "PATH": str(Path(node).parent),
         "GITHUB_SERVER_URL": "https://github.com",
         "GITHUB_REPOSITORY": "WebbPulse/Example",
         "GITHUB_RUN_ID": "1",
+        **env,
+    }
+    process = subprocess.run(  # noqa: S603
+        [node, str(harness), str(script_path), str(fixture_path)],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert process.returncode == 0, process.stderr
+    result = json.loads(process.stdout)
+    assert isinstance(result, dict)
+    return result
+
+
+def publish_result(tmp_path: Path, **env: str) -> dict[str, list[dict[str, object]] | dict[str, str]]:
+    """Run the publish step's script with the default suite environment.
+
+    Args:
+        tmp_path: A scratch directory.
+        **env: Step environment variables that override the defaults.
+
+    Returns:
+        Everything the script sent to the stubbed API.
+    """
+    environment = {
         "JUNIT_PATH": str(tmp_path / "missing.xml"),
         "CHECK_NAME": "e2e (staging)",
         "TARGET_SHA": SHA,
@@ -2120,29 +2183,37 @@ def publish_check(tmp_path: Path, **env: str) -> dict[str, object]:
         "ZAP_HOLDS_CHECK": "false",
         "SUPERSEDED_BY": "",
         "SUPERSEDING_DEPLOY": "",
+        "YIELDED_TO": "",
+        "YIELDED_RUN": "",
+        "CHECK_RUN_ID": "",
         **env,
     }
-    process = subprocess.run(  # noqa: S603
-        [node, str(harness), str(script)],
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert process.returncode == 0, process.stderr
-    result = json.loads(process.stdout)
+    return run_checks_script(tmp_path, str(suite_step("Publish the check run")["with"]["script"]), environment)
+
+
+def publish_check(tmp_path: Path, **env: str) -> dict[str, object]:
+    """Run the publish step's script with no check opened by the gate.
+
+    Args:
+        tmp_path: A scratch directory.
+        **env: Step environment variables.
+
+    Returns:
+        The single check run the script created.
+    """
+    result = publish_result(tmp_path, **env)
     created = result["created"]
     assert isinstance(created, list)
+    assert result["updated"] == []
     assert len(created) == 1
     check = created[0]
     assert isinstance(check, dict)
     return check
 
 
-@pytest.mark.parametrize("job_status", ["failure", "success"])
-def test_a_superseded_run_publishes_neutral_never_a_pass_or_a_failure(tmp_path: Path, job_status: str) -> None:
-    """The older commit's check is neutral whatever its suite did, and names the newer commit."""
+def test_a_superseded_run_whose_suite_passed_publishes_neutral(tmp_path: Path) -> None:
+    """A pass on a replaced environment is neutral, never a pass, and names the newer commit."""
+    job_status = "success"
     check = publish_check(
         tmp_path,
         JOB_STATUS=job_status,
@@ -2159,6 +2230,29 @@ def test_a_superseded_run_publishes_neutral_never_a_pass_or_a_failure(tmp_path: 
     assert output["title"] == f"e2e (staging): superseded by {NEWER_SHA[:7]} (full)"
     assert f"Frontend Deploy run 72 deployed {NEWER_SHA}" in output["summary"]
     assert f"suite's own result ({job_status})" in output["summary"]
+
+
+def test_a_superseded_run_whose_suite_failed_publishes_failure(tmp_path: Path) -> None:
+    """PLAT-868: a suite that ran and failed is a failure even when a newer deploy replaced the commit."""
+    check = publish_check(
+        tmp_path,
+        JOB_STATUS="failure",
+        SUITE_OUTCOME="failure",
+        SUPERSEDED_BY=NEWER_SHA,
+        SUPERSEDING_DEPLOY="Frontend Deploy run 72",
+    )
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "failure"
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert output["title"] == f"e2e (staging): superseded by {NEWER_SHA[:7]} (full)"
+    assert "The suite did not pass (failure), so the check reports failure" in output["summary"]
+
+
+def test_a_superseded_run_that_never_finished_its_suite_publishes_failure(tmp_path: Path) -> None:
+    """An unfinished suite never counts as passing, so a setup failure on a replaced environment is a failure."""
+    check = publish_check(tmp_path, JOB_STATUS="failure", SUITE_OUTCOME="skipped", SUPERSEDED_BY=NEWER_SHA)
+    assert check["conclusion"] == "failure"
 
 
 def test_a_cancelled_superseded_run_stays_cancelled(tmp_path: Path) -> None:
@@ -2667,3 +2761,422 @@ def test_gate_key_id_resolves_after_the_role_and_before_the_suite() -> None:
     assert str(declared["GATE_KEY_PAIR_ID"]).startswith(
         "${{ needs.e2e.outputs.gate-key-pair-id != '' && needs.e2e.outputs.gate-key-pair-id ||"
     )
+
+
+WAITER_RUN = "https://github.com/WebbPulse/Example/actions/runs/9"
+HOLDER_RUN = "https://github.com/WebbPulse/Example/actions/runs/8"
+
+
+def gate_script(name: str) -> str:
+    """Return the github-script body of a gate step.
+
+    Args:
+        name: The step name.
+
+    Returns:
+        The script body.
+    """
+    step = next(step for step in gate_steps() if step.get("name") == name)
+    with_block = step["with"]
+    assert isinstance(with_block, dict)
+    return str(with_block["script"])
+
+
+def open_check(tmp_path: Path, slot_mode: str, fixture: dict[str, object] | None = None) -> dict[str, object]:
+    """Run the gate's open-check script and return the one check it created.
+
+    Args:
+        tmp_path: A scratch directory.
+        slot_mode: ``"true"`` when the run queues for the shared suite slot.
+        fixture: What the stubbed API serves.
+
+    Returns:
+        The created check request, with the step's outputs under ``_outputs``.
+    """
+    result = run_checks_script(
+        tmp_path,
+        gate_script("Open the check run"),
+        {
+            "TARGET_SHA": SHA,
+            "CHECK_NAME": "e2e (staging)",
+            "SLOT_MODE": slot_mode,
+            "BRANCH": "staging",
+            "LOOKBACK_COMMITS": "10",
+        },
+        fixture,
+    )
+    created = result["created"]
+    assert isinstance(created, list)
+    assert len(created) == 1
+    check = created[0]
+    assert isinstance(check, dict)
+    check["_outputs"] = result["outputs"]
+    return check
+
+
+def test_the_gate_opens_the_check_in_progress_with_a_link_to_the_run(tmp_path: Path) -> None:
+    """The check shows up as in progress the moment the gate accepts the run, linked to it."""
+    check = open_check(tmp_path, "false")
+    assert check["status"] == "in_progress"
+    assert check["name"] == "e2e (staging)"
+    assert check["head_sha"] == SHA
+    assert check["details_url"] == "https://github.com/WebbPulse/Example/actions/runs/1"
+    assert check["external_id"] == "e2e-run"
+    assert check["_outputs"] == {"id": "7"}
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert output["title"] == "e2e (staging): in progress"
+
+
+def test_a_slot_run_names_the_run_that_holds_the_slot(tmp_path: Path) -> None:
+    """While it waits for the suite slot, the summary links the run holding it."""
+    check = open_check(
+        tmp_path,
+        "true",
+        {
+            "commits": [NEWER_SHA, OTHER_SHA],
+            "checkRuns": {
+                OTHER_SHA: [
+                    {"id": 3, "status": "completed", "external_id": "e2e-slot:held", "details_url": "old"},
+                    {"id": 4, "status": "in_progress", "external_id": "e2e-slot:held", "details_url": HOLDER_RUN},
+                ]
+            },
+        },
+    )
+    assert check["external_id"] == "e2e-slot:waiting"
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert output["title"] == "e2e (staging): waiting for the suite slot"
+    assert f"which [this run]({HOLDER_RUN}) holds on {OTHER_SHA}" in output["summary"]
+
+
+def test_a_slot_run_still_opens_its_check_when_the_holder_lookup_fails(tmp_path: Path) -> None:
+    """An API error costs only the holder link, never the in-progress check."""
+    check = open_check(tmp_path, "true", {"failCommits": True})
+    assert check["status"] == "in_progress"
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert "no run on the last 10 commits" in output["summary"]
+
+
+def test_the_gate_publishes_the_check_run_id_for_the_later_jobs() -> None:
+    """The e2e job and the finalizer find the same check through the gate's output."""
+    gate = load_workflow()["jobs"]["gate"]
+    assert gate["outputs"]["check-run-id"] == "${{ steps.open-check.outputs.id }}"
+    step = next(step for step in gate_steps() if step.get("name") == "Open the check run")
+    assert step["if"] == "steps.decide.outputs.run == 'true'"
+    assert step["continue-on-error"] is True
+    assert gate["permissions"]["checks"] == "write"
+    env = suite_job()["env"]
+    assert isinstance(env, dict)
+    assert env["CHECK_RUN_ID"] == "${{ needs.gate.outputs.check-run-id }}"
+
+
+def take_slot(tmp_path: Path, fixture: dict[str, object]) -> dict[str, list[dict[str, object]] | dict[str, str]]:
+    """Run the e2e job's take-the-slot script for check run 7.
+
+    Args:
+        tmp_path: A scratch directory.
+        fixture: What the stubbed API serves.
+
+    Returns:
+        Everything the script sent to the stubbed API.
+    """
+    step = suite_step("Take the suite slot")
+    with_block = step["with"]
+    assert isinstance(with_block, dict)
+    return run_checks_script(
+        tmp_path,
+        str(with_block["script"]),
+        {
+            "TARGET_SHA": SHA,
+            "CHECK_NAME": "e2e (staging)",
+            "CHECK_RUN_ID": "7",
+            "BRANCH": "staging",
+            "LOOKBACK_COMMITS": "10",
+        },
+        fixture,
+    )
+
+
+def test_taking_the_slot_marks_the_check_held(tmp_path: Path) -> None:
+    """The run's own check moves from waiting to held, so a later run can find it."""
+    result = take_slot(tmp_path, {"commits": [SHA]})
+    updated = result["updated"]
+    assert isinstance(updated, list)
+    assert len(updated) == 1
+    assert updated[0]["check_run_id"] == 7
+    assert updated[0]["external_id"] == "e2e-slot:held"
+    assert updated[0]["status"] == "in_progress"
+    assert result["created"] == []
+    assert result["outputs"] == {"may-yield": "true"}
+
+
+def test_a_run_handed_the_slot_by_a_yield_never_yields(tmp_path: Path) -> None:
+    """Alternation bounds yielding: the slot holder after a yield always finishes its suite."""
+    result = take_slot(
+        tmp_path,
+        {
+            "commits": [SHA, OTHER_SHA, BEFORE],
+            "checkRuns": {
+                SHA: [{"id": 7, "status": "in_progress", "external_id": "e2e-slot:waiting"}],
+                OTHER_SHA: [
+                    {"id": 5, "status": "completed", "external_id": "e2e-slot:yielded", "completed_at": "2026-12-27T05:39:00Z", "details_url": "x"}
+                ],
+                BEFORE: [
+                    {"id": 4, "status": "completed", "external_id": "e2e-slot:held", "completed_at": "2026-12-27T05:00:00Z"}
+                ],
+            },
+        },
+    )
+    assert result["outputs"] == {"may-yield": "false"}
+
+
+def test_a_run_after_a_finished_holder_may_yield(tmp_path: Path) -> None:
+    """When the last holder finished its suite, the next holder may yield to a newer commit."""
+    result = take_slot(
+        tmp_path,
+        {
+            "commits": [SHA, OTHER_SHA, BEFORE],
+            "checkRuns": {
+                OTHER_SHA: [
+                    {"id": 5, "status": "completed", "external_id": "e2e-slot:held", "completed_at": "2026-12-27T05:39:00Z"}
+                ],
+                BEFORE: [
+                    {"id": 4, "status": "completed", "external_id": "e2e-slot:yielded", "completed_at": "2026-12-27T05:00:00Z"}
+                ],
+            },
+        },
+    )
+    assert result["outputs"] == {"may-yield": "true"}
+
+
+def test_a_run_that_cannot_read_the_last_holder_never_yields(tmp_path: Path) -> None:
+    """Without the history the bound cannot be checked, so the run finishes its suite."""
+    result = take_slot(tmp_path, {"failChecks": True, "commits": [SHA]})
+    assert result["outputs"] == {"may-yield": "false"}
+    assert result["warnings"]
+
+
+def run_suite(tmp_path: Path, python_body: str, fixture: dict[str, list[object]], may_yield: str = "true") -> tuple[int, str, list[str]]:
+    """Run the suite step's script with a fake pytest and a stubbed gh.
+
+    Args:
+        tmp_path: A scratch directory.
+        python_body: The shell body of the fake ``python``.
+        fixture: API path prefixes mapped to the responses served in turn.
+        may_yield: The step's ``MAY_YIELD`` value.
+
+    Returns:
+        The exit code, the step outputs and the API paths gh was called with.
+    """
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    gh_script = tools / "gh.py"
+    gh_script.write_text(GH_STUB, encoding="utf-8")
+    (tools / "gh").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{gh_script}" "$@"\n', encoding="utf-8")
+    (tools / "python").write_text(f"#!/bin/sh\n{python_body}\n", encoding="utf-8")
+    (tools / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    for name in ("gh", "python", "sleep"):
+        (tools / name).chmod(0o755)
+    for binary in ("jq", "bash", "cat", "pkill"):
+        found = shutil.which(binary)
+        assert found, f"{binary} is required to run the suite step"
+        (tools / binary).symlink_to(found)
+    fixture_path = tmp_path / "fixture.json"
+    fixture_path.write_text(json.dumps(fixture), encoding="utf-8")
+    state_path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"calls": [], "served": {}}), encoding="utf-8")
+    output = tmp_path / "output"
+    output.write_text("", encoding="utf-8")
+    process = subprocess.run(  # noqa: S603
+        [str(tools / "bash"), "-c", str(suite_step("Run the suite")["run"])],
+        env={
+            "PATH": str(tools),
+            "GH_FIXTURE": str(fixture_path),
+            "GH_STATE": str(state_path),
+            "GITHUB_OUTPUT": str(output),
+            "E2E_DIRECTORY": "e2e",
+            "PYTEST_ARGS": "",
+            "SIGNED_IN_READ_ONLY_PASSWORD": "",
+            "MAY_YIELD": may_yield,
+            "GH_TOKEN": "token",
+            "REPOSITORY": "WebbPulse/Example",
+            "BRANCH": "staging",
+            "YIELD_POLL_SECONDS": "5",
+            "YIELD_GRACE_SECONDS": "5",
+            "WAITER_COMMITS": "3",
+            "TARGET_SHA": SHA,
+            "CHECK_NAME": "e2e (staging)",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    calls = json.loads(state_path.read_text(encoding="utf-8"))["calls"]
+    return process.returncode, output.read_text(encoding="utf-8"), calls
+
+
+WAITER_COMPARE = f"repos/WebbPulse/Example/compare/{SHA}...staging"
+NEWER_CHECKS = f"repos/WebbPulse/Example/commits/{NEWER_SHA}/check-runs?check_name=e2e%20%28staging%29&filter=latest"
+
+
+def test_the_holder_yields_to_a_newer_commit_waiting_for_the_slot(tmp_path: Path) -> None:
+    """A waiting newer commit stops the running suite and the step records whom it yielded to."""
+    code, outputs, calls = run_suite(
+        tmp_path,
+        'exec /bin/sleep 30',
+        {
+            WAITER_COMPARE: [{"commits": [{"sha": NEWER_SHA}]}],
+            NEWER_CHECKS: [{"check_runs": [{"status": "queued", "external_id": "e2e-slot:waiting", "details_url": WAITER_RUN}]}],
+        },
+    )
+    assert code == 0
+    assert f"yielded-to={NEWER_SHA}" in outputs
+    assert f"yielded-run={WAITER_RUN}" in outputs
+    assert WAITER_COMPARE in calls
+
+
+def test_the_holder_ignores_a_newer_commit_that_is_not_waiting(tmp_path: Path) -> None:
+    """A finished or slotless check on a newer commit is not a waiter, and the suite's code stands."""
+    code, outputs, _ = run_suite(
+        tmp_path,
+        "/bin/sleep 1; exit 3",
+        {
+            WAITER_COMPARE: [{"commits": [{"sha": NEWER_SHA}]}],
+            NEWER_CHECKS: [
+                {
+                    "check_runs": [
+                        {"status": "completed", "external_id": "e2e-slot:waiting"},
+                        {"status": "in_progress", "external_id": "e2e-run"},
+                    ]
+                }
+            ],
+        },
+    )
+    assert code == 3
+    assert "yielded-to" not in outputs
+
+
+def test_a_run_that_may_not_yield_never_polls(tmp_path: Path) -> None:
+    """The run handed the slot by a yield runs pytest in the foreground and reads no API."""
+    code, outputs, calls = run_suite(tmp_path, "exit 0", {}, may_yield="false")
+    assert code == 0
+    assert outputs == ""
+    assert calls == []
+
+
+def test_a_yielded_run_publishes_cancelled_and_updates_its_own_check(tmp_path: Path) -> None:
+    """The yield is never a pass, it names the waiter, and it is the gate's check that completes."""
+    result = publish_result(
+        tmp_path,
+        JOB_STATUS="success",
+        SUITE_OUTCOME="success",
+        YIELDED_TO=NEWER_SHA,
+        YIELDED_RUN=WAITER_RUN,
+        SUPERSEDED_BY=OTHER_SHA,
+        ZAP_HOLDS_CHECK="true",
+        CHECK_RUN_ID="42",
+    )
+    assert result["created"] == []
+    updated = result["updated"]
+    assert isinstance(updated, list)
+    assert len(updated) == 1
+    check = updated[0]
+    assert check["check_run_id"] == 42
+    assert check["status"] == "completed"
+    assert check["conclusion"] == "cancelled"
+    assert check["external_id"] == "e2e-slot:yielded"
+    output = check["output"]
+    assert isinstance(output, dict)
+    assert output["title"] == f"e2e (staging): yielded the suite slot to {NEWER_SHA[:7]} (full)"
+    assert WAITER_RUN in output["summary"]
+    assert "Superseded" not in output["summary"]
+    assert result["outputs"] == {}
+
+
+def test_a_held_check_for_zap_is_the_gate_check(tmp_path: Path) -> None:
+    """When ZAP holds the check, the id it completes later is the one the gate opened."""
+    result = publish_result(tmp_path, JOB_STATUS="success", SUITE_OUTCOME="success", ZAP_HOLDS_CHECK="true", CHECK_RUN_ID="42")
+    updated = result["updated"]
+    assert isinstance(updated, list)
+    assert updated[0]["status"] == "in_progress"
+    assert result["outputs"] == {"held-check-run-id": "42"}
+
+
+def test_a_yielded_run_skips_zap_and_the_page_budget() -> None:
+    """Nothing after the suite treats a stopped suite as a result."""
+    condition = " ".join(str(zap_job()["if"]).split())
+    assert "&& needs.e2e.outputs.yielded != 'true'" in condition
+    outputs = suite_job()["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["yielded"] == "${{ steps.suite.outputs.yielded-to != '' }}"
+    assert "steps.suite.outputs.yielded-to == ''" in str(suite_step("Check the page-load budget")["if"])
+
+
+def finalize(tmp_path: Path, existing: dict[str, object], **results: str) -> list[dict[str, object]]:
+    """Run the finalizer's script against an existing check.
+
+    Args:
+        tmp_path: A scratch directory.
+        existing: The check run the stubbed ``checks.get`` returns.
+        **results: Job results and the e2e job's owned output.
+
+    Returns:
+        The update requests the script sent.
+    """
+    jobs = load_workflow()["jobs"]
+    step = jobs["finalize"]["steps"][0]
+    result = run_checks_script(
+        tmp_path,
+        str(step["with"]["script"]),
+        {
+            "CHECK_RUN_ID": "42",
+            "GATE_RESULT": "success",
+            "E2E_RESULT": "success",
+            "ZAP_RESULT": "skipped",
+            "OWNED": "true",
+            **results,
+        },
+        {"existing": existing},
+    )
+    updated = result["updated"]
+    assert isinstance(updated, list)
+    return updated
+
+
+OPEN_CHECK = {"status": "in_progress", "name": "e2e (staging)", "output": {"summary": "[View the workflow run](x)"}}
+
+
+def test_the_finalizer_leaves_a_completed_check_alone(tmp_path: Path) -> None:
+    """A check the publish or ZAP step completed keeps its conclusion."""
+    assert finalize(tmp_path, {"status": "completed", "conclusion": "success"}) == []
+
+
+@pytest.mark.parametrize(
+    ("results", "conclusion"),
+    [
+        ({"E2E_RESULT": "cancelled"}, "cancelled"),
+        ({"E2E_RESULT": "failure"}, "failure"),
+        ({"GATE_RESULT": "failure", "E2E_RESULT": "skipped"}, "failure"),
+        ({"ZAP_RESULT": "cancelled"}, "cancelled"),
+        ({"OWNED": "false"}, "cancelled"),
+    ],
+)
+def test_the_finalizer_never_leaves_an_open_check_or_a_pass(tmp_path: Path, results: dict[str, str], conclusion: str) -> None:
+    """Cancel, timeout and setup failure all complete the check, and none of them as a pass."""
+    updated = finalize(tmp_path, OPEN_CHECK, **results)
+    assert len(updated) == 1
+    assert updated[0]["status"] == "completed"
+    assert updated[0]["conclusion"] == conclusion
+    assert updated[0]["check_run_id"] == 42
+
+
+def test_the_finalizer_runs_after_everything_with_only_checks_write() -> None:
+    """It waits on every job, runs whatever they did, and holds no other permission."""
+    job = load_workflow()["jobs"]["finalize"]
+    assert job["needs"] == ["gate", "e2e", "zap-baseline"]
+    assert job["if"] == "always() && needs.gate.outputs.check-run-id != ''"
+    assert job["permissions"] == {"checks": "write"}
+    assert isinstance(job["timeout-minutes"], int)

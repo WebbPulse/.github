@@ -502,6 +502,7 @@ jobs:
       read-only: ${{ steps.decide.outputs.read-only }}
       read-only-signed-in: ${{ steps.signed-in.outputs.active }}
       failed: ${{ steps.decide.outputs.failed }}
+      check-run-id: ${{ steps.open-check.outputs.id }}
     steps:
       - name: Reject a sha that is not on the dispatched branch
         id: verify-sha
@@ -1049,6 +1050,82 @@ jobs:
             });
             core.summary.addRaw(summary).write();
 
+      - name: Open the check run
+        id: open-check
+        if: steps.decide.outputs.run == 'true'
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TARGET_SHA: ${{ steps.decide.outputs.sha }}
+          CHECK_NAME: ${{ inputs.check-name != '' && inputs.check-name || format('e2e ({0})', steps.decide.outputs.environment) }}
+          SLOT_MODE: ${{ inputs.newest-commit-only && steps.decide.outputs.environment == 'staging' }}
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          LOOKBACK_COMMITS: "10"
+        with:
+          script: |
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const checkName = process.env.CHECK_NAME;
+            const slotMode = process.env.SLOT_MODE === "true";
+
+            /** Find the in-progress check run of another run that holds the suite slot on the branch. */
+            async function slotHolder() {
+              const commits = await github.rest.repos.listCommits({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: process.env.BRANCH,
+                per_page: Number(process.env.LOOKBACK_COMMITS),
+              });
+              for (const commit of commits.data) {
+                const listed = await github.rest.checks.listForRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: commit.sha,
+                  check_name: checkName,
+                  filter: "all",
+                });
+                const holder = listed.data.check_runs.find(
+                  (run) => run.status !== "completed" && run.external_id === "e2e-slot:held",
+                );
+                if (holder) {
+                  return { sha: commit.sha, url: holder.details_url || holder.html_url };
+                }
+              }
+              return null;
+            }
+
+            const lines = [`[View the workflow run](${runUrl})`, ""];
+            let title = `${checkName}: in progress`;
+            if (slotMode) {
+              title = `${checkName}: waiting for the suite slot`;
+              let holder = null;
+              try {
+                holder = await slotHolder();
+              } catch (error) {
+                core.warning(`Could not tell which run holds the suite slot: ${error.message}`);
+              }
+              if (holder) {
+                lines.push(`The gate accepted ${process.env.TARGET_SHA}. It is waiting for the suite slot, which [this run](${holder.url}) holds on ${holder.sha}. A run on an older commit yields the slot to a newer commit waiting for it, unless it took the slot from a run that yielded.`);
+              } else {
+                lines.push(`The gate accepted ${process.env.TARGET_SHA}. It is waiting for the suite slot, and no run on the last ${process.env.LOOKBACK_COMMITS} commits of ${process.env.BRANCH} reports holding it, so the suite starts as soon as GitHub schedules the job.`);
+              }
+            } else {
+              lines.push(`The gate accepted ${process.env.TARGET_SHA}; the suite job runs next. This check completes when it finishes.`);
+            }
+            const summary = lines.join("\n");
+            const created = await github.rest.checks.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              name: checkName,
+              head_sha: process.env.TARGET_SHA,
+              status: "in_progress",
+              started_at: new Date().toISOString(),
+              details_url: runUrl,
+              external_id: slotMode ? "e2e-slot:waiting" : "e2e-run",
+              output: { title, summary },
+            });
+            core.setOutput("id", String(created.data.id));
+            core.summary.addRaw(summary).write();
+
   e2e:
     name: e2e
     needs: gate
@@ -1067,6 +1144,7 @@ jobs:
     outputs:
       owned: ${{ steps.deploy-recheck.outputs.yield != 'true' }}
       superseded: ${{ steps.supersede.outputs.by != '' }}
+      yielded: ${{ steps.suite.outputs.yielded-to != '' }}
       zap-check-run-id: ${{ steps.publish.outputs.held-check-run-id }}
       gate-key-pair-id: ${{ steps.gate-key-id.outputs.key-pair-id }}
     env:
@@ -1100,7 +1178,81 @@ jobs:
       CHECK_NAME: ${{ inputs.check-name != '' && inputs.check-name || format('e2e ({0})', needs.gate.outputs.environment) }}
       MODE: ${{ needs.gate.outputs.read-only == 'true' && 'read-only' || 'full' }}
       JUNIT_PATH: ${{ inputs.working-directory }}/e2e-results.xml
+      CHECK_RUN_ID: ${{ needs.gate.outputs.check-run-id }}
+      SLOT_MODE: ${{ inputs.newest-commit-only && needs.gate.outputs.environment == 'staging' }}
     steps:
+      - name: Take the suite slot
+        id: slot
+        if: env.SLOT_MODE == 'true' && env.CHECK_RUN_ID != ''
+        continue-on-error: true
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          LOOKBACK_COMMITS: "10"
+        with:
+          script: |
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const checkRunId = Number(process.env.CHECK_RUN_ID);
+
+            /** Find the slot holder that finished last on the branch, other than this run's own check. */
+            async function previousHolder() {
+              const commits = await github.rest.repos.listCommits({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                sha: process.env.BRANCH,
+                per_page: Number(process.env.LOOKBACK_COMMITS),
+              });
+              let latest = null;
+              for (const commit of commits.data) {
+                const listed = await github.rest.checks.listForRef({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  ref: commit.sha,
+                  check_name: process.env.CHECK_NAME,
+                  filter: "all",
+                });
+                for (const run of listed.data.check_runs) {
+                  const held = run.external_id === "e2e-slot:held" || run.external_id === "e2e-slot:yielded";
+                  if (run.id === checkRunId || run.status !== "completed" || !held || !run.completed_at) {
+                    continue;
+                  }
+                  if (latest === null || Date.parse(run.completed_at) > Date.parse(latest.completed_at)) {
+                    latest = run;
+                  }
+                }
+              }
+              return latest;
+            }
+
+            let mayYield = false;
+            let reason = "";
+            try {
+              const previous = await previousHolder();
+              if (previous !== null && previous.external_id === "e2e-slot:yielded") {
+                reason = `This run took the slot from a run that yielded it (${previous.details_url || previous.html_url}), so it finishes its suite whatever lands after it.`;
+              } else {
+                mayYield = true;
+                reason = "This run yields the slot if a newer commit on the branch starts waiting for it before the suite finishes.";
+              }
+            } catch (error) {
+              reason = `Could not read the previous slot holder (${error.message}), so this run never yields and always finishes its suite.`;
+              core.warning(reason);
+            }
+
+            await github.rest.checks.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              check_run_id: checkRunId,
+              status: "in_progress",
+              external_id: "e2e-slot:held",
+              output: {
+                title: `${process.env.CHECK_NAME}: running`,
+                summary: [`[View the workflow run](${runUrl})`, "", `This run holds the suite slot and verifies ${process.env.TARGET_SHA}.`, "", reason].join("\n"),
+              },
+            });
+            core.setOutput("may-yield", String(mayYield));
+            core.notice(reason);
+
       - name: Wait for the Terraform runs on the deployed commit
         id: terraform
         if: inputs.terraform-workspaces != ''
@@ -1768,6 +1920,13 @@ jobs:
           E2E_DIRECTORY: ${{ inputs.e2e-directory }}
           PYTEST_ARGS: ${{ inputs.pytest-args }}
           SIGNED_IN_READ_ONLY_PASSWORD: ${{ needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true' && (secrets.E2E_USER_PASSWORD != '' && secrets.E2E_USER_PASSWORD || secrets.e2e-user-password) || '' }}
+          MAY_YIELD: ${{ steps.slot.outputs.may-yield == 'true' }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
+          YIELD_POLL_SECONDS: "120"
+          YIELD_GRACE_SECONDS: "30"
+          WAITER_COMMITS: "3"
         run: |
           set -euo pipefail
           if [ "${E2E_READ_ONLY_SIGNED_IN:-false}" = "true" ]; then
@@ -1775,14 +1934,75 @@ jobs:
           fi
           unset SIGNED_IN_READ_ONLY_PASSWORD
           eval "set -- $PYTEST_ARGS"
+
+          if [ "${MAY_YIELD:-false}" != "true" ] || ! [[ "${TARGET_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            python -m pytest "$E2E_DIRECTORY" \
+              -rs \
+              --junitxml=e2e-results.xml \
+              "$@"
+            exit 0
+          fi
+
+          CHECK_QUERY=$(jq -rn --arg name "$CHECK_NAME" '$name | @uri')
+
+          find_waiter() {
+            local AHEAD CANDIDATE WAITING
+            AHEAD=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${BRANCH}" 2>/dev/null \
+              | jq -r --argjson count "$WAITER_COMMITS" '[.commits[]?.sha] | reverse | .[0:$count] | .[]') || return 1
+            for CANDIDATE in $AHEAD; do
+              if ! [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]; then
+                continue
+              fi
+              WAITING=$(gh api "repos/${REPOSITORY}/commits/${CANDIDATE}/check-runs?check_name=${CHECK_QUERY}&filter=latest" 2>/dev/null \
+                | jq -r '[.check_runs[]? | select(.status != "completed" and .external_id == "e2e-slot:waiting")][0] | if . == null then "" else (.details_url // .html_url // "") end') || continue
+              if [ -n "$WAITING" ]; then
+                echo "${CANDIDATE} ${WAITING}"
+                return 0
+              fi
+            done
+            return 1
+          }
+
           python -m pytest "$E2E_DIRECTORY" \
             -rs \
             --junitxml=e2e-results.xml \
-            "$@"
+            "$@" &
+          SUITE_PID=$!
+
+          while kill -0 "$SUITE_PID" 2>/dev/null; do
+            ELAPSED=0
+            while [ "$ELAPSED" -lt "$YIELD_POLL_SECONDS" ] && kill -0 "$SUITE_PID" 2>/dev/null; do
+              sleep 5
+              ELAPSED=$(( ELAPSED + 5 ))
+            done
+            if ! kill -0 "$SUITE_PID" 2>/dev/null; then
+              break
+            fi
+            if WAITER=$(find_waiter); then
+              read -r WAITER_SHA WAITER_URL <<<"$WAITER"
+              echo "::notice::${WAITER_SHA}, a newer commit on ${BRANCH}, is waiting for the suite slot (${WAITER_URL}). This run stops its suite on ${TARGET_SHA} and yields the slot; its check completes as cancelled, never as a pass."
+              pkill -TERM -P "$SUITE_PID" 2>/dev/null || true
+              kill -TERM "$SUITE_PID" 2>/dev/null || true
+              WAITED=0
+              while kill -0 "$SUITE_PID" 2>/dev/null && [ "$WAITED" -lt "$YIELD_GRACE_SECONDS" ]; do
+                sleep 5
+                WAITED=$(( WAITED + 5 ))
+              done
+              kill -KILL "$SUITE_PID" 2>/dev/null || true
+              wait "$SUITE_PID" 2>/dev/null || true
+              {
+                echo "yielded-to=${WAITER_SHA}"
+                echo "yielded-run=${WAITER_URL}"
+              } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
+          wait "$SUITE_PID"
 
       - name: Check the page-load budget
         id: page-budget
-        if: always() && steps.deploy-recheck.outputs.yield != 'true' && steps.page-budget-setup.outputs.enabled == 'true'
+        if: always() && steps.deploy-recheck.outputs.yield != 'true' && steps.page-budget-setup.outputs.enabled == 'true' && steps.suite.outputs.yielded-to == ''
         working-directory: ${{ inputs.working-directory }}
         env:
           PAGE_BUDGET_CONFIG: ${{ inputs.page-budget-config }}
@@ -2399,6 +2619,8 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           SUPERSEDED_BY: ${{ steps.supersede.outputs.by }}
           SUPERSEDING_DEPLOY: ${{ steps.supersede.outputs.deploy }}
+          YIELDED_TO: ${{ steps.suite.outputs.yielded-to }}
+          YIELDED_RUN: ${{ steps.suite.outputs.yielded-run }}
           ZAP_HOLDS_CHECK: ${{ inputs.zap-baseline && inputs.zap-fail-on != 'off' && needs.gate.outputs.environment == 'staging' }}
         with:
           script: |
@@ -2464,9 +2686,11 @@ jobs:
             const mode = process.env.MODE === "read-only" ? (signedIn ? "read-only, signed in" : "read-only") : "full";
             const jobStatus = process.env.JOB_STATUS;
             const suiteConclusion = jobStatus === "success" ? "success" : jobStatus === "cancelled" ? "cancelled" : "failure";
-            const supersededBy = process.env.SUPERSEDED_BY || "";
+            const yieldedTo = process.env.YIELDED_TO || "";
+            const supersededBy = yieldedTo === "" ? process.env.SUPERSEDED_BY || "" : "";
             const superseded = supersededBy !== "" && suiteConclusion !== "cancelled";
-            const conclusion = superseded ? "neutral" : suiteConclusion;
+            const supersededConclusion = suiteOutcome === "success" ? "neutral" : "failure";
+            const conclusion = yieldedTo !== "" ? "cancelled" : superseded ? supersededConclusion : suiteConclusion;
 
             const lines = [];
             lines.push(`[View the workflow run](${runUrl})`);
@@ -2481,7 +2705,15 @@ jobs:
               lines.push("");
             }
 
-            if (superseded) {
+            if (yieldedTo !== "") {
+              lines.push(`Yielded: ${yieldedTo}, a newer commit on the branch, was waiting for the suite slot${process.env.YIELDED_RUN ? ` ([its run](${process.env.YIELDED_RUN}))` : ""}, so this run stopped its suite on ${process.env.TARGET_SHA} and handed the slot over. The check is cancelled, never a pass. The newer commit's run publishes the result a release reads.`);
+              lines.push("");
+            }
+
+            if (superseded && supersededConclusion === "failure") {
+              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The suite did not pass (${suiteOutcome}), so the check reports failure; only a full pass on a replaced environment is neutral. The newer commit's run publishes its own result.`);
+              lines.push("");
+            } else if (superseded) {
               lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The environment no longer held this commit, so the suite's own result (${suiteConclusion}) is reported as neutral, neither a pass nor a failure. The newer commit's run publishes the real result.`);
               lines.push("");
             }
@@ -2533,23 +2765,27 @@ jobs:
 
             const summary = lines.join("\n");
             const outcome = held ? { status: "in_progress" } : { status: "completed", conclusion };
-            const created = await github.rest.checks.create({
+            const title = held
+              ? `${process.env.CHECK_NAME}: waiting for the ZAP baseline (${mode})`
+              : yieldedTo !== ""
+                ? `${process.env.CHECK_NAME}: yielded the suite slot to ${yieldedTo.slice(0, 7)} (${mode})`
+                : superseded
+                  ? `${process.env.CHECK_NAME}: superseded by ${supersededBy.slice(0, 7)} (${mode})`
+                  : `${process.env.CHECK_NAME}: ${conclusion} (${mode})`;
+            const fields = {
               owner: context.repo.owner,
               repo: context.repo.repo,
-              name: process.env.CHECK_NAME,
-              head_sha: process.env.TARGET_SHA,
               ...outcome,
-              output: {
-                title: held
-                  ? `${process.env.CHECK_NAME}: waiting for the ZAP baseline (${mode})`
-                  : superseded
-                    ? `${process.env.CHECK_NAME}: superseded by ${supersededBy.slice(0, 7)} (${mode})`
-                    : `${process.env.CHECK_NAME}: ${conclusion} (${mode})`,
-                summary: summary.slice(0, 65000),
-              },
-            });
+              details_url: runUrl,
+              ...(yieldedTo !== "" ? { external_id: "e2e-slot:yielded" } : {}),
+              output: { title, summary: summary.slice(0, 65000) },
+            };
+            const existingId = process.env.CHECK_RUN_ID || "";
+            const published = existingId !== ""
+              ? await github.rest.checks.update({ ...fields, check_run_id: Number(existingId) })
+              : await github.rest.checks.create({ ...fields, name: process.env.CHECK_NAME, head_sha: process.env.TARGET_SHA });
             if (held) {
-              core.setOutput("held-check-run-id", String(created.data.id));
+              core.setOutput("held-check-run-id", String(published.data.id));
             }
             core.summary.addRaw(summary).write();
 
@@ -2563,6 +2799,7 @@ jobs:
       && needs.gate.outputs.environment == 'staging'
       && needs.e2e.outputs.owned == 'true'
       && needs.e2e.outputs.superseded != 'true'
+      && needs.e2e.outputs.yielded != 'true'
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
     continue-on-error: ${{ inputs.zap-fail-on == 'off' }}
@@ -2835,6 +3072,65 @@ jobs:
               },
             });
             core.summary.addRaw(verdict).write();
+
+  finalize:
+    name: finalize
+    needs: [gate, e2e, zap-baseline]
+    if: always() && needs.gate.outputs.check-run-id != ''
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    permissions:
+      checks: write
+    steps:
+      - name: Complete the check run on every path
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CHECK_RUN_ID: ${{ needs.gate.outputs.check-run-id }}
+          GATE_RESULT: ${{ needs.gate.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          ZAP_RESULT: ${{ needs.zap-baseline.result }}
+          OWNED: ${{ needs.e2e.outputs.owned }}
+        with:
+          script: |
+            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+            const checkRunId = Number(process.env.CHECK_RUN_ID);
+            const existing = await github.rest.checks.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              check_run_id: checkRunId,
+            });
+            if (existing.data.status === "completed") {
+              core.info(`The check run is already ${existing.data.conclusion}; nothing to finish.`);
+              return;
+            }
+
+            const results = {
+              gate: process.env.GATE_RESULT || "unknown",
+              e2e: process.env.E2E_RESULT || "unknown",
+              "zap baseline": process.env.ZAP_RESULT || "unknown",
+            };
+            const handedOver = process.env.E2E_RESULT === "success" && process.env.OWNED === "false";
+            const cancelled = handedOver || Object.values(results).includes("cancelled");
+            const conclusion = cancelled ? "cancelled" : "failure";
+            const jobs = Object.entries(results).map(([job, result]) => `${job}: ${result}`).join(", ");
+            const reason = handedOver
+              ? "A listed deploy started on this commit after the gate checked, so the run that deploy triggers owns the suite and publishes its own check."
+              : `This run ended before it published a result (${jobs}). A cancelled, timed out or failed setup never counts as a pass.`;
+            const summary = [existing.data.output.summary || `[View the workflow run](${runUrl})`, "", "### Finished without a result", "", reason].join("\n");
+            await github.rest.checks.update({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              check_run_id: checkRunId,
+              status: "completed",
+              conclusion,
+              output: {
+                title: handedOver
+                  ? `${existing.data.name}: handed to the deploy's run`
+                  : `${existing.data.name}: ${conclusion} (did not finish)`,
+                summary: summary.slice(0, 65000),
+              },
+            });
+            core.summary.addRaw(reason).write();
 
   hotfix:
     name: hotfix
