@@ -9,6 +9,12 @@ request deletes or renames away is gone from staging too, and the staging head c
 green `e2e (staging)` check run from GitHub Actions. Anything else publishes a failure that
 tells the author to land the change on staging first.
 
+A head commit that is already on the staging branch, such as a `release/*` branch cut from an
+older staging commit, is judged first by its own `e2e (staging)`: when the staging pipeline
+published a green one on that very commit, the pull request passes without comparing it with
+the newer staging head. Only check runs the staging pipeline marked with its external ids
+count there, so a check run this tool published can never certify a commit.
+
 A pull request whose head branch is the staging branch is a release and keeps the push
 flow, so the tool publishes nothing for it.
 """
@@ -37,6 +43,9 @@ CHECK_APP = "github-actions"
 MISMATCH_LIMIT = 50
 DEFAULT_ATTEMPTS = 15
 DEFAULT_POLL_SECONDS = 120
+PIPELINE_EXTERNAL_IDS = frozenset(
+    {"e2e-run", "e2e-slot:waiting", "e2e-slot:held", "e2e-slot:yielded"}
+)
 
 Conclusion = Literal["success", "failure", "skipped"]
 E2eState = Literal["success", "failure", "pending", "missing"]
@@ -64,6 +73,7 @@ class CheckRun(TypedDict, total=False):
         status: queued, in_progress or completed.
         conclusion: The conclusion once completed, otherwise None.
         app: The app that published it.
+        external_id: The id its publisher set, which marks the staging pipeline's runs.
     """
 
     id: int
@@ -71,6 +81,7 @@ class CheckRun(TypedDict, total=False):
     status: str
     conclusion: str | None
     app: CheckRunApp
+    external_id: str
 
 
 @dataclass(frozen=True)
@@ -319,6 +330,31 @@ def changed_paths(repo: Path, base: str, head: str) -> list[str]:
     )
 
 
+def is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    """Tell whether one commit is reachable from another.
+
+    Args:
+        repo: The repository's working directory.
+        ancestor: The commit that may be an ancestor.
+        descendant: The commit whose history is searched.
+
+    Returns:
+        True when ancestor is descendant or one of its ancestors.
+
+    Raises:
+        GitError: When git cannot answer.
+    """
+    result = subprocess.run(  # noqa: S603
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],  # noqa: S607
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode in {0, 1}:
+        return result.returncode == 0
+    message = f"git merge-base --is-ancestor failed: {result.stderr.decode('utf-8', 'replace').strip()}"
+    raise GitError(message)
+
+
 def tree_entries(repo: Path, rev: str) -> dict[str, TreeEntry]:
     """Read every path in a commit's tree.
 
@@ -376,11 +412,13 @@ def compare_trees(
     return mismatches
 
 
-def e2e_state(runs: Sequence[CheckRun]) -> E2eState:
+def e2e_state(runs: Sequence[CheckRun], *, pipeline_only: bool = False) -> E2eState:
     """Judge the newest `e2e (staging)` check run GitHub Actions published.
 
     Args:
-        runs: The check runs on the staging head.
+        runs: The check runs on the commit.
+        pipeline_only: Count only runs the staging pipeline marked with one of
+            PIPELINE_EXTERNAL_IDS, leaving out the ones this tool published.
 
     Returns:
         missing when GitHub Actions published none, pending while the newest is not
@@ -389,7 +427,9 @@ def e2e_state(runs: Sequence[CheckRun]) -> E2eState:
     ours = [
         run
         for run in runs
-        if run.get("name") == CHECK_NAME and run.get("app", {}).get("slug") == CHECK_APP
+        if run.get("name") == CHECK_NAME
+        and run.get("app", {}).get("slug") == CHECK_APP
+        and (not pipeline_only or run.get("external_id") in PIPELINE_EXTERNAL_IDS)
     ]
     if not ours:
         return "missing"
@@ -404,15 +444,18 @@ def wait_for_e2e(
     options: Options,
     sha: str,
     sleep: Callable[[float], None] = time.sleep,
+    *,
+    pipeline_only: bool = False,
 ) -> E2eState:
-    """Read the staging head's e2e state, waiting while it is pending.
+    """Read a commit's e2e state, waiting while it is pending.
 
     Args:
         api: The check runs API.
         options: The parsed options, which carry the repository, the number of reads
             before giving up on a pending run and the wait between them.
-        sha: The staging head commit.
+        sha: The commit, the staging head or a head already on staging.
         sleep: The wait function.
+        pipeline_only: Count only the staging pipeline's own check runs.
 
     Returns:
         The last state read, pending only when every attempt saw it pending.
@@ -424,7 +467,9 @@ def wait_for_e2e(
     for attempt in range(max(options.attempts, 1)):
         if attempt:
             sleep(options.poll_seconds)
-        state = e2e_state(api.check_runs(options.repository, sha))
+        state = e2e_state(
+            api.check_runs(options.repository, sha), pipeline_only=pipeline_only
+        )
         if state != "pending":
             return state
         print(
@@ -505,6 +550,26 @@ def decide(
         summary=(
             f"Every file this pull request changes is identical on staging at {staging_sha}, "
             f"and `{CHECK_NAME}` passed on that commit."
+        ),
+    )
+
+
+def on_staging_verdict(head_sha: str, staging_sha: str) -> Verdict:
+    """Build the success a head already on staging earns from its own green e2e.
+
+    Args:
+        head_sha: The pull request head, an ancestor of the staging head.
+        staging_sha: The staging head it was found under.
+
+    Returns:
+        The success verdict.
+    """
+    return Verdict(
+        conclusion="success",
+        title=f"{CHECK_NAME}: commit already passed on staging {head_sha[:7]}",
+        summary=(
+            f"The head {head_sha} is on staging (an ancestor of {staging_sha}), and the "
+            f"staging pipeline's `{CHECK_NAME}` passed on that commit."
         ),
     )
 
@@ -630,6 +695,18 @@ def run(
         options.repo_dir, f"refs/remotes/origin/{options.staging_branch}"
     )
     head_sha = resolve_commit(options.repo_dir, options.head_sha)
+    if is_ancestor(options.repo_dir, head_sha, staging_sha):
+        own = wait_for_e2e(api, options, head_sha, sleep, pipeline_only=True)
+        if own == "success":
+            verdict = on_staging_verdict(head_sha, staging_sha)
+            api.create_check_run(
+                options.repository,
+                check_run_body(verdict, head_sha, options.details_url),
+            )
+            return verdict
+        print(
+            f"{head_sha} is on staging, but its own {CHECK_NAME} is {own}; comparing it with the staging head instead."
+        )
     paths = changed_paths(
         options.repo_dir, f"refs/remotes/origin/{options.base_ref}", head_sha
     )

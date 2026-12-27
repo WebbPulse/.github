@@ -66,7 +66,12 @@ class FakeApi:
 
 
 def e2e_run(
-    run_id: int, status: str, conclusion: str | None, *, app: str = "github-actions"
+    run_id: int,
+    status: str,
+    conclusion: str | None,
+    *,
+    app: str = "github-actions",
+    external_id: str = "",
 ) -> CheckRun:
     """Build an `e2e (staging)` check run.
 
@@ -75,6 +80,7 @@ def e2e_run(
         status: Its status.
         conclusion: Its conclusion.
         app: The slug of the app that published it.
+        external_id: The external id its publisher set; the staging pipeline sets one.
 
     Returns:
         The check run.
@@ -85,6 +91,7 @@ def e2e_run(
         "status": status,
         "conclusion": conclusion,
         "app": {"slug": app},
+        "external_id": external_id,
     }
 
 
@@ -375,6 +382,98 @@ def test_release_pull_request_from_staging_is_skipped(tmp_path: Path) -> None:
     assert verdict.conclusion == "skipped"
     assert api.published == []
     assert api.reads == []
+
+
+def make_release_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    """Build a repository whose release head is an older staging commit.
+
+    Staging moves on after the release commit and changes the same file again, so the
+    release head no longer matches the staging head.
+
+    Args:
+        tmp_path: A scratch directory.
+
+    Returns:
+        The repository, the release head and the newer staging head.
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    commit(repo, {"app.py": "v1\n"}, "base")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "checkout", "-q", "-b", "staging")
+    release = commit(repo, {"app.py": "v2\n"}, "release candidate")
+    newer = commit(repo, {"app.py": "v3\n", "new.py": "x\n"}, "later staging work")
+    git(repo, "update-ref", "refs/remotes/origin/staging", newer)
+    git(repo, "branch", "release/2026-12-27", release)
+    return repo, release, newer
+
+
+PIPELINE_GREEN = e2e_run(1, "completed", "success", external_id="e2e-slot:held")
+TOOL_RED = e2e_run(2, "completed", "failure")
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        [PIPELINE_GREEN],
+        [PIPELINE_GREEN, TOOL_RED, e2e_run(3, "completed", "failure")],
+        [e2e_run(1, "completed", "success", external_id="e2e-run")],
+    ],
+    ids=["slot-held", "after-tool-failures", "no-slot"],
+)
+def test_release_head_on_staging_passes_on_its_own_pipeline_e2e(
+    tmp_path: Path, listing: list[CheckRun]
+) -> None:
+    """A head already on staging earns success from the pipeline's green e2e on it.
+
+    The failures this tool published on the head before are not the pipeline's, so they
+    do not hide its green run.
+    """
+    repo, release, newer = make_release_repo(tmp_path)
+    api = FakeApi(listing)
+    verdict = hotfix_e2e.run(options(repo, release, head_ref="release/2026-12-27"), api)
+    assert verdict.conclusion == "success"
+    assert published_conclusion(api) == "success"
+    assert api.published[0]["head_sha"] == release
+    assert api.reads == [release]
+    assert release in verdict.summary
+    assert newer in verdict.summary
+
+
+def test_release_head_is_not_certified_by_this_tools_own_success(
+    tmp_path: Path,
+) -> None:
+    """A success without a pipeline external id does not count, so the head is compared."""
+    repo, release, newer = make_release_repo(tmp_path)
+    api = FakeApi([e2e_run(5, "completed", "success")], GREEN)
+    verdict = hotfix_e2e.run(options(repo, release, head_ref="release/2026-12-27"), api)
+    assert verdict.conclusion == "failure"
+    assert "`app.py`: content differs on staging" in verdict.summary
+    assert api.reads == [release]
+    assert newer in verdict.summary
+
+
+def test_release_head_with_red_pipeline_e2e_falls_back_to_the_staging_head(
+    tmp_path: Path,
+) -> None:
+    """A red pipeline e2e on the head falls back to comparing with the staging head."""
+    repo, release, _ = make_release_repo(tmp_path)
+    git(repo, "update-ref", "refs/remotes/origin/staging", release)
+    red = e2e_run(1, "completed", "failure", external_id="e2e-slot:held")
+    api = FakeApi([red])
+    verdict = hotfix_e2e.run(options(repo, release, head_ref="release/2026-12-27"), api)
+    assert verdict.conclusion == "failure"
+    assert "failed on the staging head" in verdict.summary
+    assert api.reads == [release, release]
+
+
+def test_pipeline_only_state_ignores_runs_without_a_pipeline_external_id() -> None:
+    """Only the staging pipeline's marked runs count when pipeline_only is set."""
+    listing = [PIPELINE_GREEN, TOOL_RED]
+    assert hotfix_e2e.e2e_state(listing) == "failure"
+    assert hotfix_e2e.e2e_state(listing, pipeline_only=True) == "success"
+    assert hotfix_e2e.e2e_state([TOOL_RED], pipeline_only=True) == "missing"
 
 
 def test_mismatch_list_is_capped() -> None:

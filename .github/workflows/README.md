@@ -2590,6 +2590,14 @@ the pull request's head commit, with success only when
 - that staging head carries a green `e2e (staging)` check run from GitHub Actions. While it is
   still running the job reads it again every two minutes for up to half an hour.
 
+A head commit already on `staging-branch` (an ancestor of its head), such as a `release/*`
+branch the auto-release cut from an older staging commit, is read first on its own: when the
+staging pipeline published a green `e2e (staging)` on that commit, the job publishes success
+without comparing it with the newer staging head. Only check runs carrying the pipeline's
+external ids (`e2e-run`, `e2e-slot:waiting`, `e2e-slot:held`, `e2e-slot:yielded`) count there,
+so a check run the hotfix job published can never certify a commit. Otherwise the head is
+compared with the staging head as above.
+
 Anything else publishes a failure naming the paths staging does not hold, or the state of the
 staging e2e. **Land the change on staging first**: open the same change as a pull request
 into `staging`, merge it, let `e2e (staging)` pass on the staging head, then open the hotfix
