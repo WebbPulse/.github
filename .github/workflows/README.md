@@ -2318,6 +2318,20 @@ script. It gets no token and no permission the job did not already hold. When it
 suite does not run and the check run says the pre-suite command failed. Since 3.108.0
 (PLAT-627).
 
+### Waiting out a canary before the live alias check
+
+A backend deploy can still be in its CodeDeploy canary when the suite job starts: `$LATEST`
+already holds the new code while `live` serves the old version, so the live alias check would
+fail on code that is fine. With `live-alias-canary`, or the environment variable
+`LAMBDA_CANARY` when the input is empty, set to the lambda-api module's `canary` output, the
+check first lists the deployments in flight on that deployment group (`Created`, `Queued`,
+`InProgress`, `Ready`) and waits for them to finish, for at most
+`live-alias-canary-wait-minutes` (15 by default). Only then does it compare. A canary that
+promoted passes; one that rolled back leaves `live` on the old code and fails with the usual
+lagging message. The e2e role needs `codedeploy:ListDeployments` and `codedeploy:GetDeployment`
+on the deployment group. Without `ListDeployments` the check says so and waits only while the
+alias's routing is weighted. Empty or `null` waits for nothing. Since 3.149.0 (PLAT-864).
+
 ### Seeding staging before the suite
 
 `seed-profile` takes a `module:object` reference, such as `e2e.seed:PROFILE`, to a

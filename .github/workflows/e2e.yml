@@ -436,6 +436,24 @@ on:
         type: boolean
         required: false
         default: true
+      live-alias-canary:
+        description: >-
+          The lambda-api module's canary output as JSON, naming the CodeDeploy application and
+          deployment group that shift an alias. Before the live alias check, every deployment in
+          flight on that group (Created, Queued, InProgress or Ready) is waited for, up to
+          live-alias-canary-wait-minutes, so a run that starts mid-canary compares the alias after
+          the canary promotes or rolls back. The e2e role needs codedeploy:ListDeployments and
+          GetDeployment on the deployment group; without ListDeployments the check waits only
+          while the alias's routing is weighted. Empty reads the environment variable
+          LAMBDA_CANARY; empty or null there too waits for nothing.
+        type: string
+        required: false
+        default: ""
+      live-alias-canary-wait-minutes:
+        description: "How long the live alias check waits for a canary in flight before it compares anyway. Keep it under timeout-minutes."
+        type: number
+        required: false
+        default: 15
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/hotfix-e2e the hotfix job checks out and runs.
@@ -1517,6 +1535,8 @@ jobs:
           LIVE_ALIAS_TARGETS: ${{ inputs.live-alias-targets }}
           VARIABLE_TARGETS: ${{ vars.LAMBDA_DEPLOY_TARGETS }}
           RECONCILE: ${{ inputs.live-alias-reconcile }}
+          CANARY: ${{ inputs.live-alias-canary != '' && inputs.live-alias-canary || vars.LAMBDA_CANARY }}
+          CANARY_WAIT_MINUTES: ${{ inputs.live-alias-canary-wait-minutes }}
         run: |
           set -euo pipefail
           RECONCILE_FLAG=()
@@ -1528,6 +1548,8 @@ jobs:
             --targets "$LIVE_ALIAS_TARGETS" \
             --variable-targets "$VARIABLE_TARGETS" \
             --api-id "$E2E_API_ID" \
+            --canary "$CANARY" \
+            --canary-wait-minutes "$CANARY_WAIT_MINUTES" \
             "${RECONCILE_FLAG[@]}"
 
       - name: Authenticate the CodeArtifact index for uv
