@@ -24,10 +24,15 @@ Three rules, on top of what actionlint already checks:
 * Every workflow declares top-level `permissions` (or scopes every job itself, or
   is reusable only and so bounded by its caller), and every job that runs `steps:`
   declares `timeout-minutes`.
+* No step calls `actions/upload-artifact` directly unless the upload allowlist gives
+  the reason: `actions/scanned-upload` uploads the same files after scanning them for
+  credentials. No script traces its commands (`set -x`) or prints a variable that
+  holds a secret, and no pytest call shows local variables or long tracebacks,
+  because each of those puts credentials in a log or a report (PLAT-1014).
 
 Findings print as `path:line: message`, and as GitHub annotations when the script
 runs inside GitHub Actions. Warnings come from the report-only gates (the SHA
-requirement and the check-grant rules) and print as `path:line: warning: message`. The exit status is 1 when any error was
+requirement, the check-grant rules and the artifact rules) and print as `path:line: warning: message`. The exit status is 1 when any error was
 found; warnings alone pass.
 """
 
@@ -71,9 +76,27 @@ DEFAULT_GRANT_ALLOWLIST: Final[Path] = (
     Path(__file__).resolve().parent / "check-grant-allowlist.toml"
 )
 EXPRESSION = re.compile(r"\$\{\{.*?\}\}")
+DEFAULT_UPLOAD_ALLOWLIST: Final[Path] = (
+    Path(__file__).resolve().parent / "upload-allowlist.toml"
+)
+UPLOAD_ACTION: Final[str] = "actions/upload-artifact"
+SECRET_EXPRESSION = re.compile(r"\$\{\{[^}]*\b(?:secrets\s*[.\[]|github\.token\b)")
+COMMAND_TRACE = re.compile(
+    r"(?:^|[;&|(]\s*|\s)(?:set|bash|sh)\s+(?:-\w+\s+)*(?:-[a-zA-Z]*x[a-zA-Z]*|-o\s+xtrace)(?=\s|;|$)"
+)
+PRINT_COMMAND = re.compile(
+    r"(?:^|;|&&|\|\||\bthen\b|\bdo\b|\belse\b|\{)\s*(?:echo|printf)\b(?P<rest>.*)"
+)
+QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'")
+REDIRECT = re.compile(r"\||>(?!\s*(?:&|/dev/std))")
+VARIABLE = re.compile(r"\$(?:\{(?P<braced>\w+)(?!\w|:?\+)|(?P<bare>\w+))")
+VERBOSE_PYTEST = re.compile(
+    r"(?:^|\s)(?:--showlocals|--tb(?:=|\s+)(?!(?:short|line|no)\b)\w+)(?=\s|$)"
+)
+SHOW_LOCALS_FLAG = re.compile(r"(?:^|\s)-l(?=\s|$)")
 
 Level = Literal["error", "warning"]
-Gate = Literal["shared-sha", "check-grants"]
+Gate = Literal["shared-sha", "check-grants", "artifact-uploads"]
 
 
 @dataclass(frozen=True)
@@ -143,8 +166,25 @@ class GrantAllowance:
     reason: str
 
 
+@dataclass(frozen=True)
+class UploadAllowance:
+    """One direct `actions/upload-artifact` step the upload allowlist accepts.
+
+    Attributes:
+        repository: The repository, as `owner/name`, lowercased.
+        file: The workflow or action file, relative to the repository root.
+        step: The step's `name`.
+        reason: Why its files cannot hold a credential.
+    """
+
+    repository: str
+    file: str
+    step: str
+    reason: str
+
+
 class AllowlistError(ValueError):
-    """The check-grant allowlist file is malformed."""
+    """An allowlist file is malformed."""
 
 
 @dataclass(frozen=True)
@@ -157,6 +197,7 @@ class Context:
         repository: The repository being linted, as `owner/name`, lowercased; empty
             when unknown, which matches no allowlist entry or canonical place.
         allowances: The check-grant allowlist.
+        uploads: The direct upload allowlist.
         enforced: The report-only gates that fail the run instead of warning.
     """
 
@@ -164,6 +205,7 @@ class Context:
     history: SharedHistory | None = None
     repository: str = ""
     allowances: tuple[GrantAllowance, ...] = ()
+    uploads: tuple[UploadAllowance, ...] = ()
     enforced: frozenset[Gate] = frozenset()
 
 
@@ -625,6 +667,86 @@ def is_action(path: PurePosixPath) -> bool:
     return path.name in ACTION_FILE_NAMES
 
 
+def load_tables(path: Path, table: str) -> list[object]:
+    """Read one array of tables from an allowlist file.
+
+    Args:
+        path: The TOML file.
+        table: The array's name.
+
+    Returns:
+        The entries, not yet validated.
+
+    Raises:
+        AllowlistError: When the file does not parse or the name is not an array.
+    """
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        message = f"cannot read the allowlist {path}: {error}"
+        raise AllowlistError(message) from error
+    entries: object = data.get(table, [])
+    if not isinstance(entries, list):
+        message = f"{path}: `{table}` must be an array of tables"
+        raise AllowlistError(message)
+    return list(entries)
+
+
+def text_fields(where: str, entry: object, keys: Sequence[str]) -> dict[str, str]:
+    """Read the required text fields of one allowlist table.
+
+    Args:
+        where: The entry's place, for the error message.
+        entry: The parsed table.
+        keys: The fields it must have.
+
+    Returns:
+        The stripped text of each field.
+
+    Raises:
+        AllowlistError: When a field is missing, empty or of the wrong type.
+    """
+    if not isinstance(entry, dict):
+        message = f"{where} must be a table"
+        raise AllowlistError(message)
+    fields: dict[str, str] = {}
+    for key in keys:
+        value: object = entry.get(key)
+        if not isinstance(value, str) or not value.strip():
+            message = f"{where} needs a non-empty `{key}`"
+            raise AllowlistError(message)
+        fields[key] = value.strip()
+    return fields
+
+
+def load_uploads(path: Path) -> tuple[UploadAllowance, ...]:
+    """Read the direct upload allowlist.
+
+    Args:
+        path: A TOML file of `[[upload]]` tables, each with `repository`, `file`,
+            `step` and `reason`.
+
+    Returns:
+        The allowances, in file order.
+
+    Raises:
+        AllowlistError: When the file does not parse or an entry is incomplete.
+    """
+    keys = ("repository", "file", "step", "reason")
+    allowances: list[UploadAllowance] = []
+    for index, entry in enumerate(load_tables(path, "upload"), start=1):
+        fields = text_fields(f"{path}: upload {index}", entry, keys)
+        allowances.append(
+            UploadAllowance(
+                repository=fields["repository"].lower(),
+                file=fields["file"],
+                step=fields["step"],
+                reason=fields["reason"],
+            )
+        )
+    return tuple(allowances)
+
+
 def load_allowlist(path: Path) -> tuple[GrantAllowance, ...]:
     """Read the check-grant allowlist.
 
@@ -638,18 +760,9 @@ def load_allowlist(path: Path) -> tuple[GrantAllowance, ...]:
     Raises:
         AllowlistError: When the file does not parse or an entry is incomplete.
     """
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as error:
-        message = f"cannot read the check-grant allowlist {path}: {error}"
-        raise AllowlistError(message) from error
-    entries: object = data.get("grant", [])
-    if not isinstance(entries, list):
-        message = f"{path}: `grant` must be an array of tables"
-        raise AllowlistError(message)
     return tuple(
         parse_allowance(path, index, entry)
-        for index, entry in enumerate(entries, start=1)
+        for index, entry in enumerate(load_tables(path, "grant"), start=1)
     )
 
 
@@ -668,17 +781,8 @@ def parse_allowance(path: Path, index: int, entry: object) -> GrantAllowance:
         AllowlistError: When a field is missing, empty or of the wrong type.
     """
     where = f"{path}: grant {index}"
-    if not isinstance(entry, dict):
-        message = f"{where} must be a table"
-        raise AllowlistError(message)
-    fields: dict[str, str] = {}
-    for key in ("repository", "workflow", "job", "reason"):
-        value: object = entry.get(key)
-        if not isinstance(value, str) or not value.strip():
-            message = f"{where} needs a non-empty `{key}`"
-            raise AllowlistError(message)
-        fields[key] = value.strip()
-    scopes: object = entry.get("permissions")
+    fields = text_fields(where, entry, ("repository", "workflow", "job", "reason"))
+    scopes: object = entry.get("permissions") if isinstance(entry, dict) else None
     if (
         not isinstance(scopes, list)
         or not scopes
@@ -897,6 +1001,144 @@ def canonical_place(required: str) -> str:
     return "WebbPulse/.github's `.github/workflows/e2e.yml`"
 
 
+def scalar_text(node: Node | None) -> str:
+    """Return a scalar node's text.
+
+    Args:
+        node: The node; anything but a scalar yields nothing.
+
+    Returns:
+        The text, or an empty string.
+    """
+    return node.value if isinstance(node, ScalarNode) else ""
+
+
+def steps_with_scopes(document: Node) -> Iterator[tuple[Node, tuple[Node, ...]]]:
+    """Collect every step of a workflow or composite action.
+
+    Args:
+        document: The file's root node.
+
+    Yields:
+        Each step with the nodes whose `env` it sees: the workflow, the job and itself.
+    """
+    for step in sequence_items(mapping_get(mapping_get(document, "runs"), "steps")):
+        yield step, (step,)
+    for _, job in mapping_items(mapping_get(document, "jobs")):
+        for step in sequence_items(mapping_get(job, "steps")):
+            yield step, (document, job, step)
+
+
+def prints_secret(command: str, secrets: frozenset[str]) -> bool:
+    """Tell whether a shell line prints a secret to the log.
+
+    Args:
+        command: One command line, with its continuations joined.
+        secrets: The variables whose value comes from a secret.
+
+    Returns:
+        True for an `echo` or `printf` of a secret expression or variable, unless it
+        masks the value or sends it to a pipe or a file.
+    """
+    match = PRINT_COMMAND.search(command)
+    if match is None or "::add-mask::" in command:
+        return False
+    rest = match["rest"]
+    if REDIRECT.search(QUOTED.sub("", rest)):
+        return False
+    shown = {found["braced"] or found["bare"] for found in VARIABLE.finditer(rest)}
+    return bool(SECRET_EXPRESSION.search(rest)) or not shown.isdisjoint(secrets)
+
+
+def log_problems(step: Node, scopes: tuple[Node, ...]) -> Iterator[tuple[Node, str]]:
+    """Find what would put a credential in a step's log or test report.
+
+    Args:
+        step: The step.
+        scopes: The nodes whose `env` the step sees.
+
+    Yields:
+        The node to report on and what is wrong, at most once per kind.
+    """
+    run = mapping_get(step, "run")
+    script = re.sub(r"\\\n\s*", " ", scalar_text(run))
+    lines = [line for line in script.splitlines() if not line.lstrip().startswith("#")]
+    if run is not None:
+        shell = scalar_text(mapping_get(step, "shell"))
+        if any(COMMAND_TRACE.search(line) for line in (shell, *lines)):
+            yield (
+                run,
+                "the script traces its commands (`set -x`), which prints every expanded secret",
+            )
+        secrets = frozenset(
+            name.value
+            for scope in scopes
+            for name, value in mapping_items(mapping_get(scope, "env"))
+            if SECRET_EXPRESSION.search(scalar_text(value))
+        )
+        if any(prints_secret(line, secrets) for line in lines):
+            yield (
+                run,
+                "the script prints a variable that holds a secret; mask it with `::add-mask::` and do not print it",
+            )
+    message = "pytest shows local variables or long tracebacks, which puts credentials in the log and the junit report; use `--tb=short`"
+    if run is not None and any(
+        "pytest" in line
+        and (VERBOSE_PYTEST.search(line) or SHOW_LOCALS_FLAG.search(line))
+        for line in lines
+    ):
+        yield run, message
+    for key, value in mapping_items(mapping_get(step, "with")):
+        text = scalar_text(value)
+        if "pytest" in key.value and (
+            VERBOSE_PYTEST.search(text) or SHOW_LOCALS_FLAG.search(text)
+        ):
+            yield value, message
+
+
+def artifact_findings(path: str, document: Node, context: Context) -> Iterator[Finding]:
+    """Check that artifacts are scanned and that scripts keep credentials out of logs.
+
+    Args:
+        path: The workflow or action file, relative to the repository root.
+        document: The file's root node.
+        context: The lint context with the upload allowlist.
+
+    Yields:
+        A finding for each direct `actions/upload-artifact` off the allowlist, and for
+        each script or pytest argument that would log a credential.
+    """
+    for _, job in mapping_items(mapping_get(document, "jobs")):
+        for key, value in mapping_items(mapping_get(job, "with")):
+            text = scalar_text(value)
+            if "pytest" in key.value and (
+                VERBOSE_PYTEST.search(text) or SHOW_LOCALS_FLAG.search(text)
+            ):
+                message = f"`{key.value}` makes pytest show local variables or long tracebacks, which puts credentials in the log and the junit report; use `--tb=short`"
+                yield place(path, value, Problem(message, "artifact-uploads"), context)
+    for step, scopes in steps_with_scopes(document):
+        uses = mapping_get(step, "uses")
+        name = scalar_text(mapping_get(step, "name")).strip()
+        allowed = any(
+            (entry.repository, entry.file, entry.step)
+            == (context.repository, path, name)
+            for entry in context.uploads
+        )
+        if (
+            uses is not None
+            and scalar_text(uses).partition("@")[0].strip().lower() == UPLOAD_ACTION
+            and not allowed
+        ):
+            message = (
+                f"`{UPLOAD_ACTION}` uploads files nothing has scanned for credentials; use "
+                "WebbPulse/.github/actions/scanned-upload, or add the step to "
+                "upload-allowlist.toml with the reason (PLAT-1014)"
+            )
+            yield place(path, uses, Problem(message, "artifact-uploads"), context)
+        for node, message in log_problems(step, scopes):
+            yield place(path, node, Problem(message, "artifact-uploads"), context)
+
+
 def place(path: str, node: Node, problem: Problem, context: Context) -> Finding:
     """Turn a problem into a finding on the node's line.
 
@@ -952,6 +1194,7 @@ def lint_file(root: Path, path: PurePosixPath, context: Context) -> list[Finding
         problem = tooling_ref_problem(node, context.history)
         if problem is not None:
             findings.append(place(str(path), node, problem, context))
+    findings.extend(artifact_findings(str(path), document, context))
     if workflow:
         findings.extend(structure_findings(str(path), document))
         findings.extend(grant_findings(str(path), document, context))
@@ -1043,6 +1286,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="false",
         help="Whether check-grant and required-name findings fail instead of warning.",
     )
+    parser.add_argument(
+        "--upload-allowlist", type=Path, default=DEFAULT_UPLOAD_ALLOWLIST
+    )
+    parser.add_argument(
+        "--enforce-artifact-uploads",
+        default="false",
+        help="Whether direct uploads and scripts that log credentials fail instead of warning.",
+    )
     arguments = parser.parse_args(argv)
     root: Path = arguments.repo_root
     shared_history: Path | None = arguments.shared_history
@@ -1056,8 +1307,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         enforced.add("shared-sha")
     if parse_flag(arguments.enforce_check_grants):
         enforced.add("check-grants")
+    if parse_flag(arguments.enforce_artifact_uploads):
+        enforced.add("artifact-uploads")
     try:
         allowances = load_allowlist(arguments.grant_allowlist)
+        uploads = load_uploads(arguments.upload_allowlist)
     except AllowlistError as error:
         print(
             f"::error::{error}" if os.environ.get("GITHUB_ACTIONS") == "true" else error
@@ -1068,6 +1322,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         history=history,
         repository=str(arguments.repository).strip().lower(),
         allowances=allowances,
+        uploads=uploads,
         enforced=frozenset(enforced),
     )
     annotate = os.environ.get("GITHUB_ACTIONS") == "true"

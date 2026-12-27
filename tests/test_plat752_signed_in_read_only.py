@@ -267,8 +267,8 @@ def test_a_full_run_ignores_the_opt_in_quietly(tmp_path: Path) -> None:
     assert "::notice::" not in stdout
 
 
-def test_the_password_reaches_only_the_suite_step() -> None:
-    """Only the suite step reads the password secret's value; checks see only whether it is set."""
+def test_the_password_reaches_only_the_suite_and_the_junit_scan() -> None:
+    """Only the suite and the scan that looks for it read the secret; checks see only whether it is set."""
     steps = suite_job()["steps"]
     assert isinstance(steps, list)
     readers = [
@@ -277,7 +277,7 @@ def test_the_password_reaches_only_the_suite_step() -> None:
         if isinstance(step, dict)
         and "&& secrets.E2E_USER_PASSWORD ||" in str(step.get("env", ""))
     ]
-    assert readers == ["Run the suite"]
+    assert readers == ["Run the suite", "Upload the junit report"]
 
 
 def test_the_suite_step_exports_the_password_only_when_signed_in(tmp_path: Path) -> None:
@@ -303,6 +303,7 @@ def test_browser_artifacts_are_not_uploaded_when_signed_in(read_only: str, signe
     """No traces, videos, screenshots or storage state leave a signed-in read-only run."""
     condition = str(suite_step("Upload the browser artifacts")["if"])
     context = {
+        "steps.tooling.outcome": "success",
         "steps.scrub.outcome": "success",
         "steps.deploy-recheck.outputs.yield": "",
         "needs.gate.outputs.read-only": read_only,

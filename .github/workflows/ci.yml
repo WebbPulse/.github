@@ -496,11 +496,104 @@ jobs:
       - name: Run the action and workflow test suites
         run: python -m pytest actions tests -q
 
+  scanned-upload:
+    name: Scan and upload a test artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SYNTHETIC_VALUE: synthetic+value/for-the-scan
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the credential names with webbpulse
+        run: python3 -I actions/scanned-upload/check_names_sync.py
+
+      - name: Write one clean and one dirty report
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/clean" "$RUNNER_TEMP/dirty"
+          echo '<testsuite tests="1"/>' > "$RUNNER_TEMP/clean/junit.xml"
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import urllib.parse
+          import zipfile
+
+          value = urllib.parse.quote(os.environ["SYNTHETIC_VALUE"], safe="")
+          with zipfile.ZipFile(pathlib.Path(os.environ["RUNNER_TEMP"], "dirty", "trace.zip"), "w") as archive:
+              archive.writestr("log.txt", f"text {value} text")
+          PY
+
+      - name: Upload the clean report
+        id: clean
+        uses: ./actions/scanned-upload
+        with:
+          name: scanned-upload-clean
+          path: ${{ runner.temp }}/clean
+          known-secret-env: SYNTHETIC_VALUE
+          enforce: "true"
+          retention-days: "1"
+          if-no-files-found: error
+
+      - name: Withhold the dirty report and pass
+        id: reported
+        uses: ./actions/scanned-upload
+        with:
+          name: scanned-upload-dirty
+          path: ${{ runner.temp }}/dirty
+          known-secret-env: SYNTHETIC_VALUE
+          retention-days: "1"
+
+      - name: Withhold the dirty report and fail
+        id: enforced
+        continue-on-error: true
+        uses: ./actions/scanned-upload
+        with:
+          name: scanned-upload-dirty
+          path: ${{ runner.temp }}/dirty
+          known-secret-env: SYNTHETIC_VALUE
+          enforce: "true"
+          retention-days: "1"
+
+      - name: Download the clean artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-upload-clean
+          path: ${{ runner.temp }}/downloaded
+
+      - name: Look for the withheld artifact
+        id: withheld
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: scanned-upload-dirty
+          path: ${{ runner.temp }}/withheld
+
+      - name: Check that only the clean report was uploaded
+        env:
+          CLEAN: ${{ steps.clean.outputs.clean }}
+          REPORTED_CLEAN: ${{ steps.reported.outputs.clean }}
+          ENFORCED_CLEAN: ${{ steps.enforced.outputs.clean }}
+          ENFORCED_OUTCOME: ${{ steps.enforced.outcome }}
+          WITHHELD_OUTCOME: ${{ steps.withheld.outcome }}
+        run: |
+          set -euo pipefail
+          test "$CLEAN" = true
+          test -z "$REPORTED_CLEAN"
+          test -z "$ENFORCED_CLEAN"
+          test "$ENFORCED_OUTCOME" = failure
+          test "$WITHHELD_OUTCOME" = failure
+          find "$RUNNER_TEMP/downloaded" -type f -name junit.xml -exec cmp {} "$RUNNER_TEMP/clean/junit.xml" \; -print | grep -q .
+          test -z "$(find "$RUNNER_TEMP" -maxdepth 1 -name 'scanned-upload-*')"
+
   all-checks-passed:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, semgrep-org-rules, standards-org-semgrep, action-tests]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, semgrep-org-rules, standards-org-semgrep, action-tests, scanned-upload]
     if: always()
     steps:
       - name: Check out the all-needs-passed action

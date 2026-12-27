@@ -1,0 +1,23 @@
+[[upload]]
+repository = "WebbPulse/.github"
+file = "actions/scanned-upload/action.yml"
+step = "Upload the scanned copy"
+reason = "The one place that uploads test output, after the scan."
+
+[[upload]]
+repository = "WebbPulse/.github"
+file = ".github/workflows/container-image.yml"
+step = "Upload the image manifest"
+reason = "One JSON file this workflow writes from image names, tags and digests."
+
+[[upload]]
+repository = "WebbPulse/.github"
+file = ".github/workflows/lambda-domains-deploy.yml"
+step = "Upload the function image map"
+reason = "One JSON file this workflow writes from function names and image digests."
+
+[[upload]]
+repository = "WebbPulse/.github"
+file = ".github/workflows/mutation.yml"
+step = "Store this run's score as the next baseline"
+reason = "One JSON file of mutation counts that mutation_score.py writes."

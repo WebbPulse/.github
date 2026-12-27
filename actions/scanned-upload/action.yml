@@ -1,0 +1,77 @@
+name: Scanned upload
+description: >-
+  Uploads test output as an artifact only after scanning every file, archives included,
+  for credentials. On any hit or scan error nothing is uploaded, whatever `enforce` says.
+  The report names the file, the rule and the count, never what matched. Pass the job's
+  own secrets in the step's `env:` and list the variables' names in `known-secret-env`.
+  Call it with `if: always()` to keep the output of a failed run. It uses the system
+  Python of an `ubuntu-latest` runner, 3.12 or later, whatever version the job set up.
+
+inputs:
+  name:
+    description: "The artifact's name."
+    required: true
+  path:
+    description: "Files, directories and globs to upload, one per line. Exclusions are not supported."
+    required: true
+  known-secret-env:
+    description: >-
+      Names, never values, of environment variables that hold this job's secrets,
+      separated by commas or whitespace. A named variable that is unset or empty fails
+      the job.
+    required: false
+    default: ""
+  enforce:
+    description: >-
+      Whether withholding the artifact also fails the job. "false", the default, warns
+      and passes. The artifact is withheld either way.
+    required: false
+    default: "false"
+  retention-days:
+    description: "How many days to keep the artifact."
+    required: false
+    default: "7"
+  if-no-files-found:
+    description: "What to do when nothing matches path: warn, error or ignore."
+    required: false
+    default: "warn"
+  overwrite:
+    description: "Whether to replace an artifact of the same name."
+    required: false
+    default: "false"
+
+outputs:
+  clean:
+    description: "`true` when the scan passed, and empty when the artifact was withheld."
+    value: ${{ steps.scan.outputs.clean }}
+
+runs:
+  using: composite
+  steps:
+    - name: Scan the files for credentials
+      id: scan
+      if: always()
+      shell: bash
+      env:
+        SCAN_PATHS: ${{ inputs.path }}
+        SCAN_KNOWN_SECRET_ENV: ${{ inputs.known-secret-env }}
+        SCAN_ENFORCE: ${{ inputs.enforce }}
+        SCAN_SCRIPT: ${{ github.action_path }}/scan.py
+      run: /usr/bin/python3 -I "$SCAN_SCRIPT"
+
+    - name: Upload the scanned copy
+      if: always() && steps.scan.outputs.clean == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.name }}
+        path: ${{ steps.scan.outputs.staged }}
+        retention-days: ${{ inputs.retention-days }}
+        if-no-files-found: ${{ inputs.if-no-files-found }}
+        overwrite: ${{ inputs.overwrite }}
+
+    - name: Delete the scanned copy
+      if: always() && steps.scan.outputs.staged != ''
+      shell: bash
+      env:
+        STAGED: ${{ steps.scan.outputs.staged }}
+      run: rm -rf -- "$STAGED"
