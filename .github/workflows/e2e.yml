@@ -31,7 +31,8 @@ on:
           gate evaluates each listed workflow's push filters at that commit against the pushed
           diff: a match waits for that deploy to start and yields to it, and no match means
           nothing deploys the commit, so the push run owns the suite and verifies what is
-          already deployed. A deploy is checked for again after the terraform-workspaces
+          already deployed, unless the latest finished run of a listed deploy on the branch
+          did not succeed, which publishes the check as a failure instead. A deploy is checked for again after the terraform-workspaces
           wait. Empty disables the sibling wait and every workflow_run or push trigger owns
           its own suite.
         type: string
@@ -826,6 +827,18 @@ jobs:
             done
             if [ -n "$ACTIVE" ]; then
               echo "::warning::Still waiting on ${ACTIVE} after $(( SETTLE_ATTEMPTS * SETTLE_POLL_SECONDS )) seconds; the suite runs against whatever is deployed now."
+            fi
+
+            if ! DEPLOYS=$(branch_deploys "$FALLBACK_BRANCH"); then
+              echo "::warning::GitHub did not list the deploy runs on ${FALLBACK_BRANCH}, so this push run owns the suite and verifies whatever is deployed now."
+              emit true "$SHA" "$ENVIRONMENT"
+              exit 0
+            fi
+            STALE=$(jq -c '[.[] | select(.status == "completed")]' <<<"$DEPLOYS" | stale_deploy)
+            if [ -n "$STALE" ]; then
+              echo "::error::${STALE}, the latest finished run of that deploy on ${FALLBACK_BRANCH}, so ${ENVIRONMENT} does not hold ${SHA} and the suite does not run. This run publishes the failed check on ${SHA}."
+              emit false "$SHA" "$ENVIRONMENT" "$STALE"
+              exit 0
             fi
 
             emit true "$SHA" "$ENVIRONMENT"
