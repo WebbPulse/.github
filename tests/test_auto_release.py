@@ -1290,7 +1290,7 @@ def test_a_failed_ancestry_check_fails_loudly_and_lifts_the_freeze() -> None:
 
 
 def test_a_release_with_workflow_changes_is_left_for_an_orchestrator() -> None:
-    """The release App holds no Workflows permission, so it never tries such a merge."""
+    """The nightly merger leaves a release that changes a workflow to an orchestrator."""
     api = FakeGitHub(
         merge_bodies(files=[{"filename": "app/main.py"}, {"filename": ".github/workflows/ci.yml"}])
     )
@@ -2472,7 +2472,6 @@ def test_promote_merges_a_green_release_then_makes_the_newer_green_commit_due(
     assert values["result"] == "due"
     assert values["mode"] == "live"
     assert values["open"] == "true"
-    assert values["hold"] == ""
     assert values["merged-sha"].startswith("1111111")
     assert values["sha"] == NEWER
     assert values["title"] == "STUP-960: Release 2026-12-09"
@@ -2504,41 +2503,32 @@ def test_promote_reports_a_held_release_and_cuts_no_new_one(
     assert "| merge-state | FAIL |" in text
 
 
-@pytest.mark.parametrize(
-    ("files", "named"),
-    [
-        ((".github/workflows/ci.yml", "app/main.py"), ".github/workflows/ci.yml"),
-        (tuple(f"app/{index}.py" for index in range(planner.COMPARE_FILE_LIMIT)), "or more files"),
-    ],
-    ids=["workflow-file", "diff-too-large"],
-)
-def test_promote_holds_a_due_release_that_changes_a_workflow_but_still_opens_it(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    files: tuple[str, ...],
-    named: str,
+def test_promote_merges_a_green_release_that_changes_a_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Its own token cannot merge workflow changes, so it is opened for an orchestrator."""
-    api = FakeGitHub(responses() | green(NEW) | diff(NEW, *files))
+    """SEC reviews workflow changes before staging, so promote holds none of them back."""
+    workflow: list[dict[str, object]] = [
+        {"filename": "app/main.py"},
+        {"filename": ".github/workflows/ci.yml"},
+    ]
+    api = FakeGitHub(
+        merge_bodies(files=workflow)
+        | responses(pulls=[RELEASE_PULL])
+        | green(NEWER)
+        | diff(NEWER, ".github/workflows/deploy.yml")
+    )
+    merger = PromotingMerger(api)
 
-    code, values, text = promote(tmp_path, monkeypatch, api)
-
-    warning = capsys.readouterr().out
-    expected = f"::warning::{REPO}: release of {NEW[:7]} held by workflow-changes."
-    assert expected in warning
+    code, values, text = promote(tmp_path, monkeypatch, api, merger=merger)
 
     assert code == 0
-    assert values["result"] == "held"
-    assert values["merged-sha"] == ""
+    assert merger.merges == [(REPO, 50, NEW)]
+    assert values["result"] == "due"
     assert values["open"] == "true"
-    assert values["hold"] == "workflow-changes"
-    assert values["sha"] == NEW
-    assert json.loads(values["release"])["sha"] == NEW
-    assert "Opened for an orchestrator merge: held by workflow-changes." in text
-    assert "| workflow-changes | FAIL |" in text
-    assert named in text
-    assert api.writes == []
+    assert values["sha"] == NEWER
+    assert "hold" not in values
+    assert "workflow-changes" not in text
+    assert "::warning::" not in capsys.readouterr().out
 
 
 def test_every_status_the_merger_posts_is_the_release_freeze(

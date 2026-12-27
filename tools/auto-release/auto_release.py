@@ -1584,10 +1584,11 @@ def release_freeze_gate(api: GitHub, repository: str, shas: dict[str, str]) -> G
 
 
 def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
-    """Refuse a release that changes a workflow, since the release App holds no Workflows.
+    """Hold a nightly release that changes a workflow for an orchestrator merge.
 
-    SEC-30 keeps the Workflows permission off the release App, so GitHub would reject its
-    merge of such a release. An orchestrator merges those instead.
+    SEC-30 keeps the Workflows permission off the release App. GitHub does not refuse such
+    a merge, so this gate is the policy that keeps the nightly merger off workflow changes.
+    The promote stage leaves it out: SEC reviews every workflow change before staging.
 
     Args:
         api: The GitHub client.
@@ -1950,6 +1951,8 @@ def merge_repository(
     mode: Mode,
     merger: Merger,
     applies: ApplyLookup | None = None,
+    *,
+    workflow_gate: bool = True,
 ) -> MergeReport:
     """Judge and, when every gate holds, merge one repository's open release.
 
@@ -1960,6 +1963,8 @@ def merge_repository(
             repository whose auto_merge is `dry-run` is always judged as a dry run.
         merger: How the merge is made.
         applies: Where the staging apply is read; None reads the plane's check runs.
+        workflow_gate: Whether a release that changes a workflow is held for an
+            orchestrator merge.
 
     Returns:
         The report.
@@ -2006,8 +2011,9 @@ def merge_repository(
             known_good_gate(api, target, head_sha, applies or PlaneCheckRuns(api)),
             merge_state_gate(pull),
             production_plan_gate(api, target, head_sha),
-            workflow_changes_gate(api, repository, head_sha),
         ]
+        if workflow_gate:
+            gates.append(workflow_changes_gate(api, repository, head_sha))
         if not all(gate.passed for gate in gates):
             if live:
                 upsert_gate_comment(api, repository, number, gate_comment(gates))
@@ -2420,7 +2426,6 @@ class Promotion:
         detail: A sentence explaining the result.
         merge: The merger's report on the open release, when the merger ran.
         decision: The planner's decision, when the planner ran.
-        opening: The gate that kept a due release from being opened, when one did.
     """
 
     repository: str
@@ -2429,7 +2434,6 @@ class Promotion:
     detail: str
     merge: MergeReport | None = None
     decision: Decision | None = None
-    opening: Gate | None = None
 
 
 def promote_outcome(report: MergeReport, decision: Decision) -> PromoteOutcome:
@@ -2473,9 +2477,8 @@ def promote_repository(
 
     The planner runs after the merger and reads the compare and pull requests afresh, so a
     release merged in this pass is followed by the newest green commit after it. It runs
-    without the once-a-day rule. A due release whose diff from main changes a workflow is
-    held: the repository's own token can never hold the Workflows permission, so GitHub
-    would refuse its merge. It is still opened, for an orchestrator to merge.
+    without the once-a-day rule. A release that changes a workflow is merged like any
+    other: SEC reviews every workflow change before it reaches staging.
 
     Args:
         api: The GitHub client; in live mode it can write the repository.
@@ -2496,7 +2499,7 @@ def promote_repository(
         )
     mode = merge_mode(mode, target["auto_merge"])
     try:
-        report = merge_repository(api, target, mode, merger, applies)
+        report = merge_repository(api, target, mode, merger, applies, workflow_gate=False)
     except (ApiError, ReleaseInvariantError) as error:
         return Promotion(repository, "error", mode, str(error))
     try:
@@ -2507,18 +2510,7 @@ def promote_repository(
     detail = decision.detail
     if report.outcome != "no-release":
         detail = f"{report.detail} {detail}"
-    if outcome != "due" or decision.sha is None:
-        return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
-    try:
-        opening = workflow_changes_gate(api, repository, decision.sha)
-    except ApiError as error:
-        return Promotion(repository, "error", mode, str(error), merge=report, decision=decision)
-    if opening.passed:
-        return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
-    held = f"{detail} Opened for an orchestrator merge: held by {opening.name}. {opening.detail}"
-    return Promotion(
-        repository, "held", mode, held, merge=report, decision=decision, opening=opening
-    )
+    return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
 
 
 def github_outputs(values: dict[str, str]) -> str:
@@ -2549,21 +2541,17 @@ def promote_outputs(promotion: Promotion) -> dict[str, str]:
 
     Returns:
         `result`, `mode`, `merged-sha`, the merge commit on main when this pass merged a
-        release and empty otherwise, `open`, whether a release pull request should be
-        opened, and `hold`, the gate that keeps an opened release from auto-merging. When
-        `open` is true, also `sha`, `title`, `supersede`, `notes` and `release`, the matrix
-        entry the plan stage writes, as JSON. A release held only by `workflow-changes` is
-        still opened, so an orchestrator can merge it and the merger's gate comment names it.
+        release and empty otherwise, and `open`, whether a release pull request should be
+        opened. When `open` is true, also `sha`, `title`, `supersede`, `notes` and
+        `release`, the matrix entry the plan stage writes, as JSON.
     """
     merged = promotion.merge.merge_sha if promotion.merge is not None else None
-    hold = promotion.opening.name if promotion.opening is not None else ""
-    opens = promotion.outcome == "due" or bool(hold)
+    opens = promotion.outcome == "due"
     values = {
         "result": promotion.outcome,
         "mode": promotion.mode,
         "merged-sha": merged or "",
         "open": json.dumps(opens and promotion.decision is not None),
-        "hold": hold,
     }
     if not opens or promotion.decision is None:
         return values
@@ -2599,8 +2587,6 @@ def promote_summary(promotion: Promotion) -> str:
         lines.append(merge_summary(promotion.merge, promotion.mode))
     if promotion.decision is not None:
         lines.append(summary([promotion.decision], promotion.mode))
-    if promotion.opening is not None:
-        lines.append(gate_table([promotion.opening]))
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
@@ -2652,12 +2638,6 @@ def _promote(
         for gate in promotion.merge.gates:
             state = "pass" if gate.passed else "FAIL"
             sys.stdout.write(f"  {gate.name}: {state}. {gate.detail}\n")
-    if promotion.opening is not None and promotion.decision is not None:
-        sha = (promotion.decision.sha or "")[:7]
-        sys.stdout.write(
-            f"::warning::{promotion.repository}: release of {sha} held by "
-            f"{promotion.opening.name}. {promotion.opening.detail}\n"
-        )
     if promotion.decision is not None:
         for verdict in promotion.decision.left_behind:
             sys.stdout.write(f"  left behind {verdict.sha[:7]}: {'; '.join(verdict.reasons)}\n")
