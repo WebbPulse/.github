@@ -797,8 +797,8 @@ def test_auto_merge_and_workspaces_are_optional_and_off_by_default(tmp_path: Pat
     assert loaded["production_workspace"] is None
 
 
-def test_the_shipped_config_merges_every_product_live() -> None:
-    """Each product auto-merges live; only CarModPicker allowlists its car generation seed re-run."""
+def test_the_shipped_config_merges_every_product_live_except_waxtrail() -> None:
+    """Only Waxtrail is held; only CarModPicker allowlists its car generation seed re-run."""
     targets = planner.load_targets(TOOL / "repos.json")
     assert sorted(entry["repository"].split("/")[1] for entry in targets) == sorted(
         [
@@ -809,11 +809,14 @@ def test_the_shipped_config_merges_every_product_live() -> None:
             "WebbPulse-Terraform",
             "Flagvane",
             "Watchlamp",
+            "Waxtrail",
             "Spanwake",
         ]
     )
     assert all(entry["repository"].startswith("WebbPulse/") for entry in targets)
-    assert all(entry["auto_merge"] == "live" for entry in targets)
+    modes = {entry["repository"]: entry["auto_merge"] for entry in targets}
+    assert modes.pop("WebbPulse/Waxtrail") == "off"
+    assert set(modes.values()) == {"live"}
     allowlists = {entry["repository"]: entry["plan_allowlist"] for entry in targets}
     car_allowlist = allowlists.pop("WebbPulse/CarModPicker")
     assert car_allowlist == ("aws_lambda_invocation.car_generation_seed",)
@@ -3408,14 +3411,13 @@ def test_the_enroll_stage_reports_without_failing(
 
 
 def test_the_shipped_config_excludes_the_products_kept_out_on_purpose() -> None:
-    """Omnissiah, Waxtrail and the provider are excluded with reasons."""
+    """Omnissiah and the provider are excluded with reasons."""
     config = TOOL / "repos.json"
 
     excluded = {entry.repository: entry.reason for entry in planner.load_exclusions(config)}
 
     assert sorted(excluded) == [
         "WebbPulse/Omnissiah",
-        "WebbPulse/Waxtrail",
         "WebbPulse/terraform-provider-webbpulse",
     ]
     assert all(excluded.values())
