@@ -381,7 +381,7 @@ jobs:
         uses: ./.python-ci-shard-tooling/actions/affected-domains
         with:
           working-directory: ${{ inputs.working-directory }}
-          base-from-event: "true"
+          base-from-event: ${{ github.event_name == 'push' && 'false' || 'true' }}
           head: ${{ github.sha }}
           mode: ci
 

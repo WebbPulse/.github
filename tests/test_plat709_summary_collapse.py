@@ -153,10 +153,18 @@ def test_discover_works_out_affected_domains_like_the_product_job() -> None:
     assert step["uses"] == "./.python-ci-shard-tooling/actions/affected-domains"
     assert step["with"] == {
         "working-directory": "${{ inputs.working-directory }}",
-        "base-from-event": "true",
+        "base-from-event": "${{ github.event_name == 'push' && 'false' || 'true' }}",
         "head": "${{ github.sha }}",
         "mode": "ci",
     }
+
+
+def test_discover_runs_every_domain_on_push() -> None:
+    """A push leaves the base unknown so staging and main pushes run the whole suite and record every duration."""
+    step = discover_step("Work out the affected domains")
+    expression = step["with"]["base-from-event"]
+    assert expression.startswith("${{ github.event_name == 'push' && 'false'")
+    assert expression.endswith("|| 'true' }}")
 
 
 def test_discover_fetches_history_only_for_affected_domains() -> None:
