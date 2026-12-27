@@ -80,8 +80,8 @@ out at `tooling-ref`. Since 3.126.0 (PLAT-722).
 | `Security` | `security-commands` non empty | |
 | `Tests (<domain>)` | one per discovered domain, after `domains-filter` | `fail-fast: false`, so a two-domain break needs one run, not two. |
 | `Tests (shared)` | `run-shared` is true | Everything outside the domain directories. Whole suite when there are none. |
-| `Tests (<group> <k>/<n>)` | a group listed in `pytest-shards` | Replaces that group's single job with `n` duration-balanced shards. Since 3.118.0. |
-| `Test durations` | `pytest-shards` is set | Merges each shard's recorded per-file durations over the committed file and uploads them as the `pytest-durations` artifact, with the slowest files in the job summary. Not a need of `all-checks-passed`. Since 3.118.0. |
+| `Tests (<group> <k>/<n>)` | a group listed in `pytest-shards`, or sized by `pytest-shard-target-seconds` | Replaces that group's single job with `n` duration-balanced shards. Since 3.118.0; sized from recorded durations since 3.151.0. |
+| `Test durations` | `pytest-shards` or `pytest-shard-target-seconds` is set | Merges each shard's recorded per-file durations over the ones the run planned from, saves them to the Actions cache on push, schedule and workflow_dispatch runs, and uploads them as the `pytest-durations-<scope>` artifact, with the slowest files in the job summary. Not a need of `all-checks-passed`. Since 3.118.0. |
 | `Coverage gate` | `coverage_min_lines` or `coverage_min_branches` non empty, and no shard failed | Combines every shard's coverage.py data, writes a job summary table of the line and branch totals, and fails below a threshold. Gated only when the whole suite ran: with `domains-filter` set or `run-shared` false it reports without failing. |
 | `Property tests` | `property_tests` is true | Runs the tests marked `property` with the `tools/property-tests` pytest plugin and `--hypothesis-seed` set to the seed in the log and job summary. Since 3.61.0. |
 | `all-checks-passed` | always | The context to require. Runs [`actions/all-needs-passed`](#actionsall-needs-passed) on every job above: a failed or cancelled job fails it, and a skipped one passes unless `required-when-changed` says its area changed. Since 3.68.0 (PLAT-392). See [Merging: auto-merge on green](#merging-auto-merge-on-green). |
@@ -272,11 +272,34 @@ Sharding splits by file, so one file can never finish faster than its own durati
 xdist worker, and with `--dist=loadfile` that is the floor of its shard. Discovery warns when
 a file takes longer than its share, `total / (shards x workers)`, and names the file to split.
 
-**Refreshing the durations.** Each shard records per-file seconds from its JUnit report. The
-`Test durations` job merges them over the committed file, drops files that no longer exist,
-and uploads the result as the `pytest-durations` artifact. Commit it to
-`pytest-durations-file` when the shards drift out of balance; a pull request run that only ran
-some groups still yields a complete file, since unrun groups keep their committed values.
+**Sizing the shards from recorded durations.** Set a target instead of counts:
+
+```yaml
+    with:
+      pytest-shard-target-seconds: "180"
+```
+
+Every group with recorded durations then gets `ceil(seconds / (workers x target))` shards,
+capped by `pytest-max-shards` (default 8), the group's file count, and
+`pytest-max-total-shards` (default 24) across all running groups, which takes shards from the
+group whose shards stay shortest. A small group keeps one job, since every extra job costs a
+runner start, a queue wait and an install. A group with no recorded durations falls back to
+its `pytest-shards` count, or one job, which is the behaviour without a target. Discovery
+warns about any file slower than the target on its own, and writes the plan to its job
+summary.
+
+**Where the durations come from.** Each shard records per-file seconds from its JUnit
+report, and the `Test durations` job merges them over the ones the run planned from and drops
+files that no longer exist. Push, schedule and workflow_dispatch runs save the result to the
+Actions cache under `pytest-durations-<scope>-<run id>-<attempt>`, `<scope>` being
+`working-directory` with every other character turned into `-`. `Discover domains` restores
+the newest entry; a pull request can only read its base and default branch entries, so it
+never plans from its own or a fork's timings, and no token scope is needed. With no cache
+entry it uses the committed `pytest-durations-file`, and with neither every file weighs the
+same. Discovery shares the exact durations it planned from with the shards as the
+`pytest-shard-durations-<scope>` artifact, so plan and selection always agree. A caller whose
+CI runs only on `pull_request` records nothing: add a `push` trigger on `staging` or the
+default branch.
 
 ### Inputs
 
@@ -292,7 +315,10 @@ some groups still yields a complete file, since unrun groups keep their committe
 | `pytest-args` | string | `""` | Appended to every pytest run. **Not for paths.** |
 | `pytest-workers` | string | `auto` | Value for xdist `-n`. Empty omits `-n` for a suite that is not xdist safe. |
 | `pytest-shards` | string | `""` | JSON object of group names (a domain, or `shared`) to shard counts from 1 to 32, such as `{"integrations": 3, "shared": 2}`. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps one job per group. Since 3.118.0 (PLAT-706). |
-| `pytest-durations-file` | string | `.test_durations` | Per-file seconds the shards balance by, relative to `working-directory`. Since 3.118.0 (PLAT-706). |
+| `pytest-durations-file` | string | `.test_durations` | Per-file seconds the shards balance by when the Actions cache holds none, relative to `working-directory`. Since 3.118.0 (PLAT-706). |
+| `pytest-shard-target-seconds` | string | `""` | Seconds of test time per worker one shard should take, such as `180`. Sizes every group with recorded durations. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps the `pytest-shards` counts. Since 3.151.0 (PLAT-875). |
+| `pytest-max-shards` | string | `8` | Most shards the target gives one group, 1 to 32. Since 3.151.0 (PLAT-875). |
+| `pytest-max-total-shards` | string | `24` | Most shards the target gives all running groups together; `0` is no limit. Since 3.151.0 (PLAT-875). |
 | `coverage-source` | string | `app` | Package measured by coverage. |
 | `coverage_min_lines` | string | `""` | Minimum combined line coverage, 0 to 100. At or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
 | `coverage_min_branches` | string | `""` | Minimum combined branch coverage, 0 to 100. Setting it adds `--cov-branch` to every shard. Empty turns the gate off. Since 3.60.0. |

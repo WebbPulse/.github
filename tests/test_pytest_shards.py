@@ -296,7 +296,7 @@ def test_test_jobs_take_their_matrix_from_discover() -> None:
         assert job["strategy"]["matrix"]["include"] == f"${{{{ fromJson(needs.discover.outputs.{output}) }}}}"
         assert outputs[output] == f"${{{{ steps.shards.outputs.{output} || steps.domains.outputs.{output} }}}}"
     plan_step = next(step for step in jobs["discover"]["steps"] if step.get("id") == "shards")
-    assert plan_step["if"] == "inputs.pytest-shards != ''"
+    assert plan_step["if"] == "(inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')"
 
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
@@ -328,8 +328,9 @@ def test_durations_job_does_not_gate_the_run() -> None:
     """The durations merge runs only for opted-in callers and is not one of the gate's needs."""
     jobs = workflow()["jobs"]
     job = jobs["test-durations"]
-    assert job["needs"] == ["domain-tests", "shared-tests"]
+    assert job["needs"] == ["discover", "domain-tests", "shared-tests"]
     assert "inputs.pytest-shards != ''" in job["if"]
+    assert "inputs.pytest-shard-target-seconds != ''" in job["if"]
     assert job["permissions"] == {"contents": "read"}
     assert "test-durations" not in jobs["all-checks-passed"]["needs"]
     assert jobs["all-checks-passed"]["needs"] == [

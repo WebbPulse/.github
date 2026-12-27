@@ -70,12 +70,39 @@ on:
       pytest-durations-file:
         description: >-
           Per-file test durations in seconds, a JSON object relative to working-directory,
-          that pytest-shards balances by. pytest-split's per-test format is also read. A
-          missing file, or a file it does not list, weighs the mean of the listed files.
-          Refresh it from the `pytest-durations` artifact the `Test durations` job uploads.
+          that the shards are balanced by when the Actions cache holds no recorded
+          durations. pytest-split's per-test format is also read. A missing file, or a file
+          it does not list, weighs the mean of the listed files.
         type: string
         required: false
         default: ".test_durations"
+      pytest-shard-target-seconds:
+        description: >-
+          Seconds of test time one pytest shard should take, such as `180`. When set, every
+          group with recorded durations gets as many `Tests (<group> <k>/<n>)` jobs as keep
+          its recorded seconds divided by the xdist workers under this target, capped by
+          pytest-max-shards, pytest-max-total-shards and the group's file count. A group with
+          no recorded durations falls back to its pytest-shards count, or one job. Durations
+          are recorded by every run and saved to the Actions cache only by push, schedule and
+          workflow_dispatch runs, so pull requests plan from their base or default branch's
+          timings and never from their own. Empty, the default, keeps the pytest-shards counts.
+        type: string
+        required: false
+        default: ""
+      pytest-max-shards:
+        description: >-
+          The most shards pytest-shard-target-seconds gives one group, from 1 to 32.
+        type: string
+        required: false
+        default: "8"
+      pytest-max-total-shards:
+        description: >-
+          The most shards pytest-shard-target-seconds gives all running groups together,
+          which keeps a run within the runner concurrency. Shards are taken from the group
+          whose shards stay shortest, and no group drops below one job. `0` means no limit.
+        type: string
+        required: false
+        default: "24"
       coverage-source:
         description: "Package or directory measured by coverage."
         type: string
@@ -255,6 +282,7 @@ jobs:
       domain-shards: ${{ steps.shards.outputs.domain-shards || steps.domains.outputs.domain-shards }}
       shared-shards: ${{ steps.shards.outputs.shared-shards || steps.domains.outputs.shared-shards }}
       run-shared: ${{ inputs.affected-domains && steps.affected.outputs.shared || 'true' }}
+      scope: ${{ steps.scope.outputs.scope }}
     steps:
       - name: Check the input combinations
         shell: bash
@@ -265,14 +293,15 @@ jobs:
           DOMAINS_FILTER: ${{ inputs.domains-filter }}
           TEST_GROUPS: ${{ inputs.test-groups }}
           PYTEST_SHARDS: ${{ inputs.pytest-shards }}
+          SHARD_TARGET: ${{ inputs.pytest-shard-target-seconds }}
           RUN_SHARED: ${{ inputs.run-shared }}
         run: |
           set -euo pipefail
           case "$TEST_GROUPS" in
             domains) ;;
             single)
-              if [ -n "${PYTEST_SHARDS//[[:space:]]/}" ]; then
-                echo "::error::test-groups single runs the suite as one job, so it cannot be combined with pytest-shards."
+              if [ -n "${PYTEST_SHARDS//[[:space:]]/}" ] || [ -n "${SHARD_TARGET:-}" ]; then
+                echo "::error::test-groups single runs the suite as one job, so it cannot be combined with pytest-shards or pytest-shard-target-seconds."
                 exit 1
               fi
               if [ "$AFFECTED_DOMAINS" = "true" ] || [ -n "${DOMAINS_FILTER//[[:space:]]/}" ]; then
@@ -298,6 +327,16 @@ jobs:
             exit 1
           fi
 
+      - id: scope
+        name: Name this call's durations
+        shell: bash
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          scope=$(printf '%s' "$WORKING_DIRECTORY" | tr -cs 'A-Za-z0-9' '-' | sed -e 's/^-*//' -e 's/-*$//')
+          echo "scope=${scope:-root}" >> "$GITHUB_OUTPUT"
+
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -310,7 +349,7 @@ jobs:
           python-version: ${{ inputs.python-version }}
 
       - name: Resolve the tooling ref
-        if: inputs.pytest-shards != '' || inputs.affected-domains
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '') || inputs.affected-domains
         id: tooling-ref
         shell: bash
         env:
@@ -324,7 +363,7 @@ jobs:
           echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
 
       - name: Check out the discover tooling
-        if: inputs.pytest-shards != '' || inputs.affected-domains
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '') || inputs.affected-domains
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
@@ -347,7 +386,7 @@ jobs:
           mode: ci
 
       - name: Move the discover tooling out of the workspace
-        if: inputs.pytest-shards != '' || inputs.affected-domains
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '') || inputs.affected-domains
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
@@ -468,15 +507,60 @@ jobs:
             echo "Domains: $DOMAINS"
           fi
 
+      - name: Restore the recorded durations
+        id: durations-cache
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pytest-durations-cache/durations.json
+          key: pytest-durations-${{ steps.scope.outputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pytest-durations-${{ steps.scope.outputs.scope }}-
+
+      - id: resolve
+        name: Pick the durations to plan from
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          CACHED: ${{ runner.temp }}/pytest-durations-cache/durations.json
+          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
+          CACHE_KEY: ${{ steps.durations-cache.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" resolve \
+            --output "$RUNNER_TEMP/pytest-shard-durations/durations.json" "$CACHED" "$DURATIONS_FILE" > "$RUNNER_TEMP/resolved.txt"
+          cat "$RUNNER_TEMP/resolved.txt"
+          source=$(sed -n 's/^source=//p' "$RUNNER_TEMP/resolved.txt")
+          case "$source" in
+            none) label="none recorded, so every test file weighs the same and each group keeps its pytest-shards count" ;;
+            "$CACHED") label="the Actions cache entry ${CACHE_KEY}" ;;
+            *) label="the committed $DURATIONS_FILE" ;;
+          esac
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "Durations: $label."
+
+      - name: Share the planned durations with the shards
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-shard-durations-${{ steps.scope.outputs.scope }}
+          path: ${{ runner.temp }}/pytest-shard-durations/durations.json
+          retention-days: 1
+          if-no-files-found: error
+
       - id: shards
         name: Plan the pytest shards
-        if: inputs.pytest-shards != ''
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         working-directory: ${{ inputs.working-directory }}
         env:
           DOMAINS: ${{ steps.domains.outputs.domains }}
           PYTEST_SHARDS: ${{ inputs.pytest-shards }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
-          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
+          SHARD_TARGET: ${{ inputs.pytest-shard-target-seconds }}
+          MAX_SHARDS: ${{ inputs.pytest-max-shards }}
+          MAX_TOTAL_SHARDS: ${{ inputs.pytest-max-total-shards }}
+          RUN_SHARED: ${{ inputs.run-shared && (inputs.affected-domains && steps.affected.outputs.shared || 'true') || 'false' }}
+          SOURCE: ${{ steps.resolve.outputs.label }}
         run: |
           set -euo pipefail
           case "${PYTEST_WORKERS:-}" in
@@ -485,11 +569,16 @@ jobs:
             *[!0-9]* ) WORKERS=1 ;;
             * ) WORKERS=$PYTEST_WORKERS ;;
           esac
-          if [ ! -f "$DURATIONS_FILE" ]; then
-            echo "::notice::$DURATIONS_FILE does not exist, so every test file weighs the same. Commit the pytest-durations artifact to balance the shards by time."
+          flags=(--workers "$WORKERS" --max-shards "$MAX_SHARDS" --max-total-shards "$MAX_TOTAL_SHARDS")
+          if [ -n "${SHARD_TARGET//[[:space:]]/}" ]; then
+            flags+=(--target-seconds "$SHARD_TARGET")
           fi
-          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" plan \
-            --shards "$PYTEST_SHARDS" --domains "$DOMAINS" --workers "$WORKERS" | tee -a "$GITHUB_OUTPUT"
+          if [ "$RUN_SHARED" != "true" ]; then
+            flags+=(--skip-shared)
+          fi
+          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$RUNNER_TEMP/pytest-shard-durations/durations.json" plan \
+            --shards "$PYTEST_SHARDS" --domains "$DOMAINS" "${flags[@]}" \
+            --summary "$GITHUB_STEP_SUMMARY" --source "$SOURCE" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     name: Lint
@@ -819,6 +908,13 @@ jobs:
         run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
 
 
+      - name: Download the planned durations
+        if: matrix.shards > 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pytest-shard-durations-${{ needs.discover.outputs.scope }}
+          path: ${{ runner.temp }}/pytest-shard-durations
+
       - name: Apply the test environment
         env:
           TEST_ENV_JSON: ${{ inputs.test-env-json }}
@@ -844,7 +940,6 @@ jobs:
           LABEL: ${{ matrix.label }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ matrix.shards }}
-          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
           COVERAGE_SOURCE: ${{ inputs.coverage-source }}
           PYTEST_ARGS: ${{ inputs.pytest-args }}
@@ -869,7 +964,7 @@ jobs:
           PY
           )
           if [ "$SHARDS" -gt 1 ]; then
-            PATHS=$(python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" select \
+            PATHS=$(python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$RUNNER_TEMP/pytest-shard-durations/durations.json" select \
               --group "$DOMAIN" --shard "$SHARD" --shards "$SHARDS")
             echo "Shard $SHARD of $SHARDS."
           fi
@@ -887,7 +982,7 @@ jobs:
             $PATHS $PYTEST_ARGS"
 
       - name: Record the test durations
-        if: always() && inputs.pytest-shards != ''
+        if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         env:
           LABEL: ${{ matrix.label }}
         run: |
@@ -899,10 +994,10 @@ jobs:
           python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" record --output "durations-$LABEL.json" "pytest-$LABEL.xml"
 
       - name: Upload the test durations
-        if: always() && inputs.pytest-shards != ''
+        if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: durations-${{ matrix.label }}
+          name: durations-${{ needs.discover.outputs.scope }}--${{ matrix.label }}
           path: ${{ inputs.working-directory }}/durations-${{ matrix.label }}.json
           retention-days: 7
           if-no-files-found: ignore
@@ -1001,6 +1096,13 @@ jobs:
         run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
 
 
+      - name: Download the planned durations
+        if: matrix.shards > 1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pytest-shard-durations-${{ needs.discover.outputs.scope }}
+          path: ${{ runner.temp }}/pytest-shard-durations
+
       - name: Apply the test environment
         env:
           TEST_ENV_JSON: ${{ inputs.test-env-json }}
@@ -1026,7 +1128,6 @@ jobs:
           LABEL: ${{ matrix.label }}
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ matrix.shards }}
-          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
           PYTEST_WORKERS: ${{ inputs.pytest-workers }}
           COVERAGE_SOURCE: ${{ inputs.coverage-source }}
           PYTEST_ARGS: ${{ inputs.pytest-args }}
@@ -1054,7 +1155,7 @@ jobs:
           PY
           )
           if [ "$SHARDS" -gt 1 ]; then
-            PATHS=$(python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" select \
+            PATHS=$(python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$RUNNER_TEMP/pytest-shard-durations/durations.json" select \
               --group "shared" --shard "$SHARD" --shards "$SHARDS")
             echo "Shard $SHARD of $SHARDS."
           fi
@@ -1072,7 +1173,7 @@ jobs:
             $PATHS $PYTEST_ARGS"
 
       - name: Record the test durations
-        if: always() && inputs.pytest-shards != ''
+        if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         env:
           LABEL: ${{ matrix.label }}
         run: |
@@ -1084,10 +1185,10 @@ jobs:
           python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" record --output "durations-$LABEL.json" "pytest-$LABEL.xml"
 
       - name: Upload the test durations
-        if: always() && inputs.pytest-shards != ''
+        if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: durations-${{ matrix.label }}
+          name: durations-${{ needs.discover.outputs.scope }}--${{ matrix.label }}
           path: ${{ inputs.working-directory }}/durations-${{ matrix.label }}.json
           retention-days: 7
           if-no-files-found: ignore
@@ -1143,8 +1244,8 @@ jobs:
 
   test-durations:
     name: Test durations
-    needs: [domain-tests, shared-tests]
-    if: always() && inputs.pytest-shards != '' && !cancelled()
+    needs: [discover, domain-tests, shared-tests]
+    if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '') && !cancelled()
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 10
     permissions:
@@ -1159,7 +1260,7 @@ jobs:
           persist-credentials: false
 
       - name: Resolve the tooling ref
-        if: inputs.pytest-shards != ''
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         id: tooling-ref
         shell: bash
         env:
@@ -1173,7 +1274,7 @@ jobs:
           echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
 
       - name: Check out the pytest shard tool
-        if: inputs.pytest-shards != ''
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
@@ -1183,7 +1284,7 @@ jobs:
           persist-credentials: false
 
       - name: Move the pytest shard tool out of the workspace
-        if: inputs.pytest-shards != ''
+        if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
@@ -1195,33 +1296,43 @@ jobs:
         with:
           python-version: ${{ inputs.python-version }}
 
+      - name: Download the planned durations
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pytest-shard-durations-${{ needs.discover.outputs.scope }}
+          path: ${{ runner.temp }}/pytest-shard-durations
+
       - name: Download the recorded durations
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: durations-*
+          pattern: durations-${{ needs.discover.outputs.scope }}--*
           merge-multiple: true
           path: ${{ runner.temp }}/durations
 
-      - name: Merge the durations into the durations file
+      - name: Merge the recorded durations over the planned ones
+        id: merge
         env:
-          DURATIONS_FILE: ${{ inputs.pytest-durations-file }}
+          SCOPE: ${{ needs.discover.outputs.scope }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           recorded=("$RUNNER_TEMP"/durations/durations-*.json)
-          mkdir -p "$RUNNER_TEMP/pytest-durations"
-          output="$RUNNER_TEMP/pytest-durations/$(basename "$DURATIONS_FILE")"
-          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$DURATIONS_FILE" merge \
+          mkdir -p "$RUNNER_TEMP/pytest-durations" "$RUNNER_TEMP/pytest-durations-cache"
+          output="$RUNNER_TEMP/pytest-durations/durations.json"
+          python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$RUNNER_TEMP/pytest-shard-durations/durations.json" merge \
             --output "$output" ${recorded[@]+"${recorded[@]}"}
-          python3 - "$output" "${#recorded[@]}" "$DURATIONS_FILE" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          cp "$output" "$RUNNER_TEMP/pytest-durations-cache/durations.json"
+          echo "recorded=${#recorded[@]}" >> "$GITHUB_OUTPUT"
+          python3 - "$output" "${#recorded[@]}" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import json
           import sys
 
           durations = json.load(open(sys.argv[1], encoding="utf-8"))
           print("## Pytest durations")
           print()
-          print(f"Merged {sys.argv[2]} shard record(s) over `{sys.argv[3]}`. Commit the `pytest-durations` artifact")
-          print("to that path to rebalance the shards. The slowest files:")
+          print(f"Merged {sys.argv[2]} shard record(s) over the durations this run planned from.")
+          print("Push, schedule and workflow_dispatch runs save them to the Actions cache, which")
+          print("later runs plan their shards from. The slowest files:")
           print()
           print("| File | Seconds |")
           print("| --- | --- |")
@@ -1229,13 +1340,21 @@ jobs:
               print(f"| `{name}` | {seconds:.1f} |")
           PY
 
+      - name: Save the durations for later runs
+        if: >-
+          steps.merge.outputs.recorded != '0'
+          && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pytest-durations-cache/durations.json
+          key: pytest-durations-${{ needs.discover.outputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Upload the merged durations
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pytest-durations
+          name: pytest-durations-${{ needs.discover.outputs.scope }}
           path: ${{ runner.temp }}/pytest-durations/
           retention-days: 30
-          include-hidden-files: true
           if-no-files-found: error
 
   coverage-gate:

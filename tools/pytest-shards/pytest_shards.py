@@ -2,9 +2,10 @@
 
 python-ci.yml runs one pytest job per test group: one per domain directory, plus `shared`
 for everything outside them. A caller that opts in through the `pytest-shards` input splits
-a slow group into several jobs. This tool decides which test files each job runs, balancing
-the jobs by the per-file durations the caller commits, and turns a run's JUnit reports back
-into that durations file so it can be refreshed.
+a slow group into several jobs by hand, and one that sets `pytest-shard-target-seconds`
+lets this tool size every group from its recorded durations instead. This tool decides how
+many shards each group gets and which test files each job runs, balancing the jobs by
+recorded per-file durations, and turns a run's JUnit reports back into those durations.
 
 Every shard of a group sees the same file list and the same durations, so the assignment is
 deterministic. Shard 1 runs the group root with every file of the other shards ignored, so a
@@ -29,6 +30,7 @@ from typing import TypedDict
 
 SHARED = "shared"
 MAX_SHARDS = 32
+DEFAULT_MAX_SHARDS = 8
 DEFAULT_SECONDS = 1.0
 NORECURSE = ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}", "__pycache__")
 
@@ -326,61 +328,217 @@ def entries_for(name: str, shards: int) -> list[ShardEntry]:
     ]
 
 
-def plan(
-    project: Path, counts: dict[str, int], domains: list[str], durations: dict[str, float], workers: int = 1
+def auto_count(load: float, workers: int, target: float, cap: int) -> int:
+    """Work out how many shards keep each one under the target time.
+
+    Args:
+        load: The group's recorded seconds, summed over its files.
+        workers: The pytest-xdist workers each shard runs, which share a shard's files.
+        target: The seconds of test time one shard should take.
+        cap: The most shards the group may get, at least 1.
+
+    Returns:
+        The smallest count whose per-worker share is at most target, from 1 to cap.
+    """
+    return max(1, min(cap, math.ceil(load / (max(1, workers) * target))))
+
+
+def fit_total(loads: dict[str, float], counts: dict[str, int], limit: int) -> dict[str, int]:
+    """Take shards away until the groups fit a total shard budget.
+
+    Each step removes a shard from the group whose per-shard load stays the smallest after
+    the removal, so the slowest shard grows as little as possible.
+
+    Args:
+        loads: Recorded seconds by group, for the groups that may lose shards.
+        counts: Shard counts by group, including groups that may not lose shards.
+        limit: The most shards all groups may have together; 0 means no limit.
+
+    Returns:
+        The reduced counts. Groups never drop below 1, so the result can stay above limit
+        when there are more groups than limit allows.
+    """
+    fitted = dict(counts)
+    while limit and sum(fitted.values()) > limit:
+        candidates = [name for name in loads if fitted[name] > 1]
+        if not candidates:
+            break
+        chosen = min(candidates, key=lambda name: (loads[name] / (fitted[name] - 1), name))
+        fitted[chosen] -= 1
+    return fitted
+
+
+def floor_warnings(  # noqa: PLR0913
+    name: str,
+    files: tuple[str, ...],
+    durations: dict[str, float],
+    shards: int,
+    workers: int,
+    target: float,
+    sized: bool,  # noqa: FBT001
+) -> list[str]:
+    """Name the files that take so long on their own that they set a shard's floor.
+
+    Args:
+        name: The group name.
+        files: The group's test files.
+        durations: Recorded seconds by file.
+        shards: How many shards the group runs as.
+        workers: The pytest-xdist workers each shard runs.
+        target: Seconds of test time one shard should take.
+        sized: Whether the group's count came from the target.
+
+    Returns:
+        One warning per such file. A target-sized group compares each file with the target;
+        a hand-sized group compares it with one worker's share of a shard.
+    """
+    weighted = weights(files, durations)
+    if sized:
+        return [
+            f"{file} takes {math.ceil(weighted[file])}s on its own, more than the {math.ceil(target)}s target "
+            f"per shard. Split the file so it stops setting the {name} shard's floor."
+            for file in files
+            if weighted[file] > target
+        ]
+    if shards == 1:
+        return []
+    share = sum(weighted.values()) / (shards * max(1, workers))
+    return [
+        f"{file} takes {math.ceil(weighted[file])}s on its own, more than the {math.ceil(share)}s each "
+        f"worker of the {shards} {name} shards should take. Split the file so it stops setting the shard's floor."
+        for file in files
+        if weighted[file] > share
+    ]
+
+
+def plan(  # noqa: PLR0913
+    project: Path,
+    counts: dict[str, int],
+    domains: list[str],
+    durations: dict[str, float],
+    workers: int = 1,
+    target: float = 0.0,
+    max_shards: int = DEFAULT_MAX_SHARDS,
+    max_total: int = 0,
+    *,
+    run_shared: bool = True,
 ) -> tuple[list[ShardEntry], list[ShardEntry], list[str]]:
     """Plan the domain and shared pytest matrices.
 
     Args:
         project: The project directory.
-        counts: Requested shard counts by group.
+        counts: Requested shard counts by group. With a target, they are the fallback for a
+            group with no recorded durations.
         domains: The domains discover selected, in order.
         durations: Recorded seconds by file.
         workers: The pytest-xdist workers each shard runs, which share a shard's files.
+        target: Seconds of test time one shard should take. Above 0, every group with any
+            recorded file gets as many shards as keep it under the target.
+        max_shards: The most shards a target-sized group may get.
+        max_total: The most shards the running groups may have together when sized by the
+            target; 0 means no limit.
+        run_shared: Whether the shared group runs, so it counts towards max_total.
 
     Returns:
         The domain matrix entries, the shared matrix entries, and warnings to log: a group
         capped at its file count, a requested group that is not running, and a file that
-        takes longer on its own than one worker's balanced share of a shard, so it sets that
-        shard's floor however many shards the group gets.
+        takes longer on its own than one worker's share of a shard (or than the target),
+        so it sets that shard's floor however many shards the group gets.
     """
     layout = read_layout(project)
+    names = [*domains, SHARED] if run_shared else list(domains)
     warnings = [
         f"pytest-shards names {name}, which is not a group in this run, so it is ignored."
         for name in sorted(set(counts) - {*domains, SHARED})
     ]
-
-    def shard_count(name: str) -> int:
-        """Return the shard count a group actually gets.
-
-        Args:
-            name: The group name.
-
-        Returns:
-            The requested count, capped at the group's file count and at least 1.
-        """
+    groups = {name: resolve_group(project, layout, name) for name in {*domains, SHARED}}
+    sized = {name for name in groups if target > 0 and any(file in durations for file in groups[name].files)}
+    loads = {name: sum(weights(groups[name].files, durations).values()) for name in sized}
+    chosen: dict[str, int] = {}
+    for name in [*domains, SHARED]:
+        group = groups[name]
+        if name in sized:
+            chosen[name] = auto_count(loads[name], workers, target, max(1, min(max_shards, len(group.files))))
+            continue
         requested = counts.get(name, 1)
-        if requested == 1:
-            return 1
-        group = resolve_group(project, layout, name)
-        actual = max(1, min(requested, len(group.files)))
-        if actual < requested:
+        chosen[name] = requested if requested == 1 else max(1, min(requested, len(group.files)))
+        if chosen[name] < requested:
             warnings.append(
-                f"{name} has {len(group.files)} test file(s), so it runs as {actual} shard(s), not {requested}."
+                f"{name} has {len(group.files)} test file(s), so it runs as {chosen[name]} shard(s), not {requested}."
             )
-        weighted = weights(group.files, durations)
-        share = sum(weighted.values()) / (actual * max(1, workers))
-        heavy = [file for file in group.files if actual > 1 and weighted[file] > share]
+    budget = fit_total(
+        {name: loads[name] for name in names if name in sized}, {name: chosen[name] for name in names}, max_total
+    )
+    chosen.update(budget)
+    for name in names:
         warnings.extend(
-            f"{file} takes {math.ceil(weighted[file])}s on its own, more than the {math.ceil(share)}s each "
-            f"worker of the {actual} {name} shards should take. Split the file so it stops setting the shard's floor."
-            for file in heavy
+            floor_warnings(name, groups[name].files, durations, chosen[name], workers, target, name in sized)
         )
-        return actual
 
-    domain_entries = [entry for name in domains for entry in entries_for(name, shard_count(name))]
-    shared_entries = entries_for(SHARED, shard_count(SHARED))
+    domain_entries = [entry for name in domains for entry in entries_for(name, chosen[name])]
+    shared_entries = entries_for(SHARED, chosen[SHARED])
     return domain_entries, shared_entries, warnings
+
+
+def summary(
+    project: Path, entries: list[ShardEntry], durations: dict[str, float], workers: int, source: str
+) -> str:
+    """Describe a plan as a Markdown table for the job summary.
+
+    Args:
+        project: The project directory.
+        entries: The planned domain and shared matrix entries.
+        durations: Recorded seconds by file.
+        workers: The pytest-xdist workers each shard runs.
+        source: Where the durations came from, for the heading.
+
+    Returns:
+        The Markdown text.
+    """
+    layout = read_layout(project)
+    counts: dict[str, int] = {}
+    for entry in entries:
+        counts[entry["domain"]] = entry["shards"]
+    lines = [
+        "## Pytest shard plan",
+        "",
+        f"Durations: {source}.",
+        "",
+        "| Group | Files | Recorded files | Test seconds | Shards | Seconds per worker per shard |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for name, count in counts.items():
+        group = resolve_group(project, layout, name)
+        recorded = sum(1 for file in group.files if file in durations)
+        load = sum(weights(group.files, durations).values()) if recorded else 0.0
+        share = f"{load / (count * max(1, workers)):.0f}" if recorded else "n/a"
+        lines.append(f"| {name} | {len(group.files)} | {recorded} | {load:.0f} | {count} | {share} |")
+    return "\n".join(lines) + "\n"
+
+
+def resolve(candidates: list[Path]) -> tuple[dict[str, float], Path | None, list[str]]:
+    """Pick the first usable durations file.
+
+    Args:
+        candidates: Durations files in order of preference. Missing ones are skipped.
+
+    Returns:
+        The durations of the first file that loads and lists at least one file, the path it
+        came from (None when no candidate was usable), and warnings about candidates that
+        exist but could not be read.
+    """
+    warnings: list[str] = []
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            loaded = load_durations(candidate)
+        except ShardError as error:
+            warnings.append(f"{error} It is skipped.")
+            continue
+        if loaded:
+            return loaded, candidate, warnings
+    return {}, None, warnings
 
 
 def select(project: Path, name: str, shard: int, shards: int, durations: dict[str, float]) -> list[str]:
@@ -477,14 +635,33 @@ def merge(project: Path, base: dict[str, float], updates: list[dict[str, float]]
     return {file: round(seconds, 3) for file, seconds in sorted(merged.items()) if (project / file).is_file()}
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the command line.
+def check_limits(target: float, max_shards: int, max_total: int) -> None:
+    """Refuse shard sizing limits that cannot be honoured.
 
     Args:
-        argv: Arguments after the program name; None reads sys.argv.
+        target: Seconds of test time per shard; 0 turns sizing off.
+        max_shards: The most shards a target-sized group gets.
+        max_total: The most shards of all running groups; 0 is no limit.
+
+    Raises:
+        ShardError: When a value is out of range.
+    """
+    if target < 0 or not math.isfinite(target):
+        message = "pytest-shard-target-seconds must be a positive number of seconds."
+        raise ShardError(message)
+    if not 1 <= max_shards <= MAX_SHARDS:
+        message = f"pytest-max-shards must be a whole number from 1 to {MAX_SHARDS}."
+        raise ShardError(message)
+    if max_total < 0:
+        message = "pytest-max-total-shards must be 0, for no limit, or a positive whole number."
+        raise ShardError(message)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the command line parser.
 
     Returns:
-        The process exit status.
+        The parser with every subcommand.
     """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--project", type=Path, default=Path(), help="Directory holding pyproject.toml.")
@@ -497,6 +674,22 @@ def main(argv: list[str] | None = None) -> int:
     plan_parser.add_argument("--shards", default="", help="The pytest-shards input.")
     plan_parser.add_argument("--domains", default="[]", help="JSON array of the domains discover selected.")
     plan_parser.add_argument("--workers", type=int, default=1, help="pytest-xdist workers per shard.")
+    plan_parser.add_argument(
+        "--target-seconds", type=float, default=0.0, help="Seconds of test time per shard; 0 keeps --shards."
+    )
+    plan_parser.add_argument(
+        "--max-shards", type=int, default=DEFAULT_MAX_SHARDS, help="Most shards a target-sized group gets."
+    )
+    plan_parser.add_argument(
+        "--max-total-shards", type=int, default=0, help="Most shards of all running groups; 0 is no limit."
+    )
+    plan_parser.add_argument("--skip-shared", action="store_true", help="The shared group does not run.")
+    plan_parser.add_argument("--summary", type=Path, help="Append a Markdown plan table to this file.")
+    plan_parser.add_argument("--source", default="none recorded", help="Where the durations came from.")
+
+    resolve_parser = commands.add_parser("resolve", help="Copy the first usable durations file to --output.")
+    resolve_parser.add_argument("--output", type=Path, required=True)
+    resolve_parser.add_argument("candidates", type=Path, nargs="*")
 
     select_parser = commands.add_parser("select", help="Print one shard's shell-quoted pytest path arguments.")
     select_parser.add_argument("--group", required=True)
@@ -511,22 +704,67 @@ def main(argv: list[str] | None = None) -> int:
     merge_parser.add_argument("--output", type=Path, required=True)
     merge_parser.add_argument("updates", type=Path, nargs="*")
 
-    arguments = parser.parse_args(argv)
+    return parser
+
+
+def run_plan(arguments: argparse.Namespace, project: Path, durations_path: Path) -> None:
+    """Print the shard outputs and append the summary for the plan subcommand.
+
+    Args:
+        arguments: The parsed plan arguments.
+        project: Directory holding pyproject.toml.
+        durations_path: The durations file to plan from.
+
+    Raises:
+        ShardError: When a limit or the shards input is invalid.
+    """
+    check_limits(arguments.target_seconds, arguments.max_shards, arguments.max_total_shards)
+    durations = load_durations(durations_path)
+    domain_entries, shared_entries, warnings = plan(
+        project,
+        parse_counts(arguments.shards),
+        parse_domains(arguments.domains),
+        durations,
+        arguments.workers,
+        arguments.target_seconds,
+        arguments.max_shards,
+        arguments.max_total_shards,
+        run_shared=not arguments.skip_shared,
+    )
+    for warning in warnings:
+        print(f"::warning::{warning}", file=sys.stderr)
+    print(f"domain-shards={json.dumps(domain_entries)}")
+    print(f"shared-shards={json.dumps(shared_entries)}")
+    if arguments.summary is not None:
+        entries = [*domain_entries, *([] if arguments.skip_shared else shared_entries)]
+        text = summary(project, entries, durations, arguments.workers, arguments.source)
+        with arguments.summary.open("a", encoding="utf-8") as handle:
+            handle.write(text)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command line.
+
+    Args:
+        argv: Arguments after the program name; None reads sys.argv.
+
+    Returns:
+        The process exit status.
+    """
+    arguments = build_parser().parse_args(argv)
     project: Path = arguments.project
     durations_path: Path = project / arguments.durations
     try:
         if arguments.command == "plan":
-            domain_entries, shared_entries, warnings = plan(
-                project,
-                parse_counts(arguments.shards),
-                parse_domains(arguments.domains),
-                load_durations(durations_path),
-                arguments.workers,
-            )
+            run_plan(arguments, project, durations_path)
+        elif arguments.command == "resolve":
+            resolved, origin, warnings = resolve(arguments.candidates)
             for warning in warnings:
                 print(f"::warning::{warning}", file=sys.stderr)
-            print(f"domain-shards={json.dumps(domain_entries)}")
-            print(f"shared-shards={json.dumps(shared_entries)}")
+            arguments.output.parent.mkdir(parents=True, exist_ok=True)
+            arguments.output.write_text(json.dumps(resolved, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(f"source={origin.as_posix() if origin else 'none'}")
+            print(f"files={len(resolved)}")
         elif arguments.command == "select":
             selected = select(
                 project, arguments.group, arguments.shard, arguments.shards, load_durations(durations_path)

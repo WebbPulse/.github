@@ -167,7 +167,7 @@ def test_discover_fetches_history_only_for_affected_domains() -> None:
 
 def test_discover_tooling_carries_the_affected_domains_action() -> None:
     """The tooling checkout runs for either feature and includes both tools."""
-    condition = "inputs.pytest-shards != '' || inputs.affected-domains"
+    condition = "(inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '') || inputs.affected-domains"
     names = [step["name"] for step in typed_workflow("python-ci.yml")["jobs"]["discover"]["steps"]]
     resolve = names.index("Resolve the tooling ref")
     assert names[resolve + 1] == "Check out the discover tooling"
