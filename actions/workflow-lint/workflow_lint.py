@@ -5,15 +5,22 @@ Three rules, on top of what actionlint already checks:
 * Every `uses:` reference pins a full 40 character commit SHA, a `docker://` image
   pins a `sha256` digest, and only local `./` paths and repositories owned by a
   trusted owner may use a tag or branch.
-* Every `uses:` of a `WebbPulse/.github` action or reusable workflow calls it at
-  `@v3`, so a caller pinned to an old SHA or tag cannot silently miss the shared
-  checks added since.
+* Every `uses:` of a `WebbPulse/.github` action or reusable workflow pins a full
+  commit SHA with its `# vX.Y.Z` release tag in a trailing comment. The SHA must be
+  an ancestor of WebbPulse/.github `main` and the tag must name that same commit,
+  because GitHub resolves any commit in the fork network by SHA, and a tag alone
+  proves nothing about where a commit lives. The floating `@v3` is still accepted
+  while callers migrate (PLAT-932), with a warning unless the requirement is
+  enforced. A literal `tooling-ref` passed to a shared workflow, or declared as an
+  input default, must be a commit on `main` too.
 * Every workflow declares top-level `permissions` (or scopes every job itself, or
   is reusable only and so bounded by its caller), and every job that runs `steps:`
   declares `timeout-minutes`.
 
-Findings print as `path:line: message`, and as GitHub error annotations when the
-script runs inside GitHub Actions. The exit status is 1 when anything was found.
+Findings print as `path:line: message`, and as GitHub annotations when the script
+runs inside GitHub Actions. Warnings come from the report-only SHA requirement and
+print as `path:line: warning: message`. The exit status is 1 when any error was
+found; warnings alone pass.
 """
 
 from __future__ import annotations
@@ -26,7 +33,7 @@ import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Final
+from typing import Final, Literal
 
 import yaml
 from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
@@ -37,7 +44,16 @@ WORKFLOWS_DIRECTORY = PurePosixPath(".github/workflows")
 ACTION_FILE_NAMES = frozenset({"action.yml", "action.yaml"})
 YAML_SUFFIXES = frozenset({".yml", ".yaml"})
 SHARED_REPOSITORY: Final[str] = "webbpulse/.github"
-SHARED_REF: Final[str] = "v3"
+FLOATING_SHARED_REF: Final[str] = "v3"
+MAIN_REF: Final[str] = "refs/heads/main"
+TOOLING_REF_INPUT: Final[str] = "tooling-ref"
+VERSION_COMMENT = re.compile(r"\s*#\s*(v\d+\.\d+\.\d+)(?![\w.-])")
+PIN_FORMAT: Final[str] = (
+    "a full 40 character commit SHA on WebbPulse/.github main, with its release tag "
+    "in a trailing comment (`@<sha> # vX.Y.Z`)"
+)
+
+Level = Literal["error", "warning"]
 
 
 @dataclass(frozen=True)
@@ -53,22 +69,108 @@ class Finding:
     path: str
     line: int
     message: str
+    level: Level = "error"
 
     def render(self) -> str:
         """Format the finding as a plain `path:line: message` line.
 
         Returns:
-            The finding as one line of text.
+            The finding as one line of text, with `warning: ` before the message of a
+            warning.
         """
-        return f"{self.path}:{self.line}: {self.message}"
+        prefix = "warning: " if self.level == "warning" else ""
+        return f"{self.path}:{self.line}: {prefix}{self.message}"
 
     def annotation(self) -> str:
-        """Format the finding as a GitHub Actions error annotation.
+        """Format the finding as a GitHub Actions annotation of its level.
 
         Returns:
             The workflow command that annotates the line in the pull request.
         """
-        return f"::error file={self.path},line={self.line}::{self.message}"
+        return f"::{self.level} file={self.path},line={self.line}::{self.message}"
+
+
+@dataclass(frozen=True)
+class Problem:
+    """Why a value breaks a rule, before it is placed in a file.
+
+    Attributes:
+        message: What is wrong and how to fix it.
+        gate: True when the problem belongs to the report-only SHA requirement, so it
+            is a warning until that requirement is enforced.
+    """
+
+    message: str
+    gate: bool = False
+
+
+class SharedHistory:
+    """The commit history of WebbPulse/.github `main` and its tags, in a local git directory.
+
+    The directory is fetched from GitHub with only `main` and the `v*` tags, so a
+    commit that lives only in the fork network or on another branch is either absent
+    or not an ancestor of `main`. Lazy fetching is disabled so an absent commit is
+    never pulled in on demand.
+    """
+
+    def __init__(self, git_dir: Path, main_ref: str = MAIN_REF) -> None:
+        """Bind the history to a git directory.
+
+        Args:
+            git_dir: A git repository, bare or not, holding `main` and the release tags.
+            main_ref: The ref that names WebbPulse/.github `main` inside it.
+        """
+        self.git_dir: Path = git_dir
+        self.main_ref: str = main_ref
+
+    def _git(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+        """Run git against the history without fetching anything.
+
+        Args:
+            *arguments: The git subcommand and its arguments.
+
+        Returns:
+            The finished process, whatever its exit status.
+        """
+        return subprocess.run(  # noqa: S603
+            ["git", "-C", str(self.git_dir), *arguments],  # noqa: S607
+            check=False,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        )
+
+    def is_on_main(self, sha: str) -> bool:
+        """Tell whether a commit is `main` or one of its ancestors.
+
+        Args:
+            sha: A full commit SHA.
+
+        Returns:
+            True only when the commit exists here and `git merge-base --is-ancestor`
+            confirms it is reachable from `main`.
+        """
+        if self._git("cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+            return False
+        return (
+            self._git("merge-base", "--is-ancestor", sha, self.main_ref).returncode == 0
+        )
+
+    def tag_commit(self, tag: str) -> str | None:
+        """Resolve a release tag to the commit it names.
+
+        Args:
+            tag: A tag name such as `v3.169.0`.
+
+        Returns:
+            The full SHA of the tagged commit, or None when there is no such tag.
+        """
+        result = self._git(
+            "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"
+        )
+        if result.returncode != 0:
+            return None
+        return result.stdout.strip()
 
 
 def mapping_get(node: Node | None, key: str) -> Node | None:
@@ -142,12 +244,107 @@ def is_shared_repository(target: str) -> bool:
     return "/".join(target.split("/", 2)[:2]).lower() == SHARED_REPOSITORY
 
 
-def pin_problem(reference: str, trusted_owners: frozenset[str]) -> str | None:
+def trailing_version(line: str) -> str | None:
+    """Read the `# vX.Y.Z` comment that follows a value on its line.
+
+    Args:
+        line: The rest of the source line after the value.
+
+    Returns:
+        The version tag, or None when the line carries no such comment.
+    """
+    match = VERSION_COMMENT.match(line)
+    return match.group(1) if match else None
+
+
+def commit_problem(subject: str, sha: str, history: SharedHistory | None) -> str | None:
+    """Check that a full SHA is a commit on WebbPulse/.github `main`.
+
+    Args:
+        subject: How to name the value in the message.
+        sha: The value, already known to be 40 hex characters.
+        history: The fetched `main` history, or None when none was given.
+
+    Returns:
+        Why the commit cannot be accepted, or None when it is on `main`.
+    """
+    if history is None:
+        return (
+            f"{subject} cannot be verified: pass --shared-history with a fetch of "
+            "WebbPulse/.github main to prove the commit is on main"
+        )
+    if not history.is_on_main(sha):
+        return (
+            f"{subject} is not a commit on WebbPulse/.github main; a SHA from another "
+            "branch or a fork resolves on GitHub but was never released"
+        )
+    return None
+
+
+def shared_pin_problem(
+    reference: str, ref: str, version: str | None, history: SharedHistory | None
+) -> Problem | None:
+    """Decide whether a `WebbPulse/.github` reference is pinned to a released commit.
+
+    Args:
+        reference: The whole `uses:` value.
+        ref: The part after the `@`.
+        version: The `# vX.Y.Z` comment on the same line, if any.
+        history: The fetched `main` history, or None when none was given.
+
+    Returns:
+        Why the reference is rejected, or None when it is a released commit on `main`.
+    """
+    if ref == FLOATING_SHARED_REF:
+        return Problem(
+            f"`{reference}` floats on `@{FLOATING_SHARED_REF}`; pin it to {PIN_FORMAT}",
+            gate=True,
+        )
+    if not FULL_SHA.fullmatch(ref):
+        return Problem(f"`{reference}` must pin WebbPulse/.github to {PIN_FORMAT}")
+    if version is None:
+        return Problem(
+            f"`{reference}` needs its release tag in a trailing `# vX.Y.Z` comment"
+        )
+    problem = commit_problem(f"`{reference}`", ref, history)
+    if problem is not None:
+        return Problem(problem)
+    if history is not None and history.tag_commit(version) != ref:
+        return Problem(
+            f"`{reference}` is commented `# {version}`, but that release tag does not "
+            "name this commit"
+        )
+    return None
+
+
+def image_problem(reference: str) -> Problem | None:
+    """Decide whether a `docker://` reference pins its image by digest.
+
+    Args:
+        reference: The value of a `uses:` key, starting `docker://`.
+
+    Returns:
+        Why the reference is rejected, or None when it pins a `sha256` digest.
+    """
+    _, _, digest = reference.partition("@")
+    if IMAGE_DIGEST.fullmatch(digest):
+        return None
+    return Problem(f"`{reference}` must pin the image by digest (`@sha256:<64 hex>`)")
+
+
+def pin_problem(
+    reference: str,
+    trusted_owners: frozenset[str],
+    version: str | None = None,
+    history: SharedHistory | None = None,
+) -> Problem | None:
     """Decide whether a `uses:` reference is pinned well enough.
 
     Args:
         reference: The value of a `uses:` key.
         trusted_owners: Lowercased repository owners allowed to use any ref.
+        version: The `# vX.Y.Z` comment on the same line, if any.
+        history: The fetched WebbPulse/.github `main` history, if any.
 
     Returns:
         Why the reference is rejected, or None when it is acceptable.
@@ -155,24 +352,84 @@ def pin_problem(reference: str, trusted_owners: frozenset[str]) -> str | None:
     if reference.startswith("./"):
         return None
     if reference.startswith("docker://"):
-        _, _, digest = reference.partition("@")
-        if IMAGE_DIGEST.fullmatch(digest):
-            return None
-        return f"`{reference}` must pin the image by digest (`@sha256:<64 hex>`)"
+        return image_problem(reference)
     target, separator, ref = reference.partition("@")
     if not separator or not ref:
-        return f"`{reference}` has no ref; pin it to a full commit SHA"
-    if is_shared_repository(target) and ref != SHARED_REF:
-        return (
-            f"`{reference}` must call WebbPulse/.github at `@{SHARED_REF}`; "
-            "a SHA or other tag misses every shared check added since it was cut"
-        )
+        return Problem(f"`{reference}` has no ref; pin it to a full commit SHA")
+    if is_shared_repository(target):
+        return shared_pin_problem(reference, ref, version, history)
     owner = target.split("/", 1)[0].lower()
     if owner in trusted_owners:
         return None
     if FULL_SHA.fullmatch(ref):
         return None
-    return f"`{reference}` must be pinned to a full 40 character commit SHA, with the version in a trailing comment"
+    return Problem(
+        f"`{reference}` must be pinned to a full 40 character commit SHA, with the version in a trailing comment"
+    )
+
+
+def tooling_ref_problem(
+    value: ScalarNode, history: SharedHistory | None
+) -> Problem | None:
+    """Decide whether a literal `tooling-ref` names a commit on WebbPulse/.github `main`.
+
+    Args:
+        value: The `tooling-ref` value or default.
+        history: The fetched `main` history, if any.
+
+    Returns:
+        Why the value is rejected, or None when it is empty, an expression supplied at
+        run time, or a full SHA on `main`. Every problem belongs to the report-only
+        SHA requirement.
+    """
+    text = value.value.strip()
+    if not text or "${{" in text:
+        return None
+    subject = f"`{TOOLING_REF_INPUT}: {text}`"
+    if not FULL_SHA.fullmatch(text):
+        return Problem(
+            f"{subject} must be a full 40 character commit SHA on WebbPulse/.github main",
+            gate=True,
+        )
+    problem = commit_problem(subject, text, history)
+    return Problem(problem, gate=True) if problem is not None else None
+
+
+def tooling_ref_nodes(document: Node, workflow: bool) -> Iterator[ScalarNode]:
+    """Collect every literal `tooling-ref` a file passes or declares as a default.
+
+    Args:
+        document: The file's root node.
+        workflow: True for a workflow file, False for an action.
+
+    Yields:
+        Each `tooling-ref` passed under `with:` to a WebbPulse/.github reusable
+        workflow or action, and each `tooling-ref` input default the file declares.
+    """
+    if workflow:
+        triggers_node = mapping_get(document, "on")
+        inputs = mapping_get(mapping_get(triggers_node, "workflow_call"), "inputs")
+        callers: list[Node] = []
+        for _, job in mapping_items(mapping_get(document, "jobs")):
+            callers.append(job)
+            callers.extend(sequence_items(mapping_get(job, "steps")))
+    else:
+        inputs = mapping_get(document, "inputs")
+        callers = list(
+            sequence_items(mapping_get(mapping_get(document, "runs"), "steps"))
+        )
+    default = mapping_get(mapping_get(inputs, TOOLING_REF_INPUT), "default")
+    if isinstance(default, ScalarNode):
+        yield default
+    for caller in callers:
+        uses = mapping_get(caller, "uses")
+        if not isinstance(uses, ScalarNode):
+            continue
+        if not is_shared_repository(uses.value.partition("@")[0]):
+            continue
+        passed = mapping_get(mapping_get(caller, "with"), TOOLING_REF_INPUT)
+        if isinstance(passed, ScalarNode):
+            yield passed
 
 
 def uses_nodes_in_workflow(document: Node) -> Iterator[ScalarNode]:
@@ -305,8 +562,29 @@ def is_action(path: PurePosixPath) -> bool:
     return path.name in ACTION_FILE_NAMES
 
 
+def place(path: str, node: Node, problem: Problem, enforce: bool) -> Finding:
+    """Turn a problem into a finding on the node's line.
+
+    Args:
+        path: The file, relative to the repository root.
+        node: The node the problem is about.
+        problem: What is wrong.
+        enforce: Whether the SHA requirement fails the run.
+
+    Returns:
+        An error, or a warning when the problem belongs to the SHA requirement and
+        that requirement is report-only.
+    """
+    level: Level = "warning" if problem.gate and not enforce else "error"
+    return Finding(path, line_of(node), problem.message, level)
+
+
 def lint_file(
-    root: Path, path: PurePosixPath, trusted_owners: frozenset[str]
+    root: Path,
+    path: PurePosixPath,
+    trusted_owners: frozenset[str],
+    history: SharedHistory | None = None,
+    enforce_shared_sha: bool = False,
 ) -> list[Finding]:
     """Lint one workflow or action file.
 
@@ -314,6 +592,9 @@ def lint_file(
         root: The repository root.
         path: The file, relative to the root.
         trusted_owners: Lowercased repository owners allowed to use any ref.
+        history: The fetched WebbPulse/.github `main` history, if any.
+        enforce_shared_sha: Whether a floating `@v3` or an unverified `tooling-ref`
+            is an error instead of a warning.
 
     Returns:
         Every finding in the file, in document order.
@@ -328,14 +609,22 @@ def lint_file(
     if document is None:
         return []
     findings: list[Finding] = []
+    lines = text.splitlines()
     workflow = is_workflow(path)
     uses = (
         uses_nodes_in_workflow(document) if workflow else uses_nodes_in_action(document)
     )
     for node in uses:
-        problem = pin_problem(node.value, trusted_owners)
+        rest = lines[node.end_mark.line][node.end_mark.column :]
+        problem = pin_problem(
+            node.value, trusted_owners, trailing_version(rest), history
+        )
         if problem is not None:
-            findings.append(Finding(str(path), line_of(node), problem))
+            findings.append(place(str(path), node, problem, enforce_shared_sha))
+    for node in tooling_ref_nodes(document, workflow):
+        problem = tooling_ref_problem(node, history)
+        if problem is not None:
+            findings.append(place(str(path), node, problem, enforce_shared_sha))
     if workflow:
         findings.extend(structure_findings(str(path), document))
     return sorted(findings, key=lambda finding: finding.line)
@@ -376,6 +665,18 @@ def parse_owners(raw: str) -> frozenset[str]:
     return frozenset(owner.lower() for owner in re.split(r"[\s,]+", raw) if owner)
 
 
+def parse_flag(raw: str) -> bool:
+    """Parse a boolean flag the way a composite action passes it.
+
+    Args:
+        raw: The flag's text, such as `true` or `false`.
+
+    Returns:
+        True for `true`, `1` or `yes`, in any case; False otherwise.
+    """
+    return raw.strip().lower() in {"true", "1", "yes"}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Lint every tracked workflow and action file under a repository root.
 
@@ -383,25 +684,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv: Command line arguments; defaults to `sys.argv[1:]`.
 
     Returns:
-        0 when nothing was found, 1 otherwise.
+        0 when no error was found, 1 otherwise. Warnings alone return 0.
     """
     parser = argparse.ArgumentParser(
         description="Lint workflow and action files against the WebbPulse CI standard."
     )
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--trusted-owners", default="WebbPulse")
+    parser.add_argument(
+        "--shared-history",
+        type=Path,
+        default=None,
+        help="A git directory holding WebbPulse/.github main and its v* tags.",
+    )
+    parser.add_argument("--shared-main-ref", default=MAIN_REF)
+    parser.add_argument(
+        "--enforce-shared-sha",
+        default="false",
+        help="Whether a floating @v3 or unverified tooling-ref fails instead of warning.",
+    )
     arguments = parser.parse_args(argv)
     root: Path = arguments.repo_root
     trusted_owners = parse_owners(arguments.trusted_owners)
+    shared_history: Path | None = arguments.shared_history
+    history = (
+        SharedHistory(shared_history, arguments.shared_main_ref)
+        if shared_history is not None
+        else None
+    )
+    enforce = parse_flag(arguments.enforce_shared_sha)
     annotate = os.environ.get("GITHUB_ACTIONS") == "true"
     paths = discover(root)
     findings = [
-        finding for path in paths for finding in lint_file(root, path, trusted_owners)
+        finding
+        for path in paths
+        for finding in lint_file(root, path, trusted_owners, history, enforce)
     ]
     for finding in findings:
         print(finding.annotation() if annotate else finding.render())
-    print(f"Checked {len(paths)} workflow and action files: {len(findings)} findings.")
-    return 1 if findings else 0
+    errors = sum(1 for finding in findings if finding.level == "error")
+    warnings = len(findings) - errors
+    print(
+        f"Checked {len(paths)} workflow and action files: {errors} errors, {warnings} warnings."
+    )
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

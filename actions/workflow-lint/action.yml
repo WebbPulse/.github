@@ -3,8 +3,10 @@ description: >-
   Lints the repository's GitHub Actions workflows with actionlint, with shellcheck
   checking every `run:` script, then enforces the CI standard actionlint does not
   cover: every third party `uses:` in a workflow or composite action is pinned to a
-  full commit SHA, every `WebbPulse/.github` `uses:` is at `@v3`, every workflow declares top-level `permissions`, and every job
-  that runs steps declares `timeout-minutes`. Optionally runs a chosen subset of
+  full commit SHA, every `WebbPulse/.github` `uses:` and literal `tooling-ref` is a
+  released commit on WebbPulse/.github main (a floating `@v3` only warns until
+  `enforce-shared-sha` is on), every workflow declares top-level `permissions`, and
+  every job that runs steps declares `timeout-minutes`. Optionally runs a chosen subset of
   zizmor's audits, report-only unless enforced. Run it from the repository root after
   a checkout.
 
@@ -15,6 +17,14 @@ inputs:
       reusable workflows may be referenced by tag or branch instead of a commit SHA.
     required: false
     default: "WebbPulse"
+  enforce-shared-sha:
+    description: >-
+      Whether a WebbPulse/.github `uses:` still on the floating `@v3`, or a literal
+      `tooling-ref` that is not a commit on WebbPulse/.github main, fails the job.
+      "false", the default, reports them as warning annotations and passes. A SHA
+      pin that is not a released commit on main fails either way.
+    required: false
+    default: "false"
   zizmor-audits:
     description: >-
       zizmor audits to run, separated by commas or whitespace, such as
@@ -67,17 +77,40 @@ runs:
         set -euo pipefail
         "${RUNNER_TEMP}/actionlint/actionlint" -color -shellcheck shellcheck
 
+    - name: Fetch WebbPulse/.github main and its release tags
+      id: shared-history
+      if: ${{ !cancelled() }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        directory="${RUNNER_TEMP}/webbpulse-github-history.git"
+        rm -rf "$directory"
+        git init --quiet --bare "$directory"
+        git -C "$directory" remote add origin https://github.com/WebbPulse/.github.git
+        git -C "$directory" -c protocol.version=2 fetch --quiet --no-tags --filter=tree:0 origin \
+          "+refs/heads/main:refs/heads/main" "+refs/tags/v*:refs/tags/v*"
+        git -C "$directory" remote remove origin
+        echo "directory=$directory" >> "$GITHUB_OUTPUT"
+
     - name: Check action pins, permissions and job timeouts
       if: ${{ !cancelled() }}
       shell: bash
       env:
         WORKFLOW_LINT_TRUSTED_OWNERS: ${{ inputs.trusted-owners }}
         WORKFLOW_LINT_SCRIPT: ${{ github.action_path }}/workflow_lint.py
+        WORKFLOW_LINT_SHARED_HISTORY: ${{ steps.shared-history.outputs.directory }}
+        WORKFLOW_LINT_ENFORCE_SHARED_SHA: ${{ inputs.enforce-shared-sha }}
       run: |
         set -euo pipefail
+        history=()
+        if [ -n "$WORKFLOW_LINT_SHARED_HISTORY" ]; then
+          history=(--shared-history "$WORKFLOW_LINT_SHARED_HISTORY")
+        fi
         python "$WORKFLOW_LINT_SCRIPT" \
           --repo-root "$GITHUB_WORKSPACE" \
-          --trusted-owners "$WORKFLOW_LINT_TRUSTED_OWNERS"
+          --trusted-owners "$WORKFLOW_LINT_TRUSTED_OWNERS" \
+          --enforce-shared-sha "$WORKFLOW_LINT_ENFORCE_SHARED_SHA" \
+          "${history[@]}"
 
     - name: Install zizmor
       if: ${{ inputs.zizmor-audits != '' }}
