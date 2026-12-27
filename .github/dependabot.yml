@@ -5,12 +5,17 @@ updates:
       - "/"
       - "/actions/*"
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: "daily"
     open-pull-requests-limit: 5
     cooldown:
       default-days: 7
+      exclude:
+        - "WebbPulse/.github*"
     groups:
+      webbpulse-github:
+        applies-to: version-updates
+        patterns:
+          - "WebbPulse/.github*"
       minor-patch:
         applies-to: version-updates
         patterns: ["*"]
