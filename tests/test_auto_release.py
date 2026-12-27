@@ -781,7 +781,6 @@ def test_the_shipped_config_merges_every_product_live() -> None:
             "WebbPulse-Portfolio",
             "WebbPulse-Site",
             "WebbPulse-Terraform",
-            "Omnissiah",
             "Flagvane",
             "Watchlamp",
             "Spanwake",
