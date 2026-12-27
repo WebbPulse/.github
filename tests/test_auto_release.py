@@ -797,7 +797,7 @@ def test_auto_merge_and_workspaces_are_optional_and_off_by_default(tmp_path: Pat
 
 
 def test_the_shipped_config_merges_every_product_live() -> None:
-    """Each product has a tracking issue and auto-merges live, with an empty plan allowlist."""
+    """Each product auto-merges live; only CarModPicker allowlists its car generation seed re-run."""
     targets = planner.load_targets(TOOL / "repos.json")
     assert sorted(entry["repository"].split("/")[1] for entry in targets) == sorted(
         [
@@ -813,7 +813,10 @@ def test_the_shipped_config_merges_every_product_live() -> None:
     )
     assert all(entry["repository"].startswith("WebbPulse/") for entry in targets)
     assert all(entry["auto_merge"] == "live" for entry in targets)
-    assert all(entry["plan_allowlist"] == () for entry in targets)
+    allowlists = {entry["repository"]: entry["plan_allowlist"] for entry in targets}
+    car_allowlist = allowlists.pop("WebbPulse/CarModPicker")
+    assert car_allowlist == ("aws_lambda_invocation.car_generation_seed",)
+    assert all(allowlist == () for allowlist in allowlists.values())
 
 
 def test_repositories_are_selected_by_name_or_full_name() -> None:
