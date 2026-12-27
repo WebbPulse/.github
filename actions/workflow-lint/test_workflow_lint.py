@@ -751,6 +751,424 @@ def test_warnings_annotate_as_warnings_inside_github_actions(
     )
 
 
+GRANT_ALLOWLIST = """\
+[[grant]]
+repository = "WebbPulse/Example"
+workflow = ".github/workflows/report.yml"
+job = "post"
+permissions = ["checks"]
+reason = "Posts a check run no ruleset requires."
+
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/e2e.yml"
+job = "gate"
+permissions = ["checks"]
+reason = "Creates the e2e check run."
+"""
+
+GRANT_WORKFLOW = """\
+name: Report
+on: push
+permissions:
+{workflow_permissions}
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+{job_permissions}    steps:
+      - run: echo post
+"""
+
+GRANT_MESSAGE = (
+    "but is not on the check-grant allowlist; any job with that grant can post a "
+    "required check as GitHub Actions (SEC-75)"
+)
+
+
+@pytest.fixture
+def allowlist(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Write a check-grant allowlist for the grant tests.
+
+    Args:
+        tmp_path_factory: pytest's temporary directories.
+
+    Returns:
+        The allowlist file.
+    """
+    path = tmp_path_factory.mktemp("allowlist") / "allowlist.toml"
+    path.write_text(GRANT_ALLOWLIST, encoding="utf-8")
+    return path
+
+
+def grant_workflow(workflow_permissions: str, job_permissions: str = "") -> str:
+    """Return a one-job workflow with the given permissions.
+
+    Args:
+        workflow_permissions: The indented body of the top-level `permissions`.
+        job_permissions: The job's own `permissions` block, indented, or empty.
+
+    Returns:
+        The workflow text.
+    """
+    return GRANT_WORKFLOW.format(
+        workflow_permissions=workflow_permissions, job_permissions=job_permissions
+    )
+
+
+@pytest.mark.parametrize(
+    ("workflow_permissions", "job_permissions", "expected"),
+    [
+        (
+            "  contents: read",
+            "    permissions:\n      checks: write\n",
+            "`checks: write` through its `permissions`",
+        ),
+        (
+            "  contents: read\n  statuses: write",
+            "",
+            "`statuses: write` through the workflow's `permissions`",
+        ),
+        (
+            "  contents: read",
+            "    permissions: write-all\n",
+            "`checks: write`, `statuses: write` through its `permissions`",
+        ),
+    ],
+)
+def test_check_grants_off_the_allowlist_warn(
+    *,
+    tmp_path: Path,
+    lint: Lint,
+    allowlist: Path,
+    workflow_permissions: str,
+    job_permissions: str,
+    expected: str,
+) -> None:
+    """A job grant, an inherited grant and write-all all count, and warn report-only."""
+    text = grant_workflow(workflow_permissions, job_permissions)
+    root = make_repo(tmp_path, {".github/workflows/other.yml": text})
+    line = 6 + workflow_permissions.count("\n")
+    assert lint(root, "--grant-allowlist", str(allowlist)) == (
+        0,
+        [
+            f".github/workflows/other.yml:{line}: warning: job `post` holds {expected} {GRANT_MESSAGE}"
+        ],
+    )
+
+
+def test_write_all_at_the_workflow_level_is_inherited(
+    tmp_path: Path, lint: Lint, allowlist: Path
+) -> None:
+    """A top-level write-all reaches every job that does not narrow it."""
+    text = GRANT_WORKFLOW.replace(
+        "permissions:\n{workflow_permissions}\n", "permissions: write-all\n"
+    ).format(job_permissions="")
+    root = make_repo(tmp_path, {".github/workflows/other.yml": text})
+    assert lint(root, "--grant-allowlist", str(allowlist)) == (
+        0,
+        [
+            (
+                ".github/workflows/other.yml:5: warning: job `post` holds `checks: write`, "
+                f"`statuses: write` through the workflow's `permissions` {GRANT_MESSAGE}"
+            )
+        ],
+    )
+
+
+def test_a_job_narrowing_an_inherited_grant_passes(
+    tmp_path: Path, lint: Lint, allowlist: Path
+) -> None:
+    """A job's own permissions replace the workflow's, so narrowing them clears the grant."""
+    text = grant_workflow("  checks: write", "    permissions:\n      contents: read\n")
+    root = make_repo(tmp_path, {".github/workflows/other.yml": text})
+    assert lint(root, "--grant-allowlist", str(allowlist)) == (0, [])
+
+
+def test_check_grants_fail_once_enforced(
+    tmp_path: Path, lint: Lint, allowlist: Path
+) -> None:
+    """With --enforce-check-grants a grant off the allowlist is an error."""
+    text = grant_workflow("  checks: write")
+    root = make_repo(tmp_path, {".github/workflows/other.yml": text})
+    status, lines = lint(
+        root, "--grant-allowlist", str(allowlist), "--enforce-check-grants", "true"
+    )
+    assert status == 1
+    assert lines == [
+        f".github/workflows/other.yml:6: job `post` holds `checks: write` through the workflow's `permissions` {GRANT_MESSAGE}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("repository", "permissions", "expected"),
+    [
+        ("WebbPulse/Example", "  checks: write", []),
+        ("webbpulse/example", "  checks: write", []),
+        (
+            "WebbPulse/Other",
+            "  checks: write",
+            [
+                f".github/workflows/report.yml:6: warning: job `post` holds `checks: write` through the workflow's `permissions` {GRANT_MESSAGE}"
+            ],
+        ),
+        (
+            "WebbPulse/Example",
+            "  checks: write\n  statuses: write",
+            [
+                f".github/workflows/report.yml:7: warning: job `post` holds `statuses: write` through the workflow's `permissions` {GRANT_MESSAGE}"
+            ],
+        ),
+    ],
+)
+def test_allowlist_matches_repository_workflow_job_and_scope(
+    *,
+    tmp_path: Path,
+    lint: Lint,
+    allowlist: Path,
+    repository: str,
+    permissions: str,
+    expected: list[str],
+) -> None:
+    """An entry covers only its own repository, workflow, job and scopes."""
+    root = make_repo(
+        tmp_path, {".github/workflows/report.yml": grant_workflow(permissions)}
+    )
+    assert lint(
+        root, "--grant-allowlist", str(allowlist), "--repository", repository
+    ) == (0, expected)
+
+
+CALLER = """\
+name: E2E
+on: push
+permissions:
+  contents: read
+jobs:
+  e2e:
+    uses: {uses}
+    permissions:
+      checks: write
+"""
+
+
+@pytest.mark.parametrize(
+    ("uses", "expected"),
+    [
+        ("WebbPulse/.github/.github/workflows/e2e.yml@v3", []),
+        (
+            "WebbPulse/.github/.github/workflows/python-ci.yml@v3",
+            [
+                f".github/workflows/e2e.yml:6: warning: job `e2e` passes `checks: write` through its `permissions` {GRANT_MESSAGE}"
+            ],
+        ),
+        (
+            "./.github/workflows/e2e-reusable.yml",
+            [
+                f".github/workflows/e2e.yml:6: warning: job `e2e` passes `checks: write` through its `permissions` {GRANT_MESSAGE}"
+            ],
+        ),
+    ],
+)
+def test_grant_passed_to_a_reusable_workflow(
+    *,
+    tmp_path: Path,
+    lint: Lint,
+    allowlist: Path,
+    uses: str,
+    expected: list[str],
+) -> None:
+    """Passing a grant is allowed only into a shared workflow whose own jobs are allowlisted."""
+    text = CALLER.format(uses=uses)
+    root = make_repo(tmp_path, {".github/workflows/e2e.yml": text})
+    status, lines = lint(root, "--grant-allowlist", str(allowlist))
+    assert status == 0
+    assert [line for line in lines if "floats on" not in line] == expected
+
+
+@pytest.mark.parametrize(
+    "allowlist_text",
+    [
+        "[[grant]\n",
+        'grant = "x"\n',
+        '[[grant]]\nrepository = "a/b"\nworkflow = "w"\njob = "j"\npermissions = ["checks"]\n',
+        '[[grant]]\nrepository = "a/b"\nworkflow = "w"\njob = "j"\npermissions = ["contents"]\nreason = "r"\n',
+        '[[grant]]\nrepository = "a/b"\nworkflow = "w"\njob = "j"\npermissions = []\nreason = "r"\n',
+    ],
+)
+def test_malformed_allowlist_fails_the_run(
+    tmp_path: Path, lint: Lint, allowlist_text: str
+) -> None:
+    """A broken allowlist fails instead of silently allowing or denying nothing."""
+    path = tmp_path / "allowlist.toml"
+    path.write_text(allowlist_text, encoding="utf-8")
+    root = make_repo(tmp_path / "repo", {"README": "x"})
+    status, lines = lint(root, "--grant-allowlist", str(path))
+    assert status == 1
+    assert len(lines) == 1
+    assert str(path) in lines[0]
+
+
+def test_the_shipped_allowlist_covers_the_shared_e2e_jobs() -> None:
+    """The real allowlist parses and lets every e2e.yml job that posts the check hold it."""
+    allowances = workflow_lint.load_allowlist(workflow_lint.DEFAULT_GRANT_ALLOWLIST)
+    e2e_jobs = {
+        allowance.job
+        for allowance in allowances
+        if allowance.repository == "webbpulse/.github"
+        and allowance.workflow == ".github/workflows/e2e.yml"
+    }
+    assert e2e_jobs == {"gate", "e2e", "zap-baseline", "finalize", "hotfix"}
+    assert all(allowance.reason for allowance in allowances)
+
+
+NAMED = """\
+name: {workflow_name}
+on: {trigger}
+permissions:
+  contents: read
+jobs:
+  {job_key}:
+{job_name}    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo ok
+"""
+
+
+@pytest.mark.parametrize(
+    (
+        "path",
+        "repository",
+        "workflow_name",
+        "trigger",
+        "job_key",
+        "job_name",
+        "expected",
+    ),
+    [
+        (".github/workflows/ci.yml", "", "CI", "push", "all-checks-passed", "", None),
+        (
+            ".github/workflows/ci.yml",
+            "",
+            "CI",
+            "push",
+            "all-checks-passed",
+            "    name: all-checks-passed\n",
+            None,
+        ),
+        (
+            ".github/workflows/deploy.yml",
+            "",
+            "Deploy",
+            "push",
+            "all-checks-passed",
+            "",
+            (
+                6,
+                "job `all-checks-passed` is named `all-checks-passed`, which can report the required check `all-checks-passed`; only the `all-checks-passed` job of `.github/workflows/ci.yml` may use that name (SEC-75)",
+            ),
+        ),
+        (
+            ".github/workflows/ci.yml",
+            "",
+            "CI",
+            "push",
+            "fake",
+            "    name: All-Checks-Passed\n",
+            (
+                7,
+                "job `fake` is named `All-Checks-Passed`, which can report the required check `all-checks-passed`; only the `all-checks-passed` job of `.github/workflows/ci.yml` may use that name (SEC-75)",
+            ),
+        ),
+        (
+            ".github/workflows/e2e.yml",
+            "WebbPulse/Site",
+            "E2E",
+            "push",
+            "e2e",
+            "    name: e2e (staging)\n",
+            (
+                7,
+                "job `e2e` is named `e2e (staging)`, which can report the required check `e2e (staging)`; only WebbPulse/.github's `.github/workflows/e2e.yml` may use that name (SEC-75)",
+            ),
+        ),
+        (
+            ".github/workflows/smoke.yml",
+            "",
+            "Smoke",
+            "push",
+            "smoke",
+            "    name: e2e (${{ github.ref_name }})\n",
+            (
+                7,
+                "job `smoke` is named `e2e (${{ github.ref_name }})`, which can report the required check `e2e (staging)`; only WebbPulse/.github's `.github/workflows/e2e.yml` may use that name (SEC-75)",
+            ),
+        ),
+        (
+            ".github/workflows/smoke.yml",
+            "",
+            "all-checks-passed",
+            "push",
+            "smoke",
+            "",
+            (
+                1,
+                "the workflow is named `all-checks-passed`, which can report the required check `all-checks-passed`; only the `all-checks-passed` job of `.github/workflows/ci.yml` may use that name (SEC-75)",
+            ),
+        ),
+        (
+            ".github/workflows/e2e.yml",
+            "WebbPulse/.github",
+            "E2E",
+            "push",
+            "e2e",
+            "    name: e2e (staging)\n",
+            None,
+        ),
+        (
+            ".github/workflows/python-ci.yml",
+            "",
+            "Python CI",
+            "workflow_call",
+            "all-checks-passed",
+            "",
+            None,
+        ),
+        (
+            ".github/workflows/smoke.yml",
+            "",
+            "Smoke",
+            "push",
+            "smoke",
+            "    name: e2e (local)\n",
+            None,
+        ),
+    ],
+)
+def test_required_check_names_only_in_their_canonical_places(
+    *,
+    tmp_path: Path,
+    lint: Lint,
+    path: str,
+    repository: str,
+    workflow_name: str,
+    trigger: str,
+    job_key: str,
+    job_name: str,
+    expected: tuple[int, str] | None,
+) -> None:
+    """A job or workflow named like a required check warns unless it is the canonical one."""
+    text = NAMED.format(
+        workflow_name=workflow_name, trigger=trigger, job_key=job_key, job_name=job_name
+    )
+    root = make_repo(tmp_path, {path: text})
+    assert lint(root, "--repository", repository) == (
+        0,
+        [] if expected is None else [f"{path}:{expected[0]}: warning: {expected[1]}"],
+    )
+
+
 def test_this_repository_passes() -> None:
     """The org repository's own workflows and actions meet the standard they enforce."""
     root = Path(__file__).resolve().parents[2]

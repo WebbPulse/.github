@@ -13,13 +13,21 @@ Three rules, on top of what actionlint already checks:
   while callers migrate (PLAT-932), with a warning unless the requirement is
   enforced. A literal `tooling-ref` passed to a shared workflow, or declared as an
   input default, must be a commit on `main` too.
+* No job holds `statuses: write` or `checks: write` unless the check-grant
+  allowlist names it, because a required check is satisfied by anything GitHub
+  Actions posts under that name (SEC-75). The grant counts whether it is written
+  on the job, inherited from the workflow, given by `write-all`, or passed to a
+  reusable workflow by its caller.
+* No job or workflow is named like a required check (`all-checks-passed`,
+  `e2e (staging)`) outside the canonical places: the `all-checks-passed` job of
+  `ci.yml`, and WebbPulse/.github's `e2e.yml`.
 * Every workflow declares top-level `permissions` (or scopes every job itself, or
   is reusable only and so bounded by its caller), and every job that runs `steps:`
   declares `timeout-minutes`.
 
 Findings print as `path:line: message`, and as GitHub annotations when the script
-runs inside GitHub Actions. Warnings come from the report-only SHA requirement and
-print as `path:line: warning: message`. The exit status is 1 when any error was
+runs inside GitHub Actions. Warnings come from the report-only gates (the SHA
+requirement and the check-grant rules) and print as `path:line: warning: message`. The exit status is 1 when any error was
 found; warnings alone pass.
 """
 
@@ -30,6 +38,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -53,7 +62,18 @@ PIN_FORMAT: Final[str] = (
     "in a trailing comment (`@<sha> # vX.Y.Z`)"
 )
 
+CHECK_GRANTS: Final[frozenset[str]] = frozenset({"checks", "statuses"})
+REQUIRED_CHECK_NAMES: Final[tuple[str, ...]] = ("all-checks-passed", "e2e (staging)")
+CI_WORKFLOW: Final[str] = ".github/workflows/ci.yml"
+SHARED_E2E_WORKFLOW: Final[str] = ".github/workflows/e2e.yml"
+ALL_CHECKS_PASSED: Final[str] = "all-checks-passed"
+DEFAULT_GRANT_ALLOWLIST: Final[Path] = (
+    Path(__file__).resolve().parent / "check-grant-allowlist.toml"
+)
+EXPRESSION = re.compile(r"\$\{\{.*?\}\}")
+
 Level = Literal["error", "warning"]
+Gate = Literal["shared-sha", "check-grants"]
 
 
 @dataclass(frozen=True)
@@ -96,12 +116,55 @@ class Problem:
 
     Attributes:
         message: What is wrong and how to fix it.
-        gate: True when the problem belongs to the report-only SHA requirement, so it
-            is a warning until that requirement is enforced.
+        gate: The report-only gate the problem belongs to, so it is a warning until
+            that gate is enforced; None for a rule that always fails.
     """
 
     message: str
-    gate: bool = False
+    gate: Gate | None = None
+
+
+@dataclass(frozen=True)
+class GrantAllowance:
+    """One job the check-grant allowlist lets hold `checks` or `statuses` write.
+
+    Attributes:
+        repository: The repository, as `owner/name`, lowercased.
+        workflow: The workflow file, relative to the repository root.
+        job: The job's key in that workflow.
+        permissions: The scopes the job may hold at `write`.
+        reason: Why the job needs them.
+    """
+
+    repository: str
+    workflow: str
+    job: str
+    permissions: frozenset[str]
+    reason: str
+
+
+class AllowlistError(ValueError):
+    """The check-grant allowlist file is malformed."""
+
+
+@dataclass(frozen=True)
+class Context:
+    """Everything a file is linted against besides its own text.
+
+    Attributes:
+        trusted_owners: Lowercased repository owners allowed to use any ref.
+        history: The fetched WebbPulse/.github `main` history, if any.
+        repository: The repository being linted, as `owner/name`, lowercased; empty
+            when unknown, which matches no allowlist entry or canonical place.
+        allowances: The check-grant allowlist.
+        enforced: The report-only gates that fail the run instead of warning.
+    """
+
+    trusted_owners: frozenset[str]
+    history: SharedHistory | None = None
+    repository: str = ""
+    allowances: tuple[GrantAllowance, ...] = ()
+    enforced: frozenset[Gate] = frozenset()
 
 
 class SharedHistory:
@@ -298,7 +361,7 @@ def shared_pin_problem(
     if ref == FLOATING_SHARED_REF:
         return Problem(
             f"`{reference}` floats on `@{FLOATING_SHARED_REF}`; pin it to {PIN_FORMAT}",
-            gate=True,
+            gate="shared-sha",
         )
     if not FULL_SHA.fullmatch(ref):
         return Problem(f"`{reference}` must pin WebbPulse/.github to {PIN_FORMAT}")
@@ -389,10 +452,10 @@ def tooling_ref_problem(
     if not FULL_SHA.fullmatch(text):
         return Problem(
             f"{subject} must be a full 40 character commit SHA on WebbPulse/.github main",
-            gate=True,
+            gate="shared-sha",
         )
     problem = commit_problem(subject, text, history)
-    return Problem(problem, gate=True) if problem is not None else None
+    return Problem(problem, gate="shared-sha") if problem is not None else None
 
 
 def tooling_ref_nodes(document: Node, workflow: bool) -> Iterator[ScalarNode]:
@@ -562,39 +625,303 @@ def is_action(path: PurePosixPath) -> bool:
     return path.name in ACTION_FILE_NAMES
 
 
-def place(path: str, node: Node, problem: Problem, enforce: bool) -> Finding:
+def load_allowlist(path: Path) -> tuple[GrantAllowance, ...]:
+    """Read the check-grant allowlist.
+
+    Args:
+        path: A TOML file of `[[grant]]` tables, each with `repository`, `workflow`,
+            `job`, `permissions` and `reason`.
+
+    Returns:
+        The allowances, in file order.
+
+    Raises:
+        AllowlistError: When the file does not parse or an entry is incomplete.
+    """
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        message = f"cannot read the check-grant allowlist {path}: {error}"
+        raise AllowlistError(message) from error
+    entries: object = data.get("grant", [])
+    if not isinstance(entries, list):
+        message = f"{path}: `grant` must be an array of tables"
+        raise AllowlistError(message)
+    return tuple(
+        parse_allowance(path, index, entry)
+        for index, entry in enumerate(entries, start=1)
+    )
+
+
+def parse_allowance(path: Path, index: int, entry: object) -> GrantAllowance:
+    """Validate one `[[grant]]` table of the allowlist.
+
+    Args:
+        path: The allowlist file, for the error message.
+        index: The entry's 1-based position.
+        entry: The parsed table.
+
+    Returns:
+        The allowance.
+
+    Raises:
+        AllowlistError: When a field is missing, empty or of the wrong type.
+    """
+    where = f"{path}: grant {index}"
+    if not isinstance(entry, dict):
+        message = f"{where} must be a table"
+        raise AllowlistError(message)
+    fields: dict[str, str] = {}
+    for key in ("repository", "workflow", "job", "reason"):
+        value: object = entry.get(key)
+        if not isinstance(value, str) or not value.strip():
+            message = f"{where} needs a non-empty `{key}`"
+            raise AllowlistError(message)
+        fields[key] = value.strip()
+    scopes: object = entry.get("permissions")
+    if (
+        not isinstance(scopes, list)
+        or not scopes
+        or not all(isinstance(scope, str) and scope in CHECK_GRANTS for scope in scopes)
+    ):
+        message = (
+            f"{where} needs `permissions`, a non-empty list of `checks` and `statuses`"
+        )
+        raise AllowlistError(message)
+    return GrantAllowance(
+        repository=fields["repository"].lower(),
+        workflow=fields["workflow"],
+        job=fields["job"],
+        permissions=frozenset(str(scope) for scope in scopes),
+        reason=fields["reason"],
+    )
+
+
+def granted_scopes(permissions: Node | None) -> frozenset[str]:
+    """Name the check scopes a `permissions` value grants at `write`.
+
+    Args:
+        permissions: A `permissions` node: `write-all`, `read-all`, or a mapping.
+
+    Returns:
+        The subset of `checks` and `statuses` granted `write`.
+    """
+    if isinstance(permissions, ScalarNode):
+        return CHECK_GRANTS if permissions.value.strip() == "write-all" else frozenset()
+    return frozenset(
+        key.value
+        for key, value in mapping_items(permissions)
+        if key.value in CHECK_GRANTS
+        and isinstance(value, ScalarNode)
+        and value.value.strip() == "write"
+    )
+
+
+def shared_workflow_path(uses: Node | None) -> str | None:
+    """Name the WebbPulse/.github workflow file a job-level `uses:` calls.
+
+    Args:
+        uses: The job's `uses:` node.
+
+    Returns:
+        The workflow path inside WebbPulse/.github, such as
+        `.github/workflows/e2e.yml`, or None when the job calls anything else.
+    """
+    if not isinstance(uses, ScalarNode):
+        return None
+    target = uses.value.strip().partition("@")[0]
+    if not is_shared_repository(target):
+        return None
+    return target.split("/", 2)[2] if target.count("/") >= 2 else None
+
+
+def allowed_scopes(
+    context: Context, workflow: str, job: str, uses: Node | None
+) -> frozenset[str]:
+    """Name the check scopes the allowlist lets a job hold at `write`.
+
+    A job that calls a WebbPulse/.github reusable workflow may pass it the scopes
+    the allowlist grants that workflow's own jobs, since only that reviewed,
+    pinned code runs with them.
+
+    Args:
+        context: The lint context with the allowlist and repository.
+        workflow: The job's workflow file.
+        job: The job's key.
+        uses: The job's `uses:` node, if it calls a reusable workflow.
+
+    Returns:
+        The scopes allowed.
+    """
+    callee = shared_workflow_path(uses)
+    scopes: set[str] = set()
+    for allowance in context.allowances:
+        own = (
+            allowance.repository == context.repository
+            and allowance.workflow == workflow
+            and allowance.job == job
+        )
+        passed = (
+            callee is not None
+            and allowance.repository == SHARED_REPOSITORY
+            and allowance.workflow == callee
+        )
+        if own or passed:
+            scopes |= allowance.permissions
+    return frozenset(scopes)
+
+
+def grant_findings(path: str, document: Node, context: Context) -> Iterator[Finding]:
+    """Check every job's effective `checks` and `statuses` grants against the allowlist.
+
+    Args:
+        path: The workflow's path, relative to the repository root.
+        document: The workflow's root node.
+        context: The lint context.
+
+    Yields:
+        A finding on each job whose effective permissions, its own or else the
+        workflow's, grant a check scope at `write` that the allowlist does not.
+    """
+    workflow_permissions = mapping_get(document, "permissions")
+    for job_key, job in mapping_items(mapping_get(document, "jobs")):
+        own = mapping_get(job, "permissions")
+        source = (
+            "its `permissions`" if own is not None else "the workflow's `permissions`"
+        )
+        held = granted_scopes(own if own is not None else workflow_permissions)
+        uses = mapping_get(job, "uses")
+        excess = held - allowed_scopes(context, path, job_key.value, uses)
+        if not excess:
+            continue
+        scopes = ", ".join(f"`{scope}: write`" for scope in sorted(excess))
+        verb = "passes" if uses is not None else "holds"
+        problem = Problem(
+            f"job `{job_key.value}` {verb} {scopes} through {source} but is not on the "
+            "check-grant allowlist; any job with that grant can post a required check "
+            "as GitHub Actions (SEC-75)",
+            gate="check-grants",
+        )
+        yield place(path, job_key, problem, context)
+
+
+def could_be(name: str, required: str) -> bool:
+    """Tell whether a job or workflow name equals, or may render as, a required check.
+
+    Args:
+        name: The name as written, possibly with `${{ }}` expressions.
+        required: A required check name.
+
+    Returns:
+        True when the literal name equals the required name, ignoring case, or when
+        the name has expressions and its literal text fits around the required name.
+    """
+    if "${{" not in name:
+        return name.strip().casefold() == required.casefold()
+    parts = (re.escape(part) for part in EXPRESSION.split(name.strip()))
+    pattern = ".*".join(parts)
+    return re.fullmatch(pattern, required, flags=re.IGNORECASE) is not None
+
+
+def is_canonical(path: str, job: str | None, required: str, context: Context) -> bool:
+    """Tell whether a required check name sits in its canonical place.
+
+    Args:
+        path: The workflow file.
+        job: The job's key, or None for the workflow's own `name`.
+        required: The required check name the name matches.
+        context: The lint context with the repository.
+
+    Returns:
+        True for the `all-checks-passed` job of `ci.yml`, and for anything in
+        WebbPulse/.github's `e2e.yml` named `e2e (staging)`.
+    """
+    if required == ALL_CHECKS_PASSED:
+        return path == CI_WORKFLOW and job == ALL_CHECKS_PASSED
+    return context.repository == SHARED_REPOSITORY and path == SHARED_E2E_WORKFLOW
+
+
+def name_findings(path: str, document: Node, context: Context) -> Iterator[Finding]:
+    """Check job and workflow names for required check names outside their places.
+
+    Args:
+        path: The workflow's path, relative to the repository root.
+        document: The workflow's root node.
+        context: The lint context.
+
+    Yields:
+        A finding for the workflow `name` or a job's name (its `name`, or its key
+        when it has none) that equals a required check name, or may render as one
+        through an expression. A reusable-only workflow is skipped: its jobs report
+        as `<caller job> / <job>`, so their names cannot match a required check.
+    """
+    if is_reusable_only(document):
+        return
+    candidates: list[tuple[Node, str, str | None]] = []
+    workflow_name = mapping_get(document, "name")
+    if isinstance(workflow_name, ScalarNode):
+        candidates.append((workflow_name, workflow_name.value, None))
+    for job_key, job in mapping_items(mapping_get(document, "jobs")):
+        job_name = mapping_get(job, "name")
+        if isinstance(job_name, ScalarNode):
+            candidates.append((job_name, job_name.value, job_key.value))
+        else:
+            candidates.append((job_key, job_key.value, job_key.value))
+    for node, name, job in candidates:
+        for required in REQUIRED_CHECK_NAMES:
+            if not could_be(name, required) or is_canonical(
+                path, job, required, context
+            ):
+                continue
+            owner = "the workflow" if job is None else f"job `{job}`"
+            problem = Problem(
+                f"{owner} is named `{name}`, which can report the required check "
+                f"`{required}`; only {canonical_place(required)} may use that name "
+                "(SEC-75)",
+                gate="check-grants",
+            )
+            yield place(path, node, problem, context)
+
+
+def canonical_place(required: str) -> str:
+    """Describe where a required check name may appear.
+
+    Args:
+        required: A required check name.
+
+    Returns:
+        The canonical place, in words.
+    """
+    if required == ALL_CHECKS_PASSED:
+        return "the `all-checks-passed` job of `.github/workflows/ci.yml`"
+    return "WebbPulse/.github's `.github/workflows/e2e.yml`"
+
+
+def place(path: str, node: Node, problem: Problem, context: Context) -> Finding:
     """Turn a problem into a finding on the node's line.
 
     Args:
         path: The file, relative to the repository root.
         node: The node the problem is about.
         problem: What is wrong.
-        enforce: Whether the SHA requirement fails the run.
+        context: The lint context, naming the enforced gates.
 
     Returns:
-        An error, or a warning when the problem belongs to the SHA requirement and
-        that requirement is report-only.
+        An error, or a warning when the problem belongs to a gate that is still
+        report-only.
     """
-    level: Level = "warning" if problem.gate and not enforce else "error"
+    report_only = problem.gate is not None and problem.gate not in context.enforced
+    level: Level = "warning" if report_only else "error"
     return Finding(path, line_of(node), problem.message, level)
 
 
-def lint_file(
-    root: Path,
-    path: PurePosixPath,
-    trusted_owners: frozenset[str],
-    history: SharedHistory | None = None,
-    enforce_shared_sha: bool = False,
-) -> list[Finding]:
+def lint_file(root: Path, path: PurePosixPath, context: Context) -> list[Finding]:
     """Lint one workflow or action file.
 
     Args:
         root: The repository root.
         path: The file, relative to the root.
-        trusted_owners: Lowercased repository owners allowed to use any ref.
-        history: The fetched WebbPulse/.github `main` history, if any.
-        enforce_shared_sha: Whether a floating `@v3` or an unverified `tooling-ref`
-            is an error instead of a warning.
+        context: What the file is linted against.
 
     Returns:
         Every finding in the file, in document order.
@@ -617,16 +944,18 @@ def lint_file(
     for node in uses:
         rest = lines[node.end_mark.line][node.end_mark.column :]
         problem = pin_problem(
-            node.value, trusted_owners, trailing_version(rest), history
+            node.value, context.trusted_owners, trailing_version(rest), context.history
         )
         if problem is not None:
-            findings.append(place(str(path), node, problem, enforce_shared_sha))
+            findings.append(place(str(path), node, problem, context))
     for node in tooling_ref_nodes(document, workflow):
-        problem = tooling_ref_problem(node, history)
+        problem = tooling_ref_problem(node, context.history)
         if problem is not None:
-            findings.append(place(str(path), node, problem, enforce_shared_sha))
+            findings.append(place(str(path), node, problem, context))
     if workflow:
         findings.extend(structure_findings(str(path), document))
+        findings.extend(grant_findings(str(path), document, context))
+        findings.extend(name_findings(str(path), document, context))
     return sorted(findings, key=lambda finding: finding.line)
 
 
@@ -703,23 +1032,47 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="false",
         help="Whether a floating @v3 or unverified tooling-ref fails instead of warning.",
     )
+    parser.add_argument(
+        "--repository",
+        default="",
+        help="The repository being linted, as owner/name, for the check-grant rules.",
+    )
+    parser.add_argument("--grant-allowlist", type=Path, default=DEFAULT_GRANT_ALLOWLIST)
+    parser.add_argument(
+        "--enforce-check-grants",
+        default="false",
+        help="Whether check-grant and required-name findings fail instead of warning.",
+    )
     arguments = parser.parse_args(argv)
     root: Path = arguments.repo_root
-    trusted_owners = parse_owners(arguments.trusted_owners)
     shared_history: Path | None = arguments.shared_history
     history = (
         SharedHistory(shared_history, arguments.shared_main_ref)
         if shared_history is not None
         else None
     )
-    enforce = parse_flag(arguments.enforce_shared_sha)
+    enforced: set[Gate] = set()
+    if parse_flag(arguments.enforce_shared_sha):
+        enforced.add("shared-sha")
+    if parse_flag(arguments.enforce_check_grants):
+        enforced.add("check-grants")
+    try:
+        allowances = load_allowlist(arguments.grant_allowlist)
+    except AllowlistError as error:
+        print(
+            f"::error::{error}" if os.environ.get("GITHUB_ACTIONS") == "true" else error
+        )
+        return 1
+    context = Context(
+        trusted_owners=parse_owners(arguments.trusted_owners),
+        history=history,
+        repository=str(arguments.repository).strip().lower(),
+        allowances=allowances,
+        enforced=frozenset(enforced),
+    )
     annotate = os.environ.get("GITHUB_ACTIONS") == "true"
     paths = discover(root)
-    findings = [
-        finding
-        for path in paths
-        for finding in lint_file(root, path, trusted_owners, history, enforce)
-    ]
+    findings = [finding for path in paths for finding in lint_file(root, path, context)]
     for finding in findings:
         print(finding.annotation() if annotate else finding.render())
     errors = sum(1 for finding in findings if finding.level == "error")
