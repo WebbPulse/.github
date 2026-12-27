@@ -4855,6 +4855,15 @@ use, and point each `directory` at the right place (`directories:` with a glob s
   soon as an advisory is published.
 - **One `minor-patch` group per entry**, `applies-to: version-updates`, so a week of
   bumps arrives as one PR per ecosystem and directory, and majors stay separate PRs.
+- **`WebbPulse/.github` bumps daily, grouped, with no cooldown** (PLAT-935). The
+  `github-actions` entry runs `daily`, its `webbpulse-github` group comes before
+  `minor-patch` and matches `WebbPulse/.github*`, and `cooldown.exclude` lists the same
+  pattern. A repository pinned to a `.github` commit SHA gets one PR carrying every
+  reusable workflow and composite action to the newest `vX.Y.Z` tag, the day it is
+  tagged, majors included. Third-party actions keep the 7-day cooldown and their
+  `minor-patch` group; they are checked daily because Dependabot refuses a second
+  `github-actions` entry for the same directory and target branch, so the schedule is
+  per entry. For an urgent deploy fix, bump the pin by hand in a PR instead of waiting.
 - **`target-branch: "staging"`** for products. Libraries and infrastructure-only
   repositories that PR into `main` drop it.
 - **CodeArtifact registries** for the `uv` and `npm` entries whose lockfiles hold
