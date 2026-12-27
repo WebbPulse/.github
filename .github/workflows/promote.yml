@@ -52,7 +52,7 @@ jobs:
       contents: write
       pull-requests: write
       checks: read
-      statuses: read
+      statuses: write
     outputs:
       result: ${{ steps.stage.outputs.result }}
       mode: ${{ steps.stage.outputs.mode }}

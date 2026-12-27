@@ -5433,6 +5433,12 @@ dispatch suite that rulesets do not count.
 
 Outputs: `result`, `merged-sha` and `pull-request`.
 
+`statuses: write` is for the `release-freeze` status the merger holds on the staging head
+while it validates a release. The caller must not set a `concurrency` group of its own: this
+workflow already holds `promote-<owner/name>`, GitHub cancels a run whose caller holds the
+same group as a deadlock, and a caller-level group would let an event the caller's `if`
+skips replace a pass that is waiting its turn.
+
 ```yaml
 jobs:
   promote:
@@ -5441,7 +5447,7 @@ jobs:
       pull-requests: write
       actions: write
       checks: read
-      statuses: read
+      statuses: write
     uses: WebbPulse/.github/.github/workflows/promote.yml@v3
     with:
       production-workflows: |

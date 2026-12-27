@@ -254,7 +254,7 @@ def test_the_workflow_grants_nothing_by_default_and_each_job_least_privilege() -
         "contents": "write",
         "pull-requests": "write",
         "checks": "read",
-        "statuses": "read",
+        "statuses": "write",
     }
     assert job("release")["permissions"] == {
         "contents": "write",
