@@ -425,7 +425,7 @@ class FakeInvoke:
 
 
 OK_BODY = json.dumps({"statusCode": 200, "body": "{}"})
-OK = (0, {"StatusCode": 200}, OK_BODY, "")
+OK: tuple[int, dict[str, object], str, str] = (0, {"StatusCode": 200}, OK_BODY, "")
 
 
 class SmokeEventTests(unittest.TestCase):
@@ -928,6 +928,289 @@ class PublishPlanCommandTests(unittest.TestCase):
                 )
         self.assertEqual(code, 1)
         self.assertIn("::error::", stderr.getvalue())
+
+
+class PreflightCommandTests(unittest.TestCase):
+    """The preflight command, run before any alias moves."""
+
+    def run_command(
+        self,
+        fake: FakeInvoke,
+        *,
+        action: str = "code",
+        deployed: object = None,
+        function: str = "a-api",
+    ) -> tuple[int, str, str]:
+        """Run preflight against files in a scratch directory, with a-api published as version 5.
+
+        Args:
+            fake: The AWS CLI stand-in.
+            action: The publish decision for a-api.
+            deployed: The narrowed targets; defaults to every requested target.
+            function: The function to check.
+
+        Returns:
+            The exit code, the result line written for the summary, and what was printed.
+        """
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        requested = {"a-api": ["live", "beta"], "a-worker": ["live"]}
+        (scratch / "requested.json").write_text(json.dumps(requested))
+        (scratch / "targets.json").write_text(json.dumps(requested if deployed is None else deployed))
+        published = {"a-api": {"version": "5", "code_sha256": "x"}, "a-worker": {"version": "8", "code_sha256": "x"}}
+        (scratch / "published.json").write_text(json.dumps(published))
+        decisions = {"a-api": {"action": action}, "a-worker": {"action": "code"}}
+        (scratch / "decisions.json").write_text(json.dumps(decisions))
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            code = subject.main(
+                [
+                    "preflight",
+                    "--targets",
+                    str(scratch / "targets.json"),
+                    "--requested",
+                    str(scratch / "requested.json"),
+                    "--published",
+                    str(scratch / "published.json"),
+                    "--decisions",
+                    str(scratch / "decisions.json"),
+                    "--function",
+                    function,
+                    "--region",
+                    "us-west-2",
+                    "--attempts",
+                    "2",
+                    "--result-out",
+                    str(scratch / "result.txt"),
+                ],
+                runner=fake,
+                sleeper=lambda _: None,
+            )
+        return code, (scratch / "result.txt").read_text(), printed.getvalue()
+
+    def test_invokes_the_published_version_not_the_alias(self) -> None:
+        """It invokes the version number just published, once for the function, with the smoke event."""
+        fake = FakeInvoke([OK])
+        code, line, _ = self.run_command(fake)
+        self.assertEqual((code, len(fake.calls)), (0, 1))
+        call = fake.calls[0]
+        self.assertEqual(call[call.index("--qualifier") + 1], "5")
+        self.assertEqual(json.loads(call[call.index("--payload") + 1]), subject.smoke_event("/health"))
+        self.assertIn("a-api version 5 answered GET /health with 200 before any alias moved", line)
+
+    def test_fails_when_the_version_does_not_answer_200(self) -> None:
+        """A version answering anything but 200 fails the command, saying the alias did not move."""
+        bad = (0, {}, json.dumps({"statusCode": 500}), "")
+        code, line, _ = self.run_command(FakeInvoke([bad, bad]))
+        self.assertEqual(code, 1)
+        self.assertTrue(line.startswith("preflight=FAILED"))
+        self.assertIn("a-api version 5 did not answer GET /health with 200", line)
+        self.assertIn("The alias did not move", line)
+
+    def test_fails_on_a_startup_crash(self) -> None:
+        """A version whose runtime fails to start, a FunctionError, fails the command."""
+        crash = (0, {"StatusCode": 200, "FunctionError": "Unhandled"}, '{"errorType":"Runtime.ExitError"}', "")
+        code, line, _ = self.run_command(FakeInvoke([crash, crash]))
+        self.assertEqual(code, 1)
+        self.assertIn("function error Unhandled", line)
+
+    def test_passes_once_a_cold_start_answers(self) -> None:
+        """It retries, so a first slow answer followed by a 200 passes."""
+        code, _, _ = self.run_command(FakeInvoke([(0, {}, json.dumps({"statusCode": 502}), ""), OK]))
+        self.assertEqual(code, 0)
+
+    def test_warns_and_passes_when_the_role_may_not_invoke_versions(self) -> None:
+        """Without invoke on versions it warns once, naming the grant, and lets the deploy go on as before."""
+        fake = FakeInvoke([(254, {}, "", INVOKE_DENIED)])
+        code, line, printed = self.run_command(fake)
+        self.assertEqual((code, len(fake.calls)), (0, 1))
+        self.assertTrue(line.startswith("preflight=NOT RUN"))
+        self.assertIn("::warning::", printed)
+        self.assertIn("a-api:*", line)
+
+    def test_skips_a_function_that_published_nothing(self) -> None:
+        """An unchanged function moves no alias, so nothing is invoked."""
+        fake = FakeInvoke([])
+        code, line, _ = self.run_command(fake, action="none")
+        self.assertEqual((code, fake.calls), (0, []))
+        self.assertIn("skipped", line)
+
+    def test_skips_a_function_this_run_did_not_deploy(self) -> None:
+        """A function skipped as not provisioned is not invoked."""
+        fake = FakeInvoke([])
+        code, line, _ = self.run_command(fake, deployed={"a-worker": ["live"]})
+        self.assertEqual((code, fake.calls), (0, []))
+        self.assertIn("skipped", line)
+
+    def test_fails_on_a_function_that_is_not_a_target(self) -> None:
+        """A function outside the deploy targets fails before any invoke."""
+        code, line, _ = self.run_command(FakeInvoke([]), function="a-cron")
+        self.assertEqual(code, 1)
+        self.assertIn("not one of the deploy targets", line)
+
+
+class FakeRollbackAws:
+    """Answers update-alias, get-alias and CodeDeploy calls, keeping each alias's version as Lambda would."""
+
+    def __init__(
+        self,
+        aliases: dict[tuple[str, str], str],
+        *,
+        statuses: Sequence[str] = ("Succeeded",),
+        failing_updates: frozenset[tuple[str, str]] = frozenset(),
+    ) -> None:
+        """Store the starting state.
+
+        Args:
+            aliases: (function, alias) mapped to the version it serves now.
+            statuses: Deployment statuses get-deployment answers in order, the last repeating.
+            failing_updates: Aliases whose update-alias fails.
+        """
+        self.aliases = dict(aliases)
+        self.statuses = list(statuses)
+        self.failing_updates = failing_updates
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        """Answer one command.
+
+        Args:
+            command: The AWS CLI command.
+
+        Returns:
+            The canned process result.
+        """
+        arguments = list(command)
+        self.calls.append(arguments)
+        operation = arguments[1:3]
+        if operation == ["deploy", "get-deployment"]:
+            polls = sum(1 for call in self.calls if call[1:3] == ["deploy", "get-deployment"]) - 1
+            status = self.statuses[min(polls, len(self.statuses) - 1)]
+            return subprocess.CompletedProcess(arguments, 0, stdout=f"{status}\n", stderr="")
+        if operation == ["deploy", "stop-deployment"]:
+            return subprocess.CompletedProcess(arguments, 0, stdout="{}", stderr="")
+        key = (arguments[arguments.index("--function-name") + 1], arguments[arguments.index("--name") + 1])
+        if operation == ["lambda", "update-alias"]:
+            if key in self.failing_updates:
+                return subprocess.CompletedProcess(arguments, 254, stdout="", stderr="An error occurred (Throttled)")
+            self.aliases[key] = arguments[arguments.index("--function-version") + 1]
+            return subprocess.CompletedProcess(arguments, 0, stdout="{}", stderr="")
+        return subprocess.CompletedProcess(arguments, 0, stdout=f"{self.aliases[key]}\n", stderr="")
+
+
+class RollbackCommandTests(unittest.TestCase):
+    """The rollback command, run when a check after the shift fails."""
+
+    def run_command(
+        self, fake: FakeRollbackAws, moves: list[dict[str, str]], in_flight: dict[str, str] | None = None
+    ) -> tuple[int, str, str, str]:
+        """Run rollback against files in a scratch directory.
+
+        Args:
+            fake: The AWS CLI stand-in.
+            moves: The moved.jsonl entries.
+            in_flight: The canary deployment left in flight, or None.
+
+        Returns:
+            The exit code, the summary line, the rolled-back file and what was printed.
+        """
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (scratch / "moved.jsonl").write_text("".join(json.dumps(m) + "\n" for m in moves))
+        if in_flight is not None:
+            (scratch / "canary-deployment.json").write_text(json.dumps(in_flight))
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            code = subject.main(
+                [
+                    "rollback",
+                    "--moved",
+                    str(scratch / "moved.jsonl"),
+                    "--canary-deployment",
+                    str(scratch / "canary-deployment.json"),
+                    "--region",
+                    "us-west-2",
+                    "--deployment-polls",
+                    "3",
+                    "--rolled-back-out",
+                    str(scratch / "rolled-back.jsonl"),
+                    "--result-out",
+                    str(scratch / "result.txt"),
+                ],
+                runner=fake,
+                sleeper=lambda _: None,
+            )
+        rolled = (scratch / "rolled-back.jsonl").read_text() if (scratch / "rolled-back.jsonl").exists() else ""
+        return code, (scratch / "result.txt").read_text(), rolled, printed.getvalue()
+
+    def test_restores_every_moved_alias_and_still_fails(self) -> None:
+        """Each moved alias goes back to its previous version with weights cleared, and the run stays red."""
+        fake = FakeRollbackAws({("a-api", "live"): "5", ("a-worker", "live"): "8"})
+        moves = [
+            {"function": "a-api", "alias": "live", "from": "4", "to": "5"},
+            {"function": "a-worker", "alias": "live", "from": "7", "to": "8"},
+        ]
+        code, line, rolled, printed = self.run_command(fake, moves)
+        self.assertEqual(code, 1)
+        self.assertEqual(fake.aliases, {("a-api", "live"): "4", ("a-worker", "live"): "7"})
+        self.assertTrue(line.startswith("rollback=rolled back"))
+        self.assertIn("a-api:live from v5 to v4", line)
+        self.assertIn("a-worker:live from v8 to v7", line)
+        self.assertIn("::error::", printed)
+        self.assertEqual(
+            [json.loads(entry) for entry in rolled.splitlines()],
+            [{"function": "a-api", "alias": "live", "to": "4"}, {"function": "a-worker", "alias": "live", "to": "7"}],
+        )
+        update = next(call for call in fake.calls if call[1:3] == ["lambda", "update-alias"])
+        self.assertEqual(update[update.index("--routing-config") + 1], '{"AdditionalVersionWeights":{}}')
+
+    def test_nothing_moved_rolls_nothing_back(self) -> None:
+        """When no alias had moved, as after a failed pre-shift check, it touches nothing and exits zero."""
+        fake = FakeRollbackAws({})
+        code, line, rolled, _ = self.run_command(fake, [])
+        self.assertEqual((code, fake.calls, rolled), (0, [], ""))
+        self.assertIn("nothing was rolled back", line)
+
+    def test_stops_a_canary_still_in_flight_and_restores_its_alias(self) -> None:
+        """A CodeDeploy deployment still running is stopped with auto-rollback and its alias pinned back."""
+        fake = FakeRollbackAws({("a-api", "live"): "5"}, statuses=("InProgress", "InProgress", "Stopped"))
+        in_flight = {"deployment_id": "d-1", "function": "a-api", "alias": "live", "from": "4", "to": "5"}
+        code, line, _, _ = self.run_command(fake, [], in_flight)
+        self.assertEqual(code, 1)
+        stop = next(call for call in fake.calls if call[1:3] == ["deploy", "stop-deployment"])
+        self.assertIn("--auto-rollback-enabled", stop)
+        self.assertEqual(fake.aliases[("a-api", "live")], "4")
+        self.assertIn("CodeDeploy deployment d-1 ended Stopped", line)
+        self.assertIn("a-api:live from v5 to v4", line)
+
+    def test_does_not_stop_a_deployment_that_already_ended(self) -> None:
+        """A deployment that already succeeded is not stopped; its alias is still restored once."""
+        fake = FakeRollbackAws({("a-api", "live"): "5"})
+        in_flight = {"deployment_id": "d-1", "function": "a-api", "alias": "live", "from": "4", "to": "5"}
+        moves = [{"function": "a-api", "alias": "live", "from": "4", "to": "5"}]
+        self.run_command(fake, moves, in_flight)
+        self.assertFalse(any(call[1:3] == ["deploy", "stop-deployment"] for call in fake.calls))
+        self.assertEqual(sum(1 for call in fake.calls if call[1:3] == ["lambda", "update-alias"]), 1)
+
+    def test_reports_an_alias_it_could_not_restore(self) -> None:
+        """An alias whose update fails is named as not rolled back, and the others are still restored."""
+        fake = FakeRollbackAws(
+            {("a-api", "live"): "5", ("a-worker", "live"): "8"}, failing_updates=frozenset({("a-api", "live")})
+        )
+        moves = [
+            {"function": "a-api", "alias": "live", "from": "4", "to": "5"},
+            {"function": "a-worker", "alias": "live", "from": "7", "to": "8"},
+        ]
+        code, line, rolled, _ = self.run_command(fake, moves)
+        self.assertEqual(code, 1)
+        self.assertTrue(line.startswith("rollback=FAILED"))
+        self.assertIn("NOT rolled back: a-api:live", line)
+        self.assertEqual(fake.aliases[("a-worker", "live")], "7")
+        self.assertEqual([json.loads(entry)["function"] for entry in rolled.splitlines()], ["a-worker"])
+
+    def test_a_malformed_moves_file_fails(self) -> None:
+        """A moves line missing its versions fails rather than guessing."""
+        code, line, _, _ = self.run_command(FakeRollbackAws({}), [{"function": "a-api", "alias": "live"}])
+        self.assertEqual(code, 1)
+        self.assertTrue(line.startswith("rollback=FAILED"))
 
 
 if __name__ == "__main__":

@@ -70,7 +70,7 @@ on:
         required: false
         default: "/health"
       smoke-invoke-function:
-        description: "A function in deploy-targets whose aliases are invoked directly after they move, with an HTTP API v2 GET event for smoke-invoke-path; each must answer statusCode 200. This tests the version just published even while the HTTP API still routes elsewhere. Empty, the default, skips it. The deploy role needs lambda:InvokeFunction on the aliases."
+        description: "A function in deploy-targets whose aliases are invoked directly after they move, with an HTTP API v2 GET event for smoke-invoke-path; each must answer statusCode 200. This tests the version just published even while the HTTP API still routes elsewhere. Before any alias moves, the newly published version of this function is invoked by its version number with the same event and must answer 200, or the job fails with no alias moved. Empty, the default, skips both. The deploy role needs lambda:InvokeFunction on the aliases and on the function's versions (function:NAME:*); without the latter the pre-shift check is skipped with a warning."
         type: string
         required: false
         default: ""
@@ -521,6 +521,26 @@ jobs:
           fi
           echo "published-versions=$(jq -c 'map_values(.version)' "$STATE_DIR/published.json")" >> "$GITHUB_OUTPUT"
 
+      - name: Check the new version before any alias moves
+        if: inputs.smoke-invoke-function != '' && steps.presence.outputs.any-present == 'true'
+        env:
+          SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
+          SMOKE_INVOKE_PATH: ${{ inputs.smoke-invoke-path }}
+          SMOKE_ATTEMPTS: ${{ inputs.smoke-attempts }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py preflight \
+            --targets "$STATE_DIR/targets.json" \
+            --requested "$STATE_DIR/requested.json" \
+            --published "$STATE_DIR/published.json" \
+            --decisions "$STATE_DIR/decisions.json" \
+            --function "$SMOKE_INVOKE_FUNCTION" \
+            --path "$SMOKE_INVOKE_PATH" \
+            --region "$AWS_REGION_INPUT" \
+            --attempts "$SMOKE_ATTEMPTS" \
+            --result-out "$STATE_DIR/preflight.txt"
+
       - name: Move the aliases
         id: aliases
         if: steps.presence.outputs.any-present == 'true'
@@ -589,6 +609,8 @@ jobs:
                 FAILED_REASON="CreateDeployment failed for the canary of ${FUNCTION}:${ALIAS}; the alias still serves ${CURRENT}."
                 break
               fi
+              jq -cn --arg id "$DEPLOYMENT_ID" --arg function "$FUNCTION" --arg alias "$ALIAS" --arg from "$CURRENT" --arg to "$TO" \
+                '{deployment_id: $id, function: $function, alias: $alias, from: $from, to: $to}' > "$STATE_DIR/canary-deployment.json"
               echo "Started CodeDeploy deployment ${DEPLOYMENT_ID} shifting ${FUNCTION}:${ALIAS} from ${CURRENT} to ${TO}."
               DEADLINE=$((SECONDS + CANARY_WAIT_MINUTES * 60))
               STATUS=""
@@ -609,12 +631,14 @@ jobs:
               done
               if [ "$STATUS" = "Succeeded" ]; then
                 jq -c --arg from "$CURRENT" --arg to "$TO" '. + {from: $from, to: $to}' <<< "$ENTRY" >> "$STATE_DIR/moved.jsonl"
+                rm -f "$STATE_DIR/canary-deployment.json"
                 echo "canary=deployment ${DEPLOYMENT_ID} shifted ${FUNCTION}:${ALIAS} from ${CURRENT} to ${TO}" > "$STATE_DIR/canary.txt"
                 echo "Canary deployment ${DEPLOYMENT_ID} moved ${FUNCTION}:${ALIAS} from ${CURRENT} to ${TO}."
                 continue
               fi
               FAILED="${FUNCTION}:${ALIAS}"
               if [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Stopped" ]; then
+                rm -f "$STATE_DIR/canary-deployment.json"
                 FAILED_REASON="Canary deployment ${DEPLOYMENT_ID} of ${FUNCTION}:${ALIAS} ended ${STATUS}; CodeDeploy rolled the alias back to ${CURRENT}."
               else
                 aws deploy stop-deployment \
@@ -645,7 +669,7 @@ jobs:
           echo "alias-moves=$(jq -cs '.' "$STATE_DIR/moved.jsonl")" >> "$GITHUB_OUTPUT"
           if [ -n "$FAILED" ]; then
             MOVED=$(jq -r '"\(.function):\(.alias)"' "$STATE_DIR/moved.jsonl" | paste -sd, -)
-            echo "::error::${FAILED_REASON:-UpdateAlias failed on ${FAILED}.} Already moved: ${MOVED:-none}. Not moved: ${FAILED} and every alias after it. The job summary has the rollback commands."
+            echo "::error::${FAILED_REASON:-UpdateAlias failed on ${FAILED}.} Already moved: ${MOVED:-none}. Not moved: ${FAILED} and every alias after it. The rollback step moves back the ones already moved."
             exit 1
           fi
 
@@ -712,8 +736,20 @@ jobs:
             fi
           done
           echo "smoke=${URL} answered ${STATUS:-nothing}, FAILED" > "$STATE_DIR/smoke.txt"
-          echo "::error::The smoke check of ${URL} failed after ${SMOKE_ATTEMPTS} attempts. The aliases have already moved; the job summary has the rollback commands."
+          echo "::error::The smoke check of ${URL} failed after ${SMOKE_ATTEMPTS} attempts. The aliases have already moved, so the rollback step moves them back."
           exit 1
+
+      - name: Roll back the moved aliases
+        if: (failure() || cancelled()) && steps.presence.outputs.any-present == 'true'
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py rollback \
+            --moved "$STATE_DIR/moved.jsonl" \
+            --canary-deployment "$STATE_DIR/canary-deployment.json" \
+            --region "$AWS_REGION_INPUT" \
+            --rolled-back-out "$STATE_DIR/rolled-back.jsonl" \
+            --result-out "$STATE_DIR/rollback.txt"
 
       - name: Summarise the deploy
         if: always()
@@ -755,6 +791,8 @@ jobs:
           [ -f "$PUBLISHED" ] || echo '{}' > "$PUBLISHED"
           DECISIONS="$STATE_DIR/decisions.json"
           [ -f "$DECISIONS" ] || echo '{}' > "$DECISIONS"
+          ROLLED_BACK="$STATE_DIR/rolled-back.jsonl"
+          [ -f "$ROLLED_BACK" ] || : > "$ROLLED_BACK"
           {
             echo "## Lambda deploy: ${ENVIRONMENT}"
             echo
@@ -774,12 +812,13 @@ jobs:
             echo
             echo "| Function | Alias | Before | After | Status |"
             echo "| --- | --- | --- | --- | --- |"
-            jq -r -s --slurpfile moved "$MOVED" --slurpfile published "$PUBLISHED" --slurpfile decisions "$DECISIONS" '
+            jq -r -s --slurpfile moved "$MOVED" --slurpfile published "$PUBLISHED" --slurpfile decisions "$DECISIONS" --slurpfile rolled "$ROLLED_BACK" '
               .[] as $p
               | ([$moved[] | select(.function == $p.function and .alias == $p.alias)] | first) as $m
+              | ([$rolled[] | select(.function == $p.function and .alias == $p.alias)] | first) as $r
               | ($published[0][$p.function].version // "") as $v
               | ($decisions[0][$p.function].action // "") as $a
-              | "| `\($p.function)` | `\($p.alias)` | \($p.from) | \(if $m then $m.to elif $a == "none" then $p.from elif $v != "" then "\($v) published" else "-" end) | \(if $m then "moved" elif $a == "none" then "unchanged" else "**not moved**" end) |"
+              | "| `\($p.function)` | `\($p.alias)` | \($p.from) | \(if $m then $m.to elif $a == "none" then $p.from elif $v != "" then "\($v) published" else "-" end) | \(if $r then "moved, then **rolled back** to \($r.to)" elif $m then "moved" elif $a == "none" then "unchanged" else "**not moved**" end) |"
             ' "$PLAN"
             if [ "$(jq 'length' "$DECISIONS")" != "0" ]; then
               echo
@@ -789,6 +828,10 @@ jobs:
                 to_entries[]
                 | "| `\(.key)` | \(if .value.action == "code" then "new code" elif .value.action == "config" then "configuration only" else "nothing" end) | \(if .value.action == "none" then "code and configuration match the version every alias serves" elif (.value.drift | length) > 0 then "differs in \(.value.drift | join(", "))" else "source-code-hash not given" end) |"
               ' "$DECISIONS"
+            fi
+            if [ -f "$STATE_DIR/preflight.txt" ]; then
+              echo
+              echo "Pre-shift health: $(sed 's/^preflight=//' "$STATE_DIR/preflight.txt")"
             fi
             if [ -f "$STATE_DIR/verify.txt" ]; then
               echo
@@ -806,7 +849,11 @@ jobs:
               echo
               echo "Smoke check: $(sed 's/^smoke=//' "$STATE_DIR/smoke.txt")"
             fi
-            if [ -s "$MOVED" ]; then
+            if [ -f "$STATE_DIR/rollback.txt" ]; then
+              echo
+              echo "Rollback: $(sed 's/^rollback=//' "$STATE_DIR/rollback.txt")"
+            fi
+            if [ -s "$MOVED" ] && ! grep -q '^rollback=rolled back' "$STATE_DIR/rollback.txt" 2>/dev/null; then
               echo
               echo "### Rollback"
               echo

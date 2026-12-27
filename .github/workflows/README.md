@@ -1759,7 +1759,7 @@ the version to go active and checks its CodeSha256 equals `source-code-hash`. On
 every function has published does it move the aliases, then reads each alias back to
 verify it serves the version this run published, optionally invokes an alias directly
 with an HTTP API v2 `GET` event (`smoke-invoke-function`), and optionally probes a
-`smoke-url`. A failure after an alias moved leaves rollback commands in the job summary.
+`smoke-url`. A failure after an alias moved rolls it back (since 3.165.0, below).
 Deploys to one environment run one at a time (`concurrency` on the environment, never
 cancelled).
 
@@ -1798,6 +1798,25 @@ the deployment every 15 seconds for up to `canary-wait-minutes` and fails when i
 running at the deadline, it is stopped with auto-rollback and the job fails. Every other
 alias moves with `update-alias` as before, and with no canary set nothing changes.
 
+Since 3.165.0 (PLAT-919) no alias moves to a version that has not answered `/health`.
+With `smoke-invoke-function` set, once every function has published the job invokes that
+function's new version by its version number, never the live alias, with the same `GET`
+event the invoke smoke sends, retried `smoke-attempts` times. Anything but `statusCode`
+200, or a `FunctionError` such as a runtime that exits at startup, fails the job before
+the first alias moves, the CodeDeploy canary included, saying the alias did not move. A
+function that published nothing is not invoked. The role needs `lambda:InvokeFunction` on
+`function:NAME:*`; a role that may invoke only the alias gets a warning and the aliases move
+unchecked, as before, until it is granted.
+
+When a check after the shift fails (the alias read-back, the invoke smoke or the
+`smoke-url` probe), or an alias move fails part way, or the job is cancelled, the job moves
+every alias it moved back to the version it served before the run, with weighted routing
+cleared, and reads each back. A CodeDeploy deployment still in flight is stopped with
+auto-rollback first, and its alias is pinned back too. The job still fails: its error and
+the summary say rolled back, and from which version to which. Only when an alias could
+not be restored does the summary keep the manual rollback commands. A healthy deploy
+runs exactly as before.
+
 Moved here from WebbPulse-Artifacts unchanged in behaviour. The planner and checker live
 in [`tools/lambda-api-deploy`](../../tools/lambda-api-deploy/deploy_targets.py),
 checked out at `tooling-ref`.
@@ -1819,7 +1838,7 @@ checked out at `tooling-ref`.
 | `smoke-url` | string | `""` | Base URL probed after the aliases move; any 2xx passes. Empty reads `vars[smoke-url-variable]`; empty too skips it. |
 | `smoke-url-variable` | string | `""` | |
 | `smoke-path` | string | `/health` | |
-| `smoke-invoke-function` | string | `""` | A target function whose aliases are invoked directly; each must answer `statusCode` 200. |
+| `smoke-invoke-function` | string | `""` | A target function whose new version is invoked before any alias moves, and whose aliases are invoked after; each must answer `statusCode` 200. |
 | `smoke-invoke-path` | string | `/health` | |
 | `smoke-attempts` | number | `6` | Tries, five seconds apart. |
 | `require-deploy` | boolean | `false` | Fail rather than skip when nothing would be published. |

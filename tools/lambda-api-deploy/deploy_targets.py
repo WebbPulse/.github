@@ -1,4 +1,4 @@
-"""Plan which lambda-api deploy targets exist yet and what each needs, verify their aliases after a deploy, and smoke them by invoke."""
+"""Plan, health-check, verify, smoke and roll back a lambda-api deploy's targets and aliases."""
 
 from __future__ import annotations
 
@@ -38,6 +38,27 @@ class PublishPlanError(Exception):
 
 class SmokeError(Exception):
     """The invoke smoke could not run, or an alias did not answer it with 200."""
+
+
+class PreflightError(Exception):
+    """The newly published version could not be checked, or did not answer /health with 200, so no alias moves."""
+
+
+class RollbackError(Exception):
+    """The moved aliases could not be read for a rollback."""
+
+
+IN_FLIGHT_STATUSES: frozenset[str] = frozenset({"Created", "Queued", "InProgress", "Baking", "Ready"})
+
+
+@dataclass(frozen=True)
+class AliasMove:
+    """One alias this run moved, or started moving through CodeDeploy: where it was and where it went."""
+
+    function: str
+    alias: str
+    from_version: str
+    to_version: str
 
 
 @dataclass(frozen=True)
@@ -892,9 +913,319 @@ def smoke(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> str:
             )
         raise SmokeError(
             f"{args.function}:{alias} did not answer GET {args.path} with 200: {result.detail}."
-            " The aliases have already moved; the job summary has the rollback commands."
+            " The aliases have already moved, so the rollback step moves them back."
         )
     return f"{', '.join(passed)} answered GET {args.path} with 200"
+
+
+def load_publish_actions(path: Path) -> dict[str, str]:
+    """Read the action each function's publish decision chose.
+
+    Args:
+        path: The decisions file publish-plan wrote.
+
+    Returns:
+        Each function name mapped to code, config or none.
+
+    Raises:
+        PreflightError: The file is not a JSON object of decisions with a string action.
+    """
+    document: object = json.loads(path.read_text())
+    if not isinstance(document, dict):
+        raise PreflightError(f"{path} is not a JSON object.")
+    actions: dict[str, str] = {}
+    for name, decision in document.items():
+        action = decision.get("action") if isinstance(decision, dict) else None
+        if not isinstance(name, str) or not isinstance(action, str):
+            raise PreflightError(f"{path} must map each function name to a decision with an action.")
+        actions[name] = action
+    return actions
+
+
+def preflight(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> str:
+    """Invoke the version this run published, by its number, before any alias moves to it.
+
+    The event is the same GET the invoke smoke sends. The live alias is never invoked here, so a
+    version that fails at startup or answers anything but 200 is caught while every alias still
+    serves the previous version.
+
+    Args:
+        args: Parsed preflight arguments.
+        runner: Runs the AWS CLI command.
+        sleeper: Waits between attempts.
+
+    Returns:
+        A one-line result for the job summary.
+
+    Raises:
+        PreflightError: The inputs are malformed, or the published version did not answer 200.
+    """
+    if not args.path.startswith("/"):
+        raise PreflightError(f"smoke-invoke-path must start with /, not {args.path!r}. No alias has moved.")
+    try:
+        requested = load_targets(Path(args.requested))
+        deployed = load_targets(Path(args.targets))
+        published = load_published(Path(args.published))
+    except (PresenceError, VerifyError) as error:
+        raise PreflightError(f"{error} No alias has moved.") from error
+    if args.function not in requested:
+        raise PreflightError(
+            f"smoke-invoke-function {args.function} is not one of the deploy targets. No alias has moved."
+        )
+    if args.function not in deployed:
+        message = f"{args.function} was not deployed by this run, so the pre-shift check is skipped."
+        print(f"::notice::{message}")
+        return f"skipped, {message}"
+    if load_publish_actions(Path(args.decisions)).get(args.function) == "none":
+        return f"skipped, {args.function} published nothing new, so none of its aliases move"
+    if args.function not in published:
+        raise PreflightError(f"{args.function} has no published version recorded. No alias has moved.")
+    version = published[args.function].version
+    result = smoke_alias(args.function, version, args.path, args.region, args.attempts, runner, sleeper)
+    if result.passed:
+        return f"{args.function} version {version} answered GET {args.path} with 200 before any alias moved"
+    if result.denied:
+        message = (
+            f"The deploy role may not invoke {args.function} version {version}, so the pre-shift health check"
+            f" did not run and the aliases move unchecked, as before 3.165.0. Grant it lambda:InvokeFunction on"
+            f" {args.function}:* to turn the check on."
+        )
+        print(f"::warning::{message}")
+        return f"NOT RUN, {message}"
+    raise PreflightError(
+        f"{args.function} version {version} did not answer GET {args.path} with 200: {result.detail}."
+        f" The alias did not move: {', '.join(deployed[args.function])} still serve the previous version."
+    )
+
+
+def load_moves(path: Path) -> list[AliasMove]:
+    """Read the aliases a run moved, one JSON object per line.
+
+    Args:
+        path: The moved.jsonl file; a missing file means nothing moved.
+
+    Returns:
+        The moves, in the order they happened, each alias once.
+
+    Raises:
+        RollbackError: A line is not an object with function, alias, from and to strings.
+    """
+    if not path.exists():
+        return []
+    moves: list[AliasMove] = []
+    seen: set[tuple[str, str]] = set()
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        entry: object = json.loads(line)
+        fields = (
+            [entry.get("function"), entry.get("alias"), entry.get("from"), entry.get("to")]
+            if isinstance(entry, dict)
+            else []
+        )
+        values = [value for value in fields if isinstance(value, str)]
+        if len(values) != 4:
+            raise RollbackError(f"{path} has a line that is not a move with function, alias, from and to.")
+        function, alias, from_version, to_version = values
+        if (function, alias) in seen:
+            continue
+        seen.add((function, alias))
+        moves.append(AliasMove(function, alias, from_version, to_version))
+    return moves
+
+
+def load_in_flight(path: Path) -> tuple[str, AliasMove] | None:
+    """Read the CodeDeploy deployment the move step left in flight, if any.
+
+    Args:
+        path: The canary-deployment.json file; a missing file means no deployment is in flight.
+
+    Returns:
+        The deployment id and the move it was making, or None.
+
+    Raises:
+        RollbackError: The file is not an object with deployment_id, function, alias, from and to strings.
+    """
+    if not path.exists():
+        return None
+    entry: object = json.loads(path.read_text())
+    keys = ("deployment_id", "function", "alias", "from", "to")
+    values = [entry.get(key) for key in keys] if isinstance(entry, dict) else []
+    checked = [value for value in values if isinstance(value, str)]
+    if len(checked) != len(keys):
+        raise RollbackError(f"{path} is not a deployment with deployment_id, function, alias, from and to.")
+    deployment_id, function, alias, from_version, to_version = checked
+    return deployment_id, AliasMove(function, alias, from_version, to_version)
+
+
+def stop_deployment(deployment_id: str, region: str, runner: Runner, sleeper: Sleeper, polls: int) -> str:
+    """Stop a CodeDeploy deployment that is still running, with auto-rollback, and wait for it to end.
+
+    Args:
+        deployment_id: The deployment id.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+        sleeper: Waits between polls.
+        polls: How many times to read the status after stopping, ten seconds apart.
+
+    Returns:
+        The deployment's last status read.
+    """
+    status_command = [
+        "aws",
+        "deploy",
+        "get-deployment",
+        "--region",
+        region,
+        "--deployment-id",
+        deployment_id,
+        "--query",
+        "deploymentInfo.status",
+        "--output",
+        "text",
+    ]
+    first = runner(status_command)
+    status = first.stdout.strip() if first.returncode == 0 else "Unknown"
+    if status not in IN_FLIGHT_STATUSES and status != "Unknown":
+        return status
+    runner(
+        [
+            "aws",
+            "deploy",
+            "stop-deployment",
+            "--region",
+            region,
+            "--deployment-id",
+            deployment_id,
+            "--auto-rollback-enabled",
+            "--output",
+            "json",
+        ]
+    )
+    print(f"Stopped CodeDeploy deployment {deployment_id}, which was {status}, with auto-rollback.")
+    for _ in range(polls):
+        result = runner(status_command)
+        status = result.stdout.strip() if result.returncode == 0 else "Unknown"
+        if status not in IN_FLIGHT_STATUSES and status != "Unknown":
+            return status
+        sleeper(10.0)
+    return status
+
+
+def restore_alias(move: AliasMove, region: str, runner: Runner) -> str | None:
+    """Point an alias back at the version it served before this run, with no weighted routing.
+
+    Args:
+        move: The move to undo.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+
+    Returns:
+        None when the alias reads back on its previous version, else why it does not.
+    """
+    update = runner(
+        [
+            "aws",
+            "lambda",
+            "update-alias",
+            "--region",
+            region,
+            "--function-name",
+            move.function,
+            "--name",
+            move.alias,
+            "--function-version",
+            move.from_version,
+            "--routing-config",
+            '{"AdditionalVersionWeights":{}}',
+            "--output",
+            "json",
+        ]
+    )
+    if update.returncode != 0:
+        detail = update.stderr.strip().splitlines()[-1] if update.stderr.strip() else f"exit code {update.returncode}"
+        return f"UpdateAlias failed: {detail}"
+    read = runner(
+        [
+            "aws",
+            "lambda",
+            "get-alias",
+            "--region",
+            region,
+            "--function-name",
+            move.function,
+            "--name",
+            move.alias,
+            "--query",
+            "FunctionVersion",
+            "--output",
+            "text",
+        ]
+    )
+    served = read.stdout.strip() if read.returncode == 0 else ""
+    if served != move.from_version:
+        return f"it reads back as version {served or 'unknown'}"
+    return None
+
+
+def rollback(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> tuple[int, str]:
+    """Move every alias this run moved back to its previous version, stopping a canary still in flight.
+
+    Args:
+        args: Parsed rollback arguments.
+        runner: Runs the AWS CLI command.
+        sleeper: Waits between deployment polls.
+
+    Returns:
+        The exit code, 0 only when nothing had moved, and a one-line result for the job summary.
+
+    Raises:
+        RollbackError: The moved aliases or the in-flight deployment could not be read.
+    """
+    moves = load_moves(Path(args.moved))
+    in_flight = load_in_flight(Path(args.canary_deployment)) if args.canary_deployment else None
+    stopped = ""
+    if in_flight is not None:
+        deployment_id, move = in_flight
+        status = stop_deployment(deployment_id, args.region, runner, sleeper, args.deployment_polls)
+        stopped = f"CodeDeploy deployment {deployment_id} ended {status}; "
+        if all((m.function, m.alias) != (move.function, move.alias) for m in moves):
+            moves.append(move)
+    if not moves:
+        return 0, f"{stopped}no alias had moved, so nothing was rolled back"
+    restored: list[AliasMove] = []
+    failed: list[str] = []
+    for move in moves:
+        problem = restore_alias(move, args.region, runner)
+        if problem is None:
+            restored.append(move)
+        else:
+            failed.append(
+                f"{move.function}:{move.alias} (from v{move.to_version} back to v{move.from_version}): {problem}"
+            )
+    if args.rolled_back_out:
+        Path(args.rolled_back_out).write_text(
+            "".join(
+                json.dumps({"function": m.function, "alias": m.alias, "to": m.from_version}, separators=(",", ":"))
+                + "\n"
+                for m in restored
+            )
+        )
+    done = "; ".join(f"{m.function}:{m.alias} from v{m.to_version} to v{m.from_version}" for m in restored)
+    if failed:
+        message = (
+            f"The deploy failed after the shift and the rollback is incomplete. {stopped}"
+            f"Rolled back: {done or 'none'}. NOT rolled back: {'; '.join(failed)}."
+            " Run the rollback commands in the job summary."
+        )
+        print(f"::error::{message}")
+        return 1, f"FAILED, {message}"
+    message = (
+        f"The deploy failed after the shift, so it was rolled back: {stopped}{done}."
+        " The run fails; the rolled-back version never stays live."
+    )
+    print(f"::error::{message}")
+    return 1, f"rolled back, {message}"
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -904,7 +1235,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         argv: Arguments after the program name.
 
     Returns:
-        The parsed namespace, with command set to presence, publish-plan, verify or smoke.
+        The parsed namespace, with command set to presence, publish-plan, verify, smoke, preflight or rollback.
     """
     parser = argparse.ArgumentParser(description="Plan and verify a lambda-api deploy.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -938,21 +1269,61 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     smoke_parser.add_argument("--attempts", type=int, default=6)
     smoke_parser.add_argument("--result-out", default="")
 
+    preflight_parser = commands.add_parser("preflight")
+    preflight_parser.add_argument("--targets", required=True)
+    preflight_parser.add_argument("--requested", required=True)
+    preflight_parser.add_argument("--published", required=True)
+    preflight_parser.add_argument("--decisions", required=True)
+    preflight_parser.add_argument("--function", required=True)
+    preflight_parser.add_argument("--path", default="/health")
+    preflight_parser.add_argument("--region", required=True)
+    preflight_parser.add_argument("--attempts", type=int, default=6)
+    preflight_parser.add_argument("--result-out", default="")
+
+    rollback_parser = commands.add_parser("rollback")
+    rollback_parser.add_argument("--moved", required=True)
+    rollback_parser.add_argument("--canary-deployment", default="")
+    rollback_parser.add_argument("--region", required=True)
+    rollback_parser.add_argument("--deployment-polls", type=int, default=30)
+    rollback_parser.add_argument("--rolled-back-out", default="")
+    rollback_parser.add_argument("--result-out", default="")
+
     return parser.parse_args(argv)
 
 
 def main(argv: list[str], runner: Runner = aws_runner, sleeper: Sleeper = time.sleep) -> int:
-    """Run the presence, publish-plan, verify or smoke command.
+    """Run the presence, publish-plan, verify, smoke, preflight or rollback command.
 
     Args:
         argv: Arguments after the program name.
         runner: Runs the AWS CLI command.
-        sleeper: Waits between smoke attempts.
+        sleeper: Waits between smoke attempts and deployment polls.
 
     Returns:
         The process exit code.
     """
     args = parse_args(argv)
+    if args.command == "preflight":
+        code = 0
+        try:
+            line = preflight(args, runner, sleeper)
+        except PreflightError as error:
+            code = 1
+            line = f"FAILED, {error}"
+            print(f"::error::{error}", file=sys.stderr)
+        if args.result_out:
+            Path(args.result_out).write_text(f"preflight={line}\n")
+        return code
+    if args.command == "rollback":
+        try:
+            code, line = rollback(args, runner, sleeper)
+        except RollbackError as error:
+            code = 1
+            line = f"FAILED, {error} Run the rollback commands in the job summary."
+            print(f"::error::{line}", file=sys.stderr)
+        if args.result_out:
+            Path(args.result_out).write_text(f"rollback={line}\n")
+        return code
     if args.command == "smoke":
         code = 0
         try:
