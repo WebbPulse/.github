@@ -583,6 +583,7 @@ class MergeReport:
         detail: A sentence explaining it.
         number: The release pull request, when one was judged.
         gates: Every gate judged.
+        merge_sha: The merge commit on main, when the release merged.
     """
 
     repository: str
@@ -590,6 +591,7 @@ class MergeReport:
     detail: str
     number: int | None = None
     gates: tuple[Gate, ...] = field(default_factory=tuple)
+    merge_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -2030,6 +2032,7 @@ def merge_repository(
             f"Merged #{number} as {merge_sha[:7]}. {lineage} {suite}",
             number,
             tuple(gates),
+            merge_sha,
         )
     finally:
         if live:
@@ -2517,10 +2520,12 @@ def promote_outputs(promotion: Promotion) -> dict[str, str]:
         promotion: The promotion.
 
     Returns:
-        `result` and `mode`, and for a due release `sha`, `title`, `supersede`, `notes`
-        and `release`, the matrix entry the plan stage writes, as JSON.
+        `result`, `mode` and `merged-sha`, the merge commit on main when this pass merged a
+        release and empty otherwise, and for a due release `sha`, `title`, `supersede`,
+        `notes` and `release`, the matrix entry the plan stage writes, as JSON.
     """
-    values = {"result": promotion.outcome, "mode": promotion.mode}
+    merged = promotion.merge.merge_sha if promotion.merge is not None else None
+    values = {"result": promotion.outcome, "mode": promotion.mode, "merged-sha": merged or ""}
     if promotion.outcome != "due" or promotion.decision is None:
         return values
     for entry in matrix([promotion.decision]):

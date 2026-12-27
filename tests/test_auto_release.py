@@ -2456,6 +2456,7 @@ def test_promote_merges_a_green_release_then_makes_the_newer_green_commit_due(
     assert merger.merges == [(REPO, 50, NEW)]
     assert values["result"] == "due"
     assert values["mode"] == "live"
+    assert values["merged-sha"].startswith("1111111")
     assert values["sha"] == NEWER
     assert values["title"] == "STUP-960: Release 2026-12-09"
     assert values["supersede"] == "false"
@@ -2479,6 +2480,7 @@ def test_promote_reports_a_held_release_and_cuts_no_new_one(
     assert code == 0
     assert merger.merges == []
     assert values["result"] == "held"
+    assert values["merged-sha"] == ""
     assert "sha" not in values
     assert "#50 held by merge-state." in text
     assert "| merge-state | FAIL |" in text
