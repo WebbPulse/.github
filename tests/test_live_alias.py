@@ -299,6 +299,186 @@ class TargetTests(unittest.TestCase):
                 subject.parse_targets(text, "x")
 
 
+CANARY = json.dumps(
+    {
+        "application_name": "app-api",
+        "deployment_group_name": "live",
+        "deployment_config_name": "app-api-canary",
+        "function_name": "app-api",
+        "alias_name": "live",
+    }
+)
+LIST_DENIED = "An error occurred (AccessDeniedException) when calling the ListDeployments operation: denied"
+
+
+class FakeCanary(FakeLambda):
+    """A Lambda function whose live alias a CodeDeploy canary is shifting from version 1 to version 2."""
+
+    def __init__(self, polls_in_flight: int, outcome: str, list_denied: bool = False) -> None:
+        """Start a canary that stays in flight for a number of list polls, then ends.
+
+        Args:
+            polls_in_flight: How many list-deployments answers name the deployment before it ends.
+            outcome: Succeeded promotes the alias to version 2; anything else leaves it on version 1.
+            list_denied: Make list-deployments fail with access denied.
+        """
+        super().__init__(
+            configuration(code="code-new"),
+            {"1": configuration(code="code-old", revision="r1"), "2": configuration(code="code-new")},
+            {"live": ("1", True)},
+        )
+        self.polls_in_flight = polls_in_flight
+        self.outcome = outcome
+        self.list_denied = list_denied
+        self.alias_reads_in_flight = polls_in_flight
+
+    def finish(self) -> None:
+        """End the canary: promote the alias, or roll it back."""
+        self.aliases["live"] = ("2", False) if self.outcome == "Succeeded" else ("1", False)
+
+    def __call__(self, command: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+        """Answer the CodeDeploy commands, and the Lambda ones through the parent.
+
+        Args:
+            command: The AWS CLI command.
+
+        Returns:
+            The process result.
+        """
+        arguments = list(command)
+        if arguments[1] == "deploy":
+            self.calls.append(arguments)
+            if arguments[2] == "list-deployments":
+                if self.list_denied:
+                    return subprocess.CompletedProcess(arguments, 254, stdout="", stderr=LIST_DENIED)
+                if self.polls_in_flight > 0:
+                    self.polls_in_flight -= 1
+                    return subprocess.CompletedProcess(arguments, 0, stdout='{"deployments": ["d-1"]}', stderr="")
+                self.finish()
+                return subprocess.CompletedProcess(arguments, 0, stdout='{"deployments": []}', stderr="")
+            if arguments[2] == "get-deployment":
+                answer = {"deploymentInfo": {"deploymentId": "d-1", "status": self.outcome}}
+                return subprocess.CompletedProcess(arguments, 0, stdout=json.dumps(answer), stderr="")
+            raise AssertionError(f"unexpected command {arguments}")
+        if self.list_denied and arguments[2] == "get-alias":
+            if self.alias_reads_in_flight > 0:
+                self.alias_reads_in_flight -= 1
+            else:
+                self.finish()
+        return super().__call__(arguments)
+
+
+class FakeTime:
+    """A clock that advances only when slept."""
+
+    def __init__(self) -> None:
+        """Start at zero."""
+        self.now = 0.0
+        self.sleeps = 0
+
+    def clock(self) -> float:
+        """Read the clock.
+
+        Returns:
+            Seconds since the start.
+        """
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Advance the clock.
+
+        Args:
+            seconds: How far.
+        """
+        self.now += seconds
+        self.sleeps += 1
+
+
+class CanaryTests(unittest.TestCase):
+    """Waiting out a CodeDeploy canary in flight before the check."""
+
+    def run_main(self, fake: FakeLambda, *extra: str) -> tuple[int, str, str, FakeTime]:
+        """Run main over the fake with the canary and a fake clock.
+
+        Args:
+            fake: The fake.
+            extra: Extra arguments.
+
+        Returns:
+            The exit code, stdout, stderr and the fake clock.
+        """
+        fake_time = FakeTime()
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            unittest.mock.patch.dict(os.environ, {}, clear=True),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = subject.main(
+                ["--region", "us-west-2", "--targets", '{"app-api": ["live"]}', "--canary", CANARY, *extra],
+                runner=fake,
+                clock=fake_time.clock,
+                sleep=fake_time.sleep,
+            )
+        return code, out.getvalue(), err.getvalue(), fake_time
+
+    def test_a_run_started_mid_canary_waits_then_passes(self) -> None:
+        """A canary in flight is waited for, and the alias it promoted passes."""
+        fake = FakeCanary(polls_in_flight=3, outcome="Succeeded")
+        code, out, err, fake_time = self.run_main(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake_time.sleeps, 3)
+        self.assertIn("d-1 Succeeded", out)
+        listing = next(call for call in fake.calls if call[2] == "list-deployments")
+        statuses = listing[listing.index("--include-only-statuses") + 1 : listing.index("--region")]
+        self.assertEqual(statuses, ["Created", "Queued", "InProgress", "Ready"])
+        self.assertLess(fake.operations().index("list-deployments"), fake.operations().index("get-alias"))
+
+    def test_a_rolled_back_canary_still_fails_with_the_lagging_message(self) -> None:
+        """A canary that rolled back leaves the alias on the old code, and the run fails as before."""
+        fake = FakeCanary(polls_in_flight=2, outcome="Stopped")
+        code, _, err, _ = self.run_main(fake)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::app-api:live lagging: version 1 differs from $LATEST in CodeSha256", err)
+        self.assertNotIn("publish-version", fake.operations())
+
+    def test_no_canary_in_flight_compares_at_once(self) -> None:
+        """With nothing in flight the check never sleeps, and real lag fails."""
+        fake = FakeCanary(polls_in_flight=0, outcome="Stopped")
+        code, out, err, fake_time = self.run_main(fake)
+        self.assertEqual(code, 1)
+        self.assertEqual(fake_time.sleeps, 0)
+        self.assertIn("No CodeDeploy deployment was in flight", out)
+        self.assertIn("lagging", err)
+
+    def test_the_wait_is_bounded(self) -> None:
+        """A canary still in flight past the wait is compared mid-canary and fails."""
+        fake = FakeCanary(polls_in_flight=1000, outcome="Succeeded")
+        code, out, _, fake_time = self.run_main(fake, "--canary-wait-minutes", "1", "--canary-poll-seconds", "15")
+        self.assertEqual(code, 1)
+        self.assertEqual(fake_time.now, 60)
+        self.assertIn("still in flight after 60s", out)
+
+    def test_without_list_permission_the_weighted_alias_is_waited_out(self) -> None:
+        """When the role may not list deployments, the check names the permission and waits while the alias is weighted."""
+        fake = FakeCanary(polls_in_flight=2, outcome="Succeeded", list_denied=True)
+        code, out, err, fake_time = self.run_main(fake)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake_time.sleeps, 2)
+        self.assertIn("codedeploy:ListDeployments", out)
+
+    def test_canary_parsing(self) -> None:
+        """Empty, null and the placeholder are no canary; a malformed canary raises."""
+        for text in ("", "null", "unpublished", " null "):
+            with self.subTest(text=text):
+                self.assertIsNone(subject.parse_canary(text, "x"))
+        canary = subject.parse_canary(CANARY, "x")
+        self.assertEqual(canary, subject.Canary("app-api", "live", "app-api", "live"))
+        for text in ("[]", "{", '{"application_name": "a"}'):
+            with self.subTest(text=text), self.assertRaises(subject.LiveAliasError):
+                subject.parse_canary(text, "x")
+
+
 class MainTests(unittest.TestCase):
     """main, end to end over the fake."""
 

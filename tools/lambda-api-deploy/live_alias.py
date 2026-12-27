@@ -7,6 +7,12 @@ function. For each alias it compares the version it serves with $LATEST. When th
 configuration, and no canary is shifting traffic, it publishes $LATEST pinned to the code and
 revision it read and moves the alias with the alias's revision, so a concurrent deploy makes it
 fail rather than overwrite. Any lag it cannot close fails the run.
+
+A backend deploy can still be in its CodeDeploy canary when the check starts: $LATEST already holds
+the new code while the alias serves the old version. Given the lambda-api module's canary output,
+the check first waits, up to a bound, for every deployment in flight on that deployment group to
+finish, and only then compares. A canary that rolled back leaves the alias on the old code and
+still fails.
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,12 +34,16 @@ from deploy_targets import configuration_drift
 NOT_FOUND_MARKER = "(ResourceNotFoundException)"
 PLACEHOLDER = "unpublished"
 PUBLISH_DESCRIPTION = "Terraform configuration published by e2e live alias reconcile"
+ACCESS_DENIED_MARKER = "AccessDenied"
+ACTIVE_DEPLOYMENT_STATUSES = ("Created", "Queued", "InProgress", "Ready")
 
 LAMBDA_ARN = re.compile(
     r"arn:aws[a-z-]*:lambda:[a-z0-9-]+:[0-9]{12}:function:(?P<name>[A-Za-z0-9_-]+)(?::(?P<qualifier>[A-Za-z0-9_$-]+))?"
 )
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+Clock = Callable[[], float]
+Sleeper = Callable[[float], None]
 Status = Literal["in-sync", "reconciled", "lagging", "skipped"]
 
 
@@ -355,6 +366,202 @@ class Reconciler:
         )
 
 
+@dataclass(frozen=True)
+class Canary:
+    """The CodeDeploy deployment group that shifts an alias, from the lambda-api module's canary output.
+
+    Attributes:
+        application: The CodeDeploy application name.
+        deployment_group: The deployment group name.
+        function: The function whose alias it shifts.
+        alias: The alias it shifts.
+    """
+
+    application: str
+    deployment_group: str
+    function: str
+    alias: str
+
+
+def parse_canary(text: str, source: str) -> Canary | None:
+    """Parse the lambda-api module's canary output.
+
+    Args:
+        text: The JSON, empty, null or the Platform placeholder for none.
+        source: Where it came from, for the error message.
+
+    Returns:
+        The canary, or None when there is none.
+
+    Raises:
+        LiveAliasError: The text is not a JSON object naming the application, deployment group, function and alias.
+    """
+    stripped = text.strip()
+    if not stripped or stripped in {"null", PLACEHOLDER}:
+        return None
+    try:
+        parsed: object = json.loads(stripped)
+    except json.JSONDecodeError as error:
+        raise LiveAliasError(f"{source} is not JSON.") from error
+    if parsed is None:
+        return None
+    keys = ("application_name", "deployment_group_name", "function_name", "alias_name")
+    if not isinstance(parsed, dict):
+        raise LiveAliasError(f"{source} must be the lambda-api module's canary output, a JSON object.")
+    values = [parsed.get(key) for key in keys]
+    strings = [value for value in values if isinstance(value, str) and value]
+    if len(strings) != len(keys):
+        raise LiveAliasError(f"{source} must name {', '.join(keys)} as non-empty strings.")
+    return Canary(*strings)
+
+
+@dataclass
+class CanaryWaiter:
+    """Waits, up to a bound, for the CodeDeploy deployments in flight on a canary's deployment group.
+
+    Attributes:
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+        reconciler: Reads the alias when the deployments cannot be listed.
+        wait_seconds: How long to wait in all before comparing anyway.
+        poll_seconds: How long to sleep between reads.
+        clock: Monotonic seconds.
+        sleep: Sleeps for a number of seconds.
+    """
+
+    region: str
+    runner: Runner
+    reconciler: Reconciler
+    wait_seconds: float
+    poll_seconds: float
+    clock: Clock = time.monotonic
+    sleep: Sleeper = time.sleep
+
+    def active(self, canary: Canary) -> list[str] | None:
+        """List the deployments in flight on the canary's deployment group.
+
+        Args:
+            canary: The canary.
+
+        Returns:
+            The deployment ids, or None when the role may not list them.
+
+        Raises:
+            LiveAliasError: The list failed for another reason.
+        """
+        result = self.runner(
+            [
+                "aws",
+                "deploy",
+                "list-deployments",
+                "--application-name",
+                canary.application,
+                "--deployment-group-name",
+                canary.deployment_group,
+                "--include-only-statuses",
+                *ACTIVE_DEPLOYMENT_STATUSES,
+                "--region",
+                self.region,
+                "--output",
+                "json",
+            ]
+        )
+        if result.returncode != 0:
+            if ACCESS_DENIED_MARKER in result.stderr:
+                return None
+            detail = (
+                result.stderr.strip().splitlines()[-1] if result.stderr.strip() else f"exit code {result.returncode}"
+            )
+            raise LiveAliasError(
+                f"Could not list the deployments of {canary.application}/{canary.deployment_group}: {detail}"
+            )
+        try:
+            parsed: object = json.loads(result.stdout or "{}")
+        except json.JSONDecodeError as error:
+            raise LiveAliasError(
+                f"Could not list the deployments of {canary.application}/{canary.deployment_group}: the answer is not"
+                " JSON."
+            ) from error
+        ids = parsed.get("deployments") if isinstance(parsed, dict) else None
+        return [str(item) for item in ids] if isinstance(ids, list) else []
+
+    def status(self, deployment: str) -> str:
+        """Read a deployment's status.
+
+        Args:
+            deployment: The deployment id.
+
+        Returns:
+            The status, or unknown when the answer names none.
+        """
+        answer = self.reconciler.call(
+            ["deploy", "get-deployment", "--deployment-id", deployment],
+            f"read deployment {deployment}",
+        )
+        info = answer.get("deploymentInfo") if answer else None
+        status = info.get("status") if isinstance(info, dict) else None
+        return status if isinstance(status, str) and status else "unknown"
+
+    def wait(self, canary: Canary) -> str:
+        """Wait for the deployments in flight on the canary's group, or for the alias to stop shifting.
+
+        Args:
+            canary: The canary.
+
+        Returns:
+            A note saying what was waited for and how it ended.
+
+        Raises:
+            LiveAliasError: A read failed.
+        """
+        group = f"{canary.application}/{canary.deployment_group}"
+        started = self.clock()
+        deadline = started + self.wait_seconds
+        seen: list[str] = []
+        while True:
+            ids = self.active(canary)
+            if ids is None:
+                return self.wait_for_alias(canary, group, deadline)
+            seen.extend(item for item in ids if item not in seen)
+            if not ids:
+                if not seen:
+                    return f"No CodeDeploy deployment was in flight on {group}."
+                ended = ", ".join(f"{item} {self.status(item)}" for item in seen)
+                return f"Waited {round(self.clock() - started)}s for the canary on {group}: {ended}."
+            if self.clock() >= deadline:
+                return (
+                    f"CodeDeploy deployment {', '.join(ids)} on {group} was still in flight after"
+                    f" {round(self.wait_seconds)}s, so the aliases were compared mid-canary."
+                )
+            self.sleep(self.poll_seconds)
+
+    def wait_for_alias(self, canary: Canary, group: str, deadline: float) -> str:
+        """Wait while the canary's alias routes a share of traffic to another version.
+
+        Args:
+            canary: The canary.
+            group: The application and deployment group, for the note.
+            deadline: Monotonic seconds past which the wait stops.
+
+        Returns:
+            A note naming the permission the role lacks, and how the alias wait ended.
+
+        Raises:
+            LiveAliasError: The alias read failed.
+        """
+        denied = (
+            f"The e2e role may not call codedeploy:ListDeployments on deployment group {group}, so an in-flight"
+            " canary is detected only from the alias's weighted routing."
+        )
+        while True:
+            state = self.reconciler.alias(canary.function, canary.alias)
+            if state is None or not state.weighted:
+                return denied
+            if self.clock() >= deadline:
+                return f"{denied} {canary.function}:{canary.alias} was still weighted after {round(self.wait_seconds)}s."
+            self.sleep(self.poll_seconds)
+
+
 def parse_targets(text: str, source: str) -> dict[str, list[str]]:
     """Parse a JSON object of function name to alias list, as the lambda-api module's deploy_targets output renders it.
 
@@ -498,12 +705,19 @@ def summary(results: Sequence[AliasResult], notes: Sequence[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def run(args: argparse.Namespace, runner: Runner) -> tuple[list[AliasResult], list[str]]:
-    """Resolve the targets, then check and reconcile every alias.
+def run(
+    args: argparse.Namespace,
+    runner: Runner,
+    clock: Clock = time.monotonic,
+    sleep: Sleeper = time.sleep,
+) -> tuple[list[AliasResult], list[str]]:
+    """Resolve the targets, wait out a canary in flight, then check and reconcile every alias.
 
     Args:
         args: Parsed arguments.
         runner: Runs the AWS CLI command.
+        clock: Monotonic seconds, for the canary wait.
+        sleep: Sleeps between canary reads.
 
     Returns:
         One result per alias, and notes on integrations that were not checked.
@@ -513,9 +727,21 @@ def run(args: argparse.Namespace, runner: Runner) -> tuple[list[AliasResult], li
     """
     explicit = parse_targets(args.targets, "live-alias-targets")
     variable = parse_targets(args.variable_targets, "vars.LAMBDA_DEPLOY_TARGETS")
+    canary = parse_canary(args.canary, "live-alias-canary")
     discovered, notes = gateway_targets(args.api_id, args.region, runner)
     targets = merge_targets(explicit, variable, discovered)
     reconciler = Reconciler(region=args.region, reconcile=args.reconcile, runner=runner)
+    if canary is not None:
+        waiter = CanaryWaiter(
+            region=args.region,
+            runner=runner,
+            reconciler=reconciler,
+            wait_seconds=args.canary_wait_minutes * 60,
+            poll_seconds=args.canary_poll_seconds,
+            clock=clock,
+            sleep=sleep,
+        )
+        notes.append(waiter.wait(canary))
     results = [reconciler.check(function, alias) for function, aliases in targets.items() for alias in aliases]
     return results, notes
 
@@ -535,7 +761,27 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--variable-targets", default="")
     parser.add_argument("--api-id", default="")
     parser.add_argument("--reconcile", action="store_true")
+    parser.add_argument("--canary", default="")
+    parser.add_argument("--canary-wait-minutes", type=non_negative, default=15)
+    parser.add_argument("--canary-poll-seconds", type=non_negative, default=15)
     return parser.parse_args(list(argv))
+
+
+def non_negative(text: str) -> int:
+    """Parse a whole number of at least zero.
+
+    Args:
+        text: The argument.
+
+    Returns:
+        The number.
+
+    Raises:
+        argparse.ArgumentTypeError: The text is not a whole number of at least zero.
+    """
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError(f"must be a whole number of at least 0, got {text!r}")
+    return int(text)
 
 
 def aws_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -550,19 +796,26 @@ def aws_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(list(command), capture_output=True, text=True, check=False)
 
 
-def main(argv: Sequence[str], runner: Runner = aws_runner) -> int:
+def main(
+    argv: Sequence[str],
+    runner: Runner = aws_runner,
+    clock: Clock = time.monotonic,
+    sleep: Sleeper = time.sleep,
+) -> int:
     """Run the check, write the job summary, and annotate every alias that still lags.
 
     Args:
         argv: Arguments after the program name.
         runner: Runs the AWS CLI command.
+        clock: Monotonic seconds, for the canary wait.
+        sleep: Sleeps between canary reads.
 
     Returns:
         0 when every alias serves $LATEST's configuration, 1 otherwise.
     """
     args = parse_args(argv)
     try:
-        results, notes = run(args, runner)
+        results, notes = run(args, runner, clock, sleep)
     except LiveAliasError as error:
         print(
             f"::error::{error} The live aliases were not all checked, so e2e cannot pass.",
