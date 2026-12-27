@@ -1908,7 +1908,7 @@ workflow, so a passing re-run supersedes a failed run:
 |---|---|
 | Concluded `success` (also `skipped` or `neutral`) | Deploys. The run's own jobs, including its Terraform apply wait and its `/health` smoke, all passed. |
 | Queued, waiting or in progress, for example held on a plane apply | Waits, reading again every `backend-poll-seconds`. |
-| Concluded `cancelled` | Follows the newest run of that workflow on the branch created after it whose head contains this commit (3.151.0, PLAT-878). That run's success deploys and its failure fails the deploy. While it is going, or until one appears, the job waits; with none by the timeout it fails. A cancelled run alone never deploys. |
+| Concluded `cancelled` | Follows the newest run of that workflow on the branch created after it whose head contains this commit (3.152.0, PLAT-878). That run's success deploys and its failure fails the deploy. While it is going, or until one appears, the job waits; with none by the timeout it fails. A cancelled run alone never deploys. |
 | Concluded anything else (`failure`, `timed_out`, ...) | Fails with an error naming the run. Nothing is deployed. |
 | None on this commit and branch | Deploys: the backend's push path filter matched nothing, so it had nothing to deploy. A run is still expected for `backend-grace-seconds` (default 60) after this run was created, since runs for one push appear a few seconds apart. |
 
