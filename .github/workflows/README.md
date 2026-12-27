@@ -2389,7 +2389,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `gate-signing-key-ssm-parameter` | string | `""` | Empty reads `vars.E2E_GATE_SIGNING_KEY_SSM_PARAMETER`. |
 | `gate-key-pair-id` | string | `""` | Empty reads `vars.E2E_GATE_KEY_PAIR_ID`. Since 3.137.0 (PLAT-763) only a fallback for a gate whose module does not publish `signing-key-pair-id` yet. See the gate key pair id note above the table. |
 | `gate-cookie-domain` | string | `""` | Empty reads `vars.E2E_GATE_COOKIE_DOMAIN`. |
-| `user-email` | string | `""` | Durable e2e user. Empty reads `vars.E2E_USER_EMAIL`. |
+| `user-email` | string | `""` | Durable e2e user. Empty reads `vars.E2E_USER_EMAIL`. Optional on a full run that can mint. |
 | `working-directory` | string | `.` | Python project root with `pyproject.toml` and `uv.lock`. |
 | `e2e-directory` | string | `e2e` | Directory pytest collects, relative to `working-directory`. |
 | `install-command` | string | `uv sync --locked --only-group e2e` | |
@@ -2422,7 +2422,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | Secret | Required | Notes |
 | --- | --- | --- |
 | `role-to-assume` | no | Reads the gateway, the access log group and the gate parameter. Empty reads `vars.AWS_DEPLOY_ROLE_ARN`. |
-| `E2E_USER_PASSWORD` | staging only | Durable e2e user's password. Define it as an Environment secret on staging: the job runs under the target environment, so that value is the one read, and the repository-level value may stay unset. Production is read only, so the secret is unset there and the caller's mapping simply resolves empty. Not needed when `pre-suite-command` exports it at run time. `e2e-user-password` is the deprecated name. |
+| `E2E_USER_PASSWORD` | staging only | Durable e2e user's password. Define it as an Environment secret on staging: the job runs under the target environment, so that value is the one read, and the repository-level value may stay unset. Production is read only, so the secret is unset there and the caller's mapping simply resolves empty. Not needed when `pre-suite-command` exports it at run time, or on a full run that can mint. `e2e-user-password` is the deprecated name. |
 | `codeartifact-domain-owner` | no | Required when `codeartifact-domain` is set. Empty reads `vars.CODEARTIFACT_DOMAIN_OWNER`. |
 
 Outputs: none. The result is the check run and the job conclusion.
@@ -2448,7 +2448,7 @@ every later step, pytest included, reads it:
 With the hook set, an empty `E2E_USER_PASSWORD` no longer fails the required-values check,
 so the caller drops the `E2E_USER_PASSWORD` secret mapping and any placeholder. A step after
 the command checks it instead, and fails before pytest starts when a full run still has no
-password. Read-only runs skip that check. The command arrives through the step's `env` and
+password and cannot mint. Read-only runs skip that check. The command arrives through the step's `env` and
 runs with `eval`, the same way `install-command` does, so it is never interpolated into the
 script. It gets no token and no permission the job did not already hold. When it fails, the
 suite does not run and the check run says the pre-suite command failed. Since 3.108.0
@@ -2843,7 +2843,7 @@ variables and pass no value inputs at all.
 | --- | --- | --- |
 | `E2E_API_BASE_URL` | required | required |
 | `E2E_WEB_BASE_URL` | required | required |
-| `E2E_USER_EMAIL` | required | unset |
+| `E2E_USER_EMAIL` | required unless minting is on | unset |
 | `AWS_DEPLOY_ROLE_ARN` | required | required |
 | `E2E_API_ID` | required | required |
 | `E2E_ACCESS_LOG_GROUP` | required | required |
@@ -2860,6 +2860,11 @@ variables and pass no value inputs at all.
 `E2E_USER_PASSWORD` is an Environment **secret**, not a variable, and is the one value the
 caller still passes through `secrets:`. It is staging only, and so is `E2E_USER_EMAIL`:
 production runs read only, so neither is resolved or required there.
+
+Since 3.180.0 (PLAT-982) a full run that can mint requires neither, because the suite creates
+its own ephemeral user. That needs `webbpulse` 0.240.0 or later: an older version still refuses
+at collection without them. A product whose deployment does not offer the ephemeral user route
+keeps both set, because its suite signs in as the durable user even when it mints.
 
 The gate variables and `E2E_KMS_KEY_ID` are unset in production because production has no
 access gate and refuses minted tokens. Minting turns on when the resolved `E2E_KMS_KEY_ID` is
