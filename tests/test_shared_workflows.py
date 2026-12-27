@@ -1886,14 +1886,44 @@ def test_e2e_required_values_still_demand_the_email_with_a_hook(tmp_path: Path) 
     assert "environment: E2E_USER_EMAIL. Set them" in result.stdout
 
 
+@pytest.mark.parametrize("hook", ["", PRE_SUITE_EXPORT], ids=["no-hook", "hook"])
+@pytest.mark.parametrize(
+    ("minting", "passes"), [("true", True), ("false", False), ("", False)], ids=["minting", "not-minting", "unset"]
+)
+def test_e2e_required_values_drop_the_durable_user_only_when_minting(
+    tmp_path: Path, hook: str, minting: str, *, passes: bool
+) -> None:
+    """A full run that can mint creates its own user, so only a run that cannot needs the durable one."""
+    values = {
+        **E2E_RESOLVED,
+        "E2E_USER_EMAIL": "",
+        "E2E_USER_PASSWORD": "",
+        "E2E_MINT_ENABLED": minting,
+        "PRE_SUITE_COMMAND": hook,
+    }
+    result, _ = run_e2e_step(tmp_path, "Check every required value resolved", values)
+    assert (result.returncode == 0) is passes, result.stdout
+    assert ("E2E_USER_EMAIL" in result.stdout) is not passes
+
+
+def test_e2e_minting_still_demands_every_other_value(tmp_path: Path) -> None:
+    """Minting lifts the durable user alone, so a missing API URL still fails the step."""
+    values = {**E2E_RESOLVED, "E2E_API_BASE_URL": "", "E2E_MINT_ENABLED": "true", "PRE_SUITE_COMMAND": ""}
+    result, _ = run_e2e_step(tmp_path, "Check every required value resolved", values)
+    assert result.returncode != 0
+    assert "environment: E2E_API_BASE_URL. Set them" in result.stdout
+
+
 @pytest.mark.parametrize(
     ("values", "passes"),
     [
         ({"E2E_USER_PASSWORD": "rotated"}, True),
         ({"E2E_USER_PASSWORD": ""}, False),
         ({"E2E_USER_PASSWORD": "", "E2E_READ_ONLY": "true"}, True),
+        ({"E2E_USER_PASSWORD": "", "E2E_MINT_ENABLED": "true"}, True),
+        ({"E2E_USER_PASSWORD": "", "E2E_MINT_ENABLED": "false"}, False),
     ],
-    ids=["exported", "still-empty", "read-only"],
+    ids=["exported", "still-empty", "read-only", "minting", "not-minting"],
 )
 def test_e2e_password_is_checked_after_the_hook(
     tmp_path: Path, values: dict[str, str], *, passes: bool
