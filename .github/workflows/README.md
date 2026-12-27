@@ -5586,8 +5586,10 @@ Flagvane `main` is tagged. The `tag` job mints a Release App token scoped to Fla
 one `POST git/refs` at `main`'s head. A tag is created only when:
 
 - the commit is the head of Flagvane `main`, read again before each create;
-- it is the merge commit of a merged `staging` to `main` pull request from Flagvane, whose
+- it is the merge commit of a merged release pull request into `main` from Flagvane, whose
   head is the commit's second parent;
+- that pull request's branch is `staging`, or the `release/<UTC date>-<short sha>` snapshot
+  auto-release cuts, named for its own head, and that head is contained in `staging`;
 - `all-checks-passed` from GitHub Actions succeeded on that pull request's head;
 - the manifest version is a strict `MAJOR.MINOR.PATCH`;
 - no ref of that name exists. It never moves or deletes a tag.
