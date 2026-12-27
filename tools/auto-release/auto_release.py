@@ -79,6 +79,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -2055,13 +2056,25 @@ def merge_summary(report: MergeReport, mode: Mode) -> str:
         f"**{report.outcome}**: {report.detail}",
     ]
     if report.gates:
-        lines.extend(["", "| Gate | Result | Detail |", "| --- | --- | --- |"])
-        lines.extend(
-            f"| {gate.name} | {'pass' if gate.passed else 'FAIL'} | "
-            f"{gate.detail.replace('|', '/')} |"
-            for gate in report.gates
-        )
+        lines.extend(["", gate_table(report.gates).rstrip("\n")])
     return "\n".join(lines) + "\n"
+
+
+def gate_table(gates: Iterable[Gate]) -> str:
+    """Render gates as a Markdown table of name, result and detail.
+
+    Args:
+        gates: The gates, in the order judged.
+
+    Returns:
+        The table, ending in a newline.
+    """
+    rows = [
+        f"| {gate.name} | {'pass' if gate.passed else 'FAIL'} | "
+        f"{gate.detail.replace('|', '/')} |"
+        for gate in gates
+    ]
+    return "\n".join(["| Gate | Result | Detail |", "| --- | --- | --- |", *rows]) + "\n"
 
 
 def _append(path: str | None, text: str) -> None:
@@ -2407,6 +2420,7 @@ class Promotion:
         detail: A sentence explaining the result.
         merge: The merger's report on the open release, when the merger ran.
         decision: The planner's decision, when the planner ran.
+        opening: The gate that kept a due release from being opened, when one did.
     """
 
     repository: str
@@ -2415,6 +2429,7 @@ class Promotion:
     detail: str
     merge: MergeReport | None = None
     decision: Decision | None = None
+    opening: Gate | None = None
 
 
 def promote_outcome(report: MergeReport, decision: Decision) -> PromoteOutcome:
@@ -2458,7 +2473,9 @@ def promote_repository(
 
     The planner runs after the merger and reads the compare and pull requests afresh, so a
     release merged in this pass is followed by the newest green commit after it. It runs
-    without the once-a-day rule.
+    without the once-a-day rule. A due release whose diff from main changes a workflow is
+    held rather than opened: the repository's own token can never hold the Workflows
+    permission, so GitHub would refuse its merge.
 
     Args:
         api: The GitHub client; in live mode it can write the repository.
@@ -2490,7 +2507,18 @@ def promote_repository(
     detail = decision.detail
     if report.outcome != "no-release":
         detail = f"{report.detail} {detail}"
-    return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
+    if outcome != "due" or decision.sha is None:
+        return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
+    try:
+        opening = workflow_changes_gate(api, repository, decision.sha)
+    except ApiError as error:
+        return Promotion(repository, "error", mode, str(error), merge=report, decision=decision)
+    if opening.passed:
+        return Promotion(repository, outcome, mode, detail, merge=report, decision=decision)
+    held = f"{detail} Not opened: held by {opening.name}. {opening.detail}"
+    return Promotion(
+        repository, "held", mode, held, merge=report, decision=decision, opening=opening
+    )
 
 
 def github_outputs(values: dict[str, str]) -> str:
@@ -2560,6 +2588,8 @@ def promote_summary(promotion: Promotion) -> str:
         lines.append(merge_summary(promotion.merge, promotion.mode))
     if promotion.decision is not None:
         lines.append(summary([promotion.decision], promotion.mode))
+    if promotion.opening is not None:
+        lines.append(gate_table([promotion.opening]))
     return "\n".join(lines).rstrip("\n") + "\n"
 
 

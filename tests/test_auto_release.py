@@ -2399,6 +2399,20 @@ def promote(
     return code, values, text
 
 
+def diff(sha: str, *filenames: str) -> dict[str, object]:
+    """Serve the compare of main with a commit, listing the files it changes.
+
+    Args:
+        sha: The commit compared with main.
+        filenames: The changed files; none serves one application file.
+
+    Returns:
+        Path mapped to body.
+    """
+    files = [{"filename": name} for name in filenames or ("app/main.py",)]
+    return {f"repos/{REPO}/compare/main...{sha}": {"commits": [], "files": files}}
+
+
 class PromotingMerger(FakeMerger):
     """Merges the release and moves main up to it, leaving NEWER as the only unreleased commit."""
 
@@ -2447,7 +2461,9 @@ def test_promote_merges_a_green_release_then_makes_the_newer_green_commit_due(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """After merging the open release, the same run promotes the newest green commit past it."""
-    api = FakeGitHub(merge_bodies() | responses(pulls=[RELEASE_PULL]) | green(NEWER))
+    api = FakeGitHub(
+        merge_bodies() | responses(pulls=[RELEASE_PULL]) | green(NEWER) | diff(NEWER)
+    )
     merger = PromotingMerger(api)
 
     code, values, text = promote(tmp_path, monkeypatch, api, merger=merger)
@@ -2486,6 +2502,50 @@ def test_promote_reports_a_held_release_and_cuts_no_new_one(
     assert "| merge-state | FAIL |" in text
 
 
+@pytest.mark.parametrize(
+    ("files", "named"),
+    [
+        ((".github/workflows/ci.yml", "app/main.py"), ".github/workflows/ci.yml"),
+        (tuple(f"app/{index}.py" for index in range(planner.COMPARE_FILE_LIMIT)), "or more files"),
+    ],
+    ids=["workflow-file", "diff-too-large"],
+)
+def test_promote_holds_a_due_release_that_changes_a_workflow_instead_of_opening_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: tuple[str, ...], named: str
+) -> None:
+    """The repository's own token cannot merge workflow changes, so none is opened."""
+    api = FakeGitHub(responses() | green(NEW) | diff(NEW, *files))
+
+    code, values, text = promote(tmp_path, monkeypatch, api)
+
+    assert code == 0
+    assert values["result"] == "held"
+    assert values["merged-sha"] == ""
+    assert "sha" not in values
+    assert "release" not in values
+    assert "Not opened: held by workflow-changes." in text
+    assert "| workflow-changes | FAIL |" in text
+    assert named in text
+    assert api.writes == []
+
+
+def test_every_status_the_merger_posts_is_the_release_freeze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A status from the repository's token never claims a required check's context."""
+    api = FakeGitHub(
+        merge_bodies() | responses(pulls=[RELEASE_PULL]) | green(NEWER) | diff(NEWER)
+    )
+
+    promote(tmp_path, monkeypatch, api, merger=PromotingMerger(api))
+
+    statuses = [body for _, path, body in api.writes if "/statuses/" in path]
+    assert statuses
+    assert {body["context"] for body in statuses} == {planner.FREEZE_CONTEXT}
+    required = {"all-checks-passed", "e2e (staging)", "Standards / Standards"}
+    assert planner.FREEZE_CONTEXT not in required
+
+
 def test_promote_with_no_green_commit_names_every_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2510,7 +2570,9 @@ def test_promote_releases_again_on_a_day_a_release_already_merged(
 ) -> None:
     """Promote-on-green ignores the once-a-day rule; the nightly plan stage still honours it."""
     merged = pull(61, "release/2026-12-09-bbbbbbb", MIDDLE) | {"merged_at": "2026-12-09T11:00:00Z"}
-    api = FakeGitHub(responses(unreleased=[DEFAULT_COMMITS[2]], closed=[merged]) | green(NEW))
+    api = FakeGitHub(
+        responses(unreleased=[DEFAULT_COMMITS[2]], closed=[merged]) | green(NEW) | diff(NEW)
+    )
 
     code, values, _ = promote(tmp_path, monkeypatch, api)
 
@@ -2544,6 +2606,7 @@ def test_a_dry_run_promote_judges_but_writes_nothing(
         merge_bodies()
         | responses(unreleased=[*DEFAULT_COMMITS, staging[0]], pulls=[RELEASE_PULL])
         | green(NEWER)
+        | diff(NEWER)
     )
     merger = FakeMerger(api)
 
