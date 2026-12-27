@@ -127,11 +127,12 @@ on:
           rule in policies/terraform-state-secrets, which reports secret-bearing
           arguments set in plain form, and resources or data sources whose secret
           lands in state, when a write-only (*_wo) argument or an ephemeral block
-          would keep it out. warn, the default, annotates each hit without failing;
-          enforce fails the gate; off skips it. Independent of policy-checks.
+          would keep it out. Always enforce: a hit fails the gate, and any other value,
+          including the retired warn and off, fails the run. An unavoidable hit takes
+          an exceptions entry with a ticket and a reason. Independent of policy-checks.
         type: string
         required: false
-        default: "warn"
+        default: "enforce"
       conftest-version:
         description: "conftest release to install for policy-checks and state-secrets. Change conftest-checksums with it."
         type: string
@@ -267,7 +268,7 @@ jobs:
           run-tests: ${{ inputs.run-tests }}
 
       - name: Install conftest
-        if: ${{ !cancelled() && (inputs.policy-checks || inputs.state-secrets != 'off') }}
+        if: ${{ !cancelled() }}
         env:
           CONFTEST_VERSION: ${{ inputs.conftest-version }}
           CONFTEST_CHECKSUMS: ${{ inputs.conftest-checksums }}
@@ -385,7 +386,7 @@ jobs:
 
       - name: Check Terraform for secret values stored in state
         id: state-secrets
-        if: ${{ !cancelled() && inputs.state-secrets != 'off' }}
+        if: ${{ !cancelled() }}
         env:
           STATE_SECRETS: ${{ inputs.state-secrets }}
           WORKING_DIRECTORIES: ${{ inputs.working-directories }}
@@ -397,27 +398,17 @@ jobs:
           EARLIER_FAILED_GATES: ${{ steps.policy.outputs.failed-gates || steps.lint.outputs.failed-gates }}
         run: |
           set -euo pipefail
-          case "$STATE_SECRETS" in
-            enforce | warn) ;;
-            *)
-              echo "::error::state-secrets \"$STATE_SECRETS\" is not one of enforce, warn or off."
-              echo "failed-gates=${EARLIER_FAILED_GATES:+$EARLIER_FAILED_GATES }state-secrets" >> "$GITHUB_OUTPUT"
-              exit 1
-              ;;
-          esac
-          annotate() {
-            if [ "$STATE_SECRETS" = "enforce" ]; then
-              cat
-            else
-              sed 's/^::error /::warning /'
-            fi
-          }
+          if [ "$STATE_SECRETS" != "enforce" ]; then
+            echo "::error::state-secrets \"$STATE_SECRETS\" is not enforce. The gate cannot be relaxed or turned off since PLAT-902; add an exceptions entry with a ticket and a reason for a hit that must stay."
+            echo "failed-gates=${EARLIER_FAILED_GATES:+$EARLIER_FAILED_GATES }state-secrets" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
           found=0
           data_flags=()
           if [ -f "$POLICY_EXCEPTIONS" ]; then
             echo "::group::Check the exceptions in $POLICY_EXCEPTIONS"
             conftest test --no-color --output github --parser yaml --policy "$EXCEPTIONS_POLICY" \
-              --namespace terraform.policy_exceptions "$POLICY_EXCEPTIONS" | annotate || found=1
+              --namespace terraform.policy_exceptions "$POLICY_EXCEPTIONS" || found=1
             echo "::endgroup::"
             data_flags=(--data "$POLICY_EXCEPTIONS")
           fi
@@ -439,7 +430,7 @@ jobs:
             done < <(compgen -G "$pattern" || true)
           done
           {
-            echo "### State secrets ($STATE_SECRETS)"
+            echo "### State secrets"
             echo
             echo "| Directory | Result |"
             echo "| --- | --- |"
@@ -449,18 +440,15 @@ jobs:
             echo "::group::state-secrets $directory"
             conftest test --no-color --output github --parser hcl2 --namespace terraform.state_secrets \
               --policy "$STATE_SECRETS_POLICY" --policy "$STARTER_POLICIES" "${data_flags[@]}" \
-              "$directory"/*.tf | annotate || { result=fail; found=1; }
+              "$directory"/*.tf || { result=fail; found=1; }
             echo "::endgroup::"
             echo "| \`$directory\` | $result |" >> "$GITHUB_STEP_SUMMARY"
           done
           gates="$EARLIER_FAILED_GATES"
-          if [ "$found" -ne 0 ] && [ "$STATE_SECRETS" = "enforce" ]; then
+          if [ "$found" -ne 0 ]; then
             gates="${gates:+$gates }state-secrets"
             echo "failed-gates=$gates" >> "$GITHUB_OUTPUT"
             exit 1
-          fi
-          if [ "$found" -ne 0 ]; then
-            echo "::warning::state-secrets found secret values Terraform would store in state. It only warns now; set state-secrets: enforce to fail on them (SEC-56)."
           fi
           echo "failed-gates=$gates" >> "$GITHUB_OUTPUT"
 
