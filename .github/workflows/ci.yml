@@ -211,6 +211,16 @@ jobs:
           conftest test --no-color --parser yaml --policy policies/terraform-exceptions \
             --namespace terraform.policy_exceptions "$FIXTURES/exceptions.yaml"
           conftest test "${flags[@]}" --data "$FIXTURES/exceptions.yaml" "$FIXTURES/violations/main.tf"
+          status=0
+          output="$(conftest test "${flags[@]}" "$FIXTURES/watchlamp-112/before/main.tf")" || status=$?
+          echo "$output"
+          for resource in aws_dynamodb_table_item.e2e_isolation_credential aws_ssm_parameter.e2e_isolation random_password.e2e_isolation; do
+            if [ "$status" -eq 0 ] || ! grep -qF -- "- state-secrets: ${resource} " <<< "$output"; then
+              echo "::error::state-secrets did not report $resource on Watchlamp #112 at f2556c62."
+              exit 1
+            fi
+          done
+          conftest test "${flags[@]}" "$FIXTURES/watchlamp-112/after/main.tf"
 
   terraform-lint-rules:
     name: The tflint preset enforces ${{ matrix.rule }}

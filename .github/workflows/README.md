@@ -4583,6 +4583,24 @@ conftest over each directory's `.tf` files and reports these, each with its fix:
 | `aws_iam_user_login_profile` | `pgp_key` is not set | `pgp_key` |
 | `data.aws_secretsmanager_secret_version`, `data.aws_secretsmanager_random_password` | always, as a data source | the `ephemeral` block of the same type |
 | `data.aws_ssm_parameter` | `with_decryption` is not `false` | the `ephemeral` block, or `with_decryption = false` |
+| `aws_docdb_cluster`, `aws_redshift_cluster` | `master_password` is set | the `_wo` argument, or the managed master password |
+| `aws_redshiftserverless_namespace` | `admin_user_password` is set | `admin_user_password_wo`, or `manage_admin_password = true` |
+| `aws_cognito_user` | `password` or `temporary_password` is set | leave both unset so Cognito generates the temporary password |
+| `aws_kms_ciphertext` | `plaintext` is set | ciphertext produced outside Terraform |
+| `azurerm_key_vault_secret`, `google_secret_manager_secret_version`, `google_sql_user` | `value`, `secret_data` or `password` is set | the `_wo` argument and its `_wo_version` |
+| `azuread_service_principal_password`, `aws_iam_service_specific_credential` | always | a federated credential or IAM role, or a credential created outside Terraform |
+| `random_bytes` | always, as a resource | the `ephemeral` block, passed to a write-only argument |
+| `cloudflare_api_token`, `cloudflare_account_token`, `aws_api_gateway_api_key`, `aws_appsync_api_key` | always: the token or key value is an attribute | a token or key created outside Terraform, or OIDC or IAM authorization |
+| `aws_cognito_user_pool_client` | `generate_secret = true` | a public client with PKCE (`generate_secret = false`) |
+| `webbpulse_variable` | `sensitive = true` and `value` is set | the value set outside Terraform; `sensitive` only hides it from the API |
+| `aws_dynamodb_table_item` | an `item` attribute name contains `password`, `passwd`, `secret`, `token`, `api_key`, `private_key`, `credential` or `hash` | the item written at runtime |
+| `data.aws_kms_secrets`, `data.aws_cognito_user_pool_client`, `data.azurerm_key_vault_secret`, `data.google_secret_manager_secret_version` | always, as a data source | the `ephemeral` block where the provider has one, or a runtime read |
+| `data.aws_ssm_parameters_by_path` | `with_decryption` is not `false` | `with_decryption = false`, or a runtime read |
+
+Since 3.170.0 (PLAT-902) the rule also covers the types from `docdb` down. It reads
+configuration only, so a secret that reaches state through a local, a `templatefile`, a
+module input or a sensitive variable passed to a plain argument is not seen; plan-time
+detection of those belongs to the control plane.
 
 `state-secrets: warn`, the default, annotates each hit as a warning and passes, because some
 callers had hits when it shipped; `enforce` fails the `state-secrets` gate; `off` skips it.
@@ -4605,7 +4623,7 @@ policy_exceptions:
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `working-directories` | `terraform` | Space or newline separated root directories or globs. Globs skip dot directories and directories without `.tf` files. |
+| `working-directories` | `terraform` | Space or newline separated root directories or globs. Globs skip dot directories and directories without `.tf` files; `.` is the repository root and is checked (the policy and state-secrets gates skipped it before 3.170.0). |
 | `module-directories` | empty | Module directories or globs, such as `modules/*`. Always initialised with `-backend=false`. |
 | `terraform-version` | `.terraform-version`, else `1.16.4` | Terraform version to install. |
 | `tflint-version` | `v0.66.0` | tflint release to install. |

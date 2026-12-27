@@ -30,6 +30,26 @@ REQUIRED_TYPES = (
     "azuread_application_password",
     "google_service_account_key",
     "aws_iam_user_login_profile",
+    "aws_docdb_cluster",
+    "aws_redshift_cluster",
+    "aws_redshiftserverless_namespace",
+    "aws_cognito_user",
+    "aws_kms_ciphertext",
+    "azurerm_key_vault_secret",
+    "google_secret_manager_secret_version",
+    "google_sql_user",
+    "azuread_service_principal_password",
+    "random_bytes",
+    "cloudflare_api_token",
+    "cloudflare_account_token",
+    "aws_api_gateway_api_key",
+    "aws_appsync_api_key",
+    "aws_iam_service_specific_credential",
+    "aws_cognito_user_pool_client",
+    "webbpulse_variable",
+    "aws_dynamodb_table_item",
+    "aws_kms_secrets",
+    "aws_ssm_parameters_by_path",
 )
 
 CONFTEST_STUB = """\
@@ -229,6 +249,10 @@ def test_the_passing_fixture_uses_write_only_and_ephemeral_forms() -> None:
         "pgp_key",
         'ephemeral "random_password"',
         'ephemeral "tls_private_key"',
+        'ephemeral "random_bytes"',
+        "secret_data_wo",
+        "generate_secret = false",
+        "with_decryption = false",
     ):
         assert form in text
 
@@ -247,6 +271,8 @@ def test_ci_enforces_the_gate_and_tests_the_rule() -> None:
     assert verify in script
     assert "--namespace terraform.state_secrets" in script
     assert '"$FIXTURES/passes/main.tf"' in script
+    assert '"$FIXTURES/watchlamp-112/before/main.tf"' in script
+    assert '"$FIXTURES/watchlamp-112/after/main.tf"' in script
 
 
 def test_the_readme_documents_the_gate() -> None:
@@ -360,6 +386,19 @@ def test_each_directory_is_tested_once_in_the_state_secrets_namespace(
     )
     assert run.calls == [f"{flags} terraform/main.tf", f"{flags} modules/a/main.tf"]
     assert run.outputs == {"failed-gates": ""}
+
+
+def test_the_repository_root_is_checked_when_named(tmp_path: Path) -> None:
+    """A working directory of . is the repository root, not a dot directory."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    make_tree(root)
+    (root / "main.tf").write_text("", encoding="utf-8")
+    run = run_state_step(
+        root, {"WORKING_DIRECTORIES": ". ./", "MODULE_DIRECTORIES": ""}
+    )
+    assert run.returncode == 0, run.stdout
+    assert [call.split()[-1] for call in run.calls] == ["./main.tf"]
 
 
 def test_an_exceptions_file_is_checked_and_loaded_as_data(tmp_path: Path) -> None:

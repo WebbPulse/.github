@@ -59,3 +59,50 @@ data "aws_ssm_parameter" "name_only" {
   name            = "/app/token"
   with_decryption = false
 }
+
+ephemeral "random_bytes" "signing" {
+  length = 32
+}
+
+resource "aws_docdb_cluster" "docs" {
+  master_password_wo         = ephemeral.random_password.db.result
+  master_password_wo_version = 1
+}
+
+resource "azurerm_key_vault_secret" "app" {
+  name             = "app"
+  key_vault_id     = "vault"
+  value_wo         = ephemeral.random_password.db.result
+  value_wo_version = 1
+}
+
+resource "google_secret_manager_secret_version" "app" {
+  secret                 = "app"
+  secret_data_wo         = ephemeral.random_bytes.signing.base64
+  secret_data_wo_version = 1
+}
+
+resource "aws_cognito_user_pool_client" "public" {
+  name            = "web"
+  user_pool_id    = "pool"
+  generate_secret = false
+}
+
+resource "webbpulse_variable" "region" {
+  key   = "AWS_REGION"
+  value = "us-west-2"
+}
+
+resource "aws_dynamodb_table_item" "project" {
+  table_name = "projects"
+  hash_key   = "pk"
+  item = jsonencode({
+    pk   = { S = "project#1" }
+    name = { S = "e2e" }
+  })
+}
+
+data "aws_ssm_parameters_by_path" "names" {
+  path            = "/app"
+  with_decryption = false
+}

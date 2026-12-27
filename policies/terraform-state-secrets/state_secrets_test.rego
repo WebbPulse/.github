@@ -144,3 +144,102 @@ test_an_exception_for_another_rule_allows_nothing if {
 	exceptions := [{"rule": "ec2-instance", "resource": "aws_iam_access_key.this", "ticket": "SEC-56", "reason": "x"}]
 	count(state_secrets.deny) == 1 with input as parsed with data.policy_exceptions as exceptions
 }
+
+test_every_added_plain_argument_fails_and_its_absence_passes if {
+	cases := [
+		["aws_docdb_cluster", "master_password", "master_password_wo"],
+		["aws_redshift_cluster", "master_password", "master_password_wo"],
+		["aws_redshiftserverless_namespace", "admin_user_password", "admin_user_password_wo"],
+		["aws_cognito_user", "password", "username"],
+		["aws_cognito_user", "temporary_password", "username"],
+		["aws_kms_ciphertext", "plaintext", "key_id"],
+		["azurerm_key_vault_secret", "value", "value_wo"],
+		["google_secret_manager_secret_version", "secret_data", "secret_data_wo"],
+		["google_sql_user", "password", "password_wo"],
+	]
+	every case in cases {
+		count(denied(resources(case[0], {case[1]: "${var.x}"}))) == 1
+		count(denied(resources(case[0], {case[2]: "${var.x}"}))) == 0
+	}
+}
+
+test_every_added_stored_resource_fails_whatever_it_sets if {
+	types := [
+		"azuread_service_principal_password",
+		"random_bytes",
+		"cloudflare_api_token",
+		"cloudflare_account_token",
+		"aws_api_gateway_api_key",
+		"aws_appsync_api_key",
+		"aws_iam_service_specific_credential",
+	]
+	every type in types {
+		count(denied(resources(type, {}))) == 1
+	}
+}
+
+test_an_ephemeral_random_bytes_passes if {
+	count(denied({"ephemeral": {"random_bytes": {"k": [{"length": 32}]}}})) == 0
+}
+
+test_every_added_stored_data_source_fails if {
+	types := ["aws_kms_secrets", "aws_cognito_user_pool_client", "azurerm_key_vault_secret", "google_secret_manager_secret_version"]
+	every type in types {
+		count(denied({"data": {type: {"d": [{}]}}})) == 1
+	}
+}
+
+test_a_cognito_client_that_generates_a_secret_fails if {
+	denials := denied(resources("aws_cognito_user_pool_client", {"generate_secret": true}))
+	count(denials) == 1
+	some msg in denials
+	contains(msg, "generate_secret = false")
+}
+
+test_a_public_cognito_client_passes if {
+	count(denied(resources("aws_cognito_user_pool_client", {"generate_secret": false}))) == 0
+	count(denied(resources("aws_cognito_user_pool_client", {"name": "web"}))) == 0
+}
+
+test_a_sensitive_webbpulse_variable_with_a_value_fails if {
+	denials := denied(resources("webbpulse_variable", {"key": "k", "value": "${local.v}", "sensitive": true}))
+	count(denials) == 1
+	some msg in denials
+	startswith(msg, "state-secrets: webbpulse_variable.this sets value on a sensitive variable")
+}
+
+test_a_plain_webbpulse_variable_passes if {
+	count(denied(resources("webbpulse_variable", {"key": "k", "value": "us-west-2"}))) == 0
+	count(denied(resources("webbpulse_variable", {"key": "k", "value": "x", "sensitive": false}))) == 0
+	count(denied(resources("webbpulse_variable", {"key": "k", "sensitive": true}))) == 0
+}
+
+test_a_dynamodb_item_with_a_secret_attribute_fails_naming_it if {
+	item := "${jsonencode({\n    pk            = { S = \"user#1\" }\n    password_hash = { S = var.hash }\n  })}"
+	denials := denied(resources("aws_dynamodb_table_item", {"table_name": "t", "hash_key": "pk", "item": item}))
+	count(denials) == 1
+	some msg in denials
+	contains(msg, "writes item attribute password_hash,")
+}
+
+test_a_json_dynamodb_item_with_quoted_secret_keys_fails if {
+	item := "{\n  \"pk\": {\"S\": \"a\"},\n  \"ApiKey\": {\"S\": \"b\"},\n  \"refresh_token\": {\"S\": \"c\"}\n}\n"
+	denials := denied(resources("aws_dynamodb_table_item", {"item": item}))
+	count(denials) == 1
+	some msg in denials
+	contains(msg, "writes item attribute ApiKey, refresh_token,")
+}
+
+test_a_dynamodb_item_without_secret_attributes_passes if {
+	item := "${jsonencode({\n    pk   = { S = \"project#1\" }\n    name = { S = \"e2e\" }\n    slug = { S = \"secretless\" }\n  })}"
+	count(denied(resources("aws_dynamodb_table_item", {"table_name": "t", "hash_key": "pk", "item": item}))) == 0
+}
+
+test_a_decrypting_parameters_by_path_data_source_fails if {
+	count(denied({"data": {"aws_ssm_parameters_by_path": {"p": [{"path": "/a"}]}}})) == 1
+	count(denied({"data": {"aws_ssm_parameters_by_path": {"p": [{"path": "/a", "with_decryption": true}]}}})) == 1
+}
+
+test_an_undecrypted_parameters_by_path_data_source_passes if {
+	count(denied({"data": {"aws_ssm_parameters_by_path": {"p": [{"path": "/a", "with_decryption": false}]}}})) == 0
+}
