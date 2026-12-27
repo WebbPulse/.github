@@ -87,6 +87,7 @@ FROZEN_STATES = frozenset({"failure", "error"})
 GATE_MARKER = "<!-- auto-release-gates -->"
 REPORT_MARKER = "<!-- auto-release-not-released -->"
 REPORT_TITLE = "Auto release: repositories not released"
+REPORT_AUTHOR = "github-actions[bot]"
 NOT_RELEASED: frozenset[str] = frozenset({"no-green-commit", "error", "rate-limited"})
 REPOSITORY_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISSUE_PATTERN = re.compile(r"^([A-Z][A-Z0-9]*)-[1-9][0-9]*$")
@@ -2392,6 +2393,9 @@ def not_released_report(decisions: list[Decision], run_url: str) -> str | None:
 def _report_issue(api: GitHub, repository: str) -> dict[str, object] | None:
     """Find the open not-released issue an earlier run opened.
 
+    Only an issue the workflow's own token opened counts, since anyone can open an issue
+    on a public repository and quote the marker.
+
     Args:
         api: The GitHub client.
         repository: The repository that holds the issue, as owner/name.
@@ -2402,7 +2406,13 @@ def _report_issue(api: GitHub, repository: str) -> dict[str, object] | None:
     issues = _as_list(api.get(f"repos/{repository}/issues?state=open&per_page=100"), "issues")
     for issue in issues:
         body = issue.get("body")
-        if "pull_request" not in issue and isinstance(body, str) and REPORT_MARKER in body:
+        author = _nested(issue, "user", "login")
+        if (
+            "pull_request" not in issue
+            and author == REPORT_AUTHOR
+            and isinstance(body, str)
+            and REPORT_MARKER in body
+        ):
             return issue
     return None
 

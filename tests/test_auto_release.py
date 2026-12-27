@@ -2054,6 +2054,7 @@ def test_the_readme_documents_the_workflow() -> None:
 
 REPORT_REPO = "WebbPulse/.github"
 REPORT_ISSUES = f"repos/{REPORT_REPO}/issues?state=open&per_page=100"
+BOT = {"login": "github-actions[bot]"}
 
 
 def run_reporting_plan(
@@ -2122,7 +2123,7 @@ def test_a_live_plan_updates_the_open_issue_instead_of_opening_another(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An issue an earlier run opened is edited in place."""
-    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold"}
+    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold", "user": BOT}
     api = FakeGitHub(
         responses(REPO, unreleased=[], ahead=0)
         | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
@@ -2140,7 +2141,7 @@ def test_a_live_plan_closes_the_issue_once_every_repository_is_released(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With nothing held, the open issue gets a closing comment and is closed."""
-    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold"}
+    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold", "user": BOT}
     api = FakeGitHub(
         responses(REPO, unreleased=[], ahead=0)
         | responses(OTHER, unreleased=[], ahead=0)
@@ -2160,7 +2161,7 @@ def test_a_pull_request_carrying_the_marker_is_not_taken_for_the_issue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The issues API also lists pull requests; one quoting the marker is skipped."""
-    pull = {"number": 9, "body": planner.REPORT_MARKER, "pull_request": {}}
+    pull = {"number": 9, "body": planner.REPORT_MARKER, "pull_request": {}, "user": BOT}
     api = FakeGitHub(
         responses(REPO, unreleased=[], ahead=0)
         | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
@@ -2204,3 +2205,19 @@ def test_a_failed_report_is_logged_as_an_error_without_failing_the_plan(
     assert code == 0
     assert api.writes == []
     assert "::error::Could not report the repositories not released" in capsys.readouterr().out
+
+
+def test_an_issue_someone_else_opened_with_the_marker_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the workflow's own issue is edited; an outsider quoting the marker is ignored."""
+    planted = {"number": 5, "body": planner.REPORT_MARKER, "user": {"login": "someone"}}
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, unreleased=[], ahead=0)
+        | {REPORT_ISSUES: [planted]}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert api.writes == []
