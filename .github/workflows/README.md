@@ -4736,7 +4736,11 @@ expires = 2027-01-31
 
 `[presets] python` is the webbpulse-python version whose `ruff.toml` and
 `pyrightconfig.json` the repository vendors under `.webbpulse/`; it is required as soon as
-a ruff or pyright config exists. `[license] header` declares the comment lines a file may
+a ruff or pyright config exists. The checker downloads those two presets from the
+webbpulse-python tag; since 3.155.1 (PLAT-847) a 429, a 5xx or a network failure is
+retried up to three attempts with 2 and 4 second backoff, a 404 fails at once, and a
+download that never succeeds is a `floor` finding reading `gave up after 3 attempts`.
+`[license] header` declares the comment lines a file may
 open with. Each `[[allow]]` entry excuses one rule on a path glob, optionally only for
 findings whose message contains `contains`, until `expires`, which is at most 90 days out.
 `pr-title` and `ai-attribution` cannot be excused. An entry that allows nothing is
