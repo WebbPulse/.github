@@ -1,0 +1,48 @@
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/e2e.yml"
+job = "gate"
+permissions = ["checks"]
+reason = "Creates the e2e (staging) or e2e (production) check run on the target commit, or passes it when nothing deployable changed."
+
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/e2e.yml"
+job = "e2e"
+permissions = ["checks"]
+reason = "Moves the e2e check run to in progress and reports the suite's result on it."
+
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/e2e.yml"
+job = "zap-baseline"
+permissions = ["checks"]
+reason = "Reports the ZAP baseline scan as its own check run."
+
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/e2e.yml"
+job = "finalize"
+permissions = ["checks"]
+reason = "Concludes the e2e check run when an earlier job failed or was cancelled, so it never stays in progress."
+
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/e2e.yml"
+job = "hotfix"
+permissions = ["checks"]
+reason = "Posts e2e (staging) on a hotfix release head that already passed on staging (PLAT-747)."
+
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/e2e-local.yml"
+job = "e2e-local"
+permissions = ["checks"]
+reason = "Reports the e2e (local) check run, which no ruleset requires."
+
+[[grant]]
+repository = "WebbPulse/.github"
+workflow = ".github/workflows/promote.yml"
+job = "promote"
+permissions = ["statuses"]
+reason = "Posts the release-freeze commit status, which no ruleset requires."

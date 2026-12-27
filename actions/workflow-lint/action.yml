@@ -6,7 +6,10 @@ description: >-
   full commit SHA, every `WebbPulse/.github` `uses:` and literal `tooling-ref` is a
   released commit on WebbPulse/.github main (a floating `@v3` only warns until
   `enforce-shared-sha` is on), every workflow declares top-level `permissions`, and
-  every job that runs steps declares `timeout-minutes`. Optionally runs a chosen subset of
+  every job that runs steps declares `timeout-minutes`. It also reports any job that
+  holds `checks: write` or `statuses: write` without an entry in
+  check-grant-allowlist.toml, and any job or workflow named like a required check
+  outside its canonical place, as warnings until `enforce-check-grants` is on. Optionally runs a chosen subset of
   zizmor's audits, report-only unless enforced. Run it from the repository root after
   a checkout.
 
@@ -23,6 +26,14 @@ inputs:
       `tooling-ref` that is not a commit on WebbPulse/.github main, fails the job.
       "false", the default, reports them as warning annotations and passes. A SHA
       pin that is not a released commit on main fails either way.
+    required: false
+    default: "false"
+  enforce-check-grants:
+    description: >-
+      Whether a job holding `checks: write` or `statuses: write` without an entry in
+      the action's check-grant-allowlist.toml, or a job or workflow named
+      `all-checks-passed` or `e2e (staging)` outside its canonical place, fails the
+      job. "false", the default, reports them as warning annotations and passes.
     required: false
     default: "false"
   zizmor-audits:
@@ -100,6 +111,7 @@ runs:
         WORKFLOW_LINT_SCRIPT: ${{ github.action_path }}/workflow_lint.py
         WORKFLOW_LINT_SHARED_HISTORY: ${{ steps.shared-history.outputs.directory }}
         WORKFLOW_LINT_ENFORCE_SHARED_SHA: ${{ inputs.enforce-shared-sha }}
+        WORKFLOW_LINT_ENFORCE_CHECK_GRANTS: ${{ inputs.enforce-check-grants }}
       run: |
         set -euo pipefail
         history=()
@@ -110,6 +122,8 @@ runs:
           --repo-root "$GITHUB_WORKSPACE" \
           --trusted-owners "$WORKFLOW_LINT_TRUSTED_OWNERS" \
           --enforce-shared-sha "$WORKFLOW_LINT_ENFORCE_SHARED_SHA" \
+          --repository "$GITHUB_REPOSITORY" \
+          --enforce-check-grants "$WORKFLOW_LINT_ENFORCE_CHECK_GRANTS" \
           "${history[@]}"
 
     - name: Install zizmor
