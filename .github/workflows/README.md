@@ -5269,12 +5269,14 @@ Two runs a day do the work, a first pass and a second pass at least 90 minutes l
 `merge` runs before `plan`, so a release the first pass opens is merged by the second once
 its gates are green, and production gets it in the morning.
 
-GitHub starts scheduled runs hours late, by a delay that varies from day to day, so since
-PLAT-747 the schedule is spread over the night and a `gate` job picks the two runs that
-work. The schedule is `7,27,47 19-23 * * *` and `7,27,47 0-3 * * *` in
-`America/Los_Angeles`, through the schedule's `timezone` key: a run every 20 minutes from
-19:07 to 03:47 Pacific, off the hour, where GitHub drops fewer scheduled runs. The gate
-reads this workflow's scheduled runs with the default token and `actions: read`:
+GitHub starts scheduled runs late and drops many of them, so since 3.166.0 (PLAT-747) the
+schedule fires many times a morning and a `gate` job picks the two runs that work. It is
+`7,27,47 4-11 * * *` in `America/Los_Angeles`, through the schedule's `timezone` key: a
+run every 20 minutes from 04:07 to 11:47 Pacific, off the hour and the half hour, where
+GitHub drops fewer scheduled runs. Every slot is at or after 04:00, so a run that starts
+on time can take the first pass, and 19 of the 24 slots are 90 minutes or more after the
+first, so a second pass survives most of the slots being dropped. The gate reads this
+workflow's scheduled runs with the default token and `actions: read`:
 
 - The **first pass** is the earliest scheduled run created at or after 04:00 Pacific on
   the Pacific date the run was created.
@@ -5289,8 +5291,10 @@ Runs are ordered by creation time, then by run id, so every run of a day agrees 
 same two. Each gate writes one line to its step summary: its role, and how many minutes
 after 04:00 (first pass) or after the first pass plus 90 minutes (second pass) it started,
 so the run list measures GitHub's delay. When the gate cannot read the runs it warns and
-stops that run. It was `7 4 * * *` and `37 5 * * *` Pacific, which started 4.9 to 9.0
-hours late; before that, `23 10 * * *` and `23 16 * * *` UTC.
+stops that run. It was `7,27,47 19-23 * * *` and `7,27,47 0-3 * * *` Pacific, whose
+00:07 to 03:47 slots only qualified when GitHub started them past 04:00, and on 12-27
+GitHub created 2 of its 22 slots; before that `7 4 * * *` and `37 5 * * *` Pacific, which
+started 4.9 to 9.0 hours late, and `23 10 * * *` and `23 16 * * *` UTC.
 
 ### Jobs
 
