@@ -54,6 +54,7 @@ MAJOR_TAG = re.compile(r"v(\d+)")
 WATCHED_WORKFLOWS = (
     ".github/workflows/major-tag-monitor.yml",
     ".github/workflows/auto-release.yml",
+    ".github/workflows/promote-hub.yml",
     ".github/workflows/release.yml",
     ".github/workflows/code-scanning-baseline.yml",
 )

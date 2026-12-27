@@ -5227,9 +5227,9 @@ on `main`. It checks that `v3` points at the commit of the newest `release.yml` 
 to `main` whose `Move the major tag` step succeeded (SEC-77). A commit no release run tagged
 fails it, and so does an older release that `v3` was moved back to.
 
-It also fails when `major-tag-monitor.yml`, `auto-release.yml`, `release.yml` or
-`code-scanning-baseline.yml` is not `active` in the repository's workflow listing (SEC-80). A
-disabled monitor does not run, so it cannot report itself.
+It also fails when `major-tag-monitor.yml`, `auto-release.yml`, `promote-hub.yml`,
+`release.yml` or `code-scanning-baseline.yml` is not `active` in the repository's workflow
+listing (SEC-80). A disabled monitor does not run, so it cannot report itself.
 
 A failure opens one issue in this repository, or comments on it when it says something the
 issue does not. The `alert` job does that with `issues: write`, the only write scope here. The
@@ -5595,6 +5595,37 @@ one `POST git/refs` at `main`'s head. A tag is created only when:
 Flagvane's `release-tags` ruleset must let the Release App create `v*` tags, and the App
 must be installed on Flagvane. Until both are true the `tag` job fails at the mint or the
 create, and nothing is tagged.
+
+---
+
+## `promote-hub.yml`
+
+PLAT-747. Promotes one enrolled product as soon as its staging is green, with no agent
+and no clock. The release doorbell in WebbPulse-Artifacts dispatches it on `main` when a
+product's `all-checks-passed` or `e2e (staging)` check passes on `staging`; a person can
+dispatch it the same way. Its only input is `repository`, so a caller can ask for a look
+at a product but never choose a commit, a ref or a verdict.
+
+| Job | What it does |
+|---|---|
+| `validate` | Refuses a run off `main`, and any value that is not exactly an `owner/name` in [`repos.json`](../../tools/auto-release/repos.json) with `auto_merge: true`. |
+| `promote` | Runs [`auto_release.py`](../../tools/auto-release/auto_release.py) `--stage promote --mode live` with the Release App, scoped to that repository: merges the open release if every gate holds, then plans the next one. |
+| `release` | When a release is due, opens it through [`release-branch.yml`](#release-branchyml). |
+| `settle` | Waits for the new pull request's checks: two polls in a row, two minutes apart, with nothing still running. It gives up after 50 minutes with a warning. |
+| `finish` | Runs the `promote` job's steps again. It is handed nothing but the repository name, so it re-reads all state and keeps every gate. |
+
+The second pass exists because the checks on a release pull request run on its
+`release/*` branch, which the doorbell ignores, so nothing would ring when they finish.
+A release still held after it waits for the next doorbell or the `auto-release.yml`
+schedule.
+
+Runs queue per repository (`promote-<owner/name>`) and are never cancelled while running.
+GitHub keeps only the newest waiting run, which loses nothing because each run reads
+everything afresh.
+
+`settle` polls with this repository's own `GITHUB_TOKEN`, which reads other repositories
+only while they are public. Enrolling a private product needs a read-only token for that
+job first.
 
 ## Merging: auto-merge on green
 
