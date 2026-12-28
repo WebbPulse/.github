@@ -187,6 +187,18 @@ def test_an_artifact_a_later_job_needs_fails_closed(workflow: str, job: str, nam
     assert "scanned-upload-tooling" not in str(step.get("if", ""))
 
 
+@pytest.mark.parametrize("job", ["domain-tests", "shared-tests"])
+def test_the_junit_report_cannot_withhold_the_coverage_data(job: str) -> None:
+    """A test ID that quotes a fake credential withholds the report only, and warns."""
+    steps = job_steps("python-ci.yml", job)
+    coverage = inputs(named(steps, "Upload the coverage report"))
+    report = inputs(named(steps, "Upload the test report"))
+    assert "pytest-" not in str(coverage["path"])
+    assert report["path"] == "${{ inputs.working-directory }}/pytest-${{ matrix.label }}.xml"
+    assert not str(report["name"]).startswith("coverage-")
+    assert "enforce" not in report
+
+
 @pytest.mark.parametrize(
     ("workflow", "job", "names"),
     [

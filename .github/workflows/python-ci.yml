@@ -1052,8 +1052,22 @@ jobs:
           name: coverage-${{ matrix.label }}
           path: |
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.xml
-            ${{ inputs.working-directory }}/pytest-${{ matrix.label }}.xml
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.data
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload the test report
+        if: always() && steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          name: junit-${{ matrix.label }}
+          path: ${{ inputs.working-directory }}/pytest-${{ matrix.label }}.xml
           retention-days: 7
           if-no-files-found: ignore
 
@@ -1301,8 +1315,22 @@ jobs:
           name: coverage-${{ matrix.label }}
           path: |
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.xml
-            ${{ inputs.working-directory }}/pytest-${{ matrix.label }}.xml
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.data
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload the test report
+        if: always() && steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          name: junit-${{ matrix.label }}
+          path: ${{ inputs.working-directory }}/pytest-${{ matrix.label }}.xml
           retention-days: 7
           if-no-files-found: ignore
 

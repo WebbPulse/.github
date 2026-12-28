@@ -3826,7 +3826,9 @@ logs in `e2e-local.yml`, and the durations, coverage, shard plans, blob reports 
 reports in `python-ci.yml` and `typescript-ci.yml`. The uploads a later job depends on (the
 pytest shard durations, the coverage data, the Vitest shard plan, and the Vitest and Playwright
 shard reports) set `enforce: "true"`, so a withheld artifact fails the uploading job and the
-coverage gate or merged report never passes on missing data. The Playwright step in
+coverage gate or merged report never passes on missing data. In `python-ci.yml` the pytest
+JUnit report is its own `junit-<label>` artifact and only warns: no gate reads it, and a
+parametrized test ID often quotes a fake credential. The Playwright step in
 `typescript-ci.yml` runs without `GITHUB_EVENT_PATH`, so Playwright does not copy the pull
 request's diff into its reports, where a test's fake credential would withhold them. With
 `playwright-shards` above 1, a withheld report of any kind is an error naming the file and the
