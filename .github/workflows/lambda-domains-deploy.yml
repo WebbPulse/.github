@@ -255,6 +255,36 @@ on:
         type: number
         required: false
         default: 20
+      terraform-workspaces:
+        description: >-
+          Comma separated WebbPulse Terraform workspace names whose runs on this commit must
+          finish before anything is published, for example "Example-staging", so new code never
+          runs ahead of the permissions and resources it needs. A commit without a Terraform
+          change costs seconds. "none" declares that the environment has no workspace yet.
+          Empty, the default, does not wait.
+        type: string
+        required: false
+        default: ""
+      enforce-terraform-wait:
+        description: "true fails the deploy, with nothing published, when a run errored, is held or outlasts terraform-timeout-minutes. false, the default, logs a warning naming the workspace and its run, and deploys."
+        type: boolean
+        required: false
+        default: false
+      terraform-settle-seconds:
+        description: "Seconds that must pass after the newest apply finished before the deploy starts, for IAM to propagate."
+        type: number
+        required: false
+        default: 30
+      terraform-timeout-minutes:
+        description: "Minutes the Terraform wait may take, at most 60. It runs in its own job, outside the deploy job's timeout."
+        type: number
+        required: false
+        default: 20
+      propagation-probe-attempts:
+        description: "Tries of each function's /health probe, five seconds apart, when an apply ran on this commit, so IAM has time to propagate. Every other commit is probed once."
+        type: number
+        required: false
+        default: 60
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose actions/affected-domains and actions/base-image-cache, and whose container-image.yml this workflow checks out and runs. Empty,
@@ -773,10 +803,57 @@ jobs:
     secrets:
       role-to-assume: ${{ needs.resolve-env.outputs.role-arn }}
 
+  terraform-wait:
+    name: Wait for the Terraform apply
+    needs: resolve-env
+    if: needs.resolve-env.outputs.any == 'true' && inputs.terraform-workspaces != ''
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 75
+    continue-on-error: ${{ !inputs.enforce-terraform-wait }}
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.wait.outputs.result }}
+      probe: ${{ steps.wait.outputs.probe }}
+    steps:
+      - name: Resolve the Terraform wait ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Terraform wait
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .terraform-wait-tooling
+          sparse-checkout: actions/terraform-wait
+          persist-credentials: false
+
+      - name: Wait for the Terraform runs on this commit
+        id: wait
+        uses: ./.terraform-wait-tooling/actions/terraform-wait
+        with:
+          terraform-workspaces: ${{ inputs.terraform-workspaces }}
+          enforce: ${{ inputs.enforce-terraform-wait }}
+          settle-seconds: ${{ inputs.terraform-settle-seconds }}
+          timeout-minutes: ${{ inputs.terraform-timeout-minutes }}
+
   deploy-images:
     name: Deploy and smoke test the domain images
-    needs: [resolve-env, build-images]
-    if: "!cancelled() && needs.resolve-env.outputs.any == 'true' && needs.build-images.result != 'skipped'"
+    needs: [resolve-env, build-images, terraform-wait]
+    if: >-
+      !cancelled()
+      && needs.resolve-env.outputs.any == 'true'
+      && needs.build-images.result != 'skipped'
+      && (!inputs.enforce-terraform-wait || contains(fromJSON('["success", "skipped"]'), needs.terraform-wait.result))
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
     environment: ${{ needs.resolve-env.outputs.name }}
@@ -792,6 +869,17 @@ jobs:
       missing-function-image-map: ${{ steps.filter.outputs.missing-function-image-map }}
       update-outcome: ${{ steps.update.outcome }}
     steps:
+      - name: Report the Terraform wait
+        env:
+          WORKSPACES: ${{ inputs.terraform-workspaces }}
+          RESULT: ${{ needs.terraform-wait.outputs.result }}
+        run: |
+          if [ -z "$WORKSPACES" ]; then
+            echo "terraform-workspaces is empty, so this deploy did not wait for a Terraform apply."
+          else
+            echo "Terraform wait on ${WORKSPACES}: ${RESULT:-no result}."
+          fi
+
       # A matrix of reusable workflow calls collapses to one `needs` entry whose outputs hold
       # whichever leg finished last, and a job with `uses:` cannot carry `steps:` to capture
       # them. Each leg therefore uploads a one file manifest and this job collects them all.
@@ -1099,6 +1187,7 @@ jobs:
         if: steps.update.outcome == 'success' && inputs.run-smoke
         env:
           FUNCTION_IMAGE_MAP: ${{ steps.filter.outputs.function-image-map }}
+          PROBE_ATTEMPTS: ${{ needs.terraform-wait.outputs.probe == 'true' && inputs.propagation-probe-attempts || 1 }}
           SMOKE_EXCLUDE_SUFFIX: ${{ inputs.smoke-exclude-suffix }}
           SMOKE_USER_AGENT: ${{ inputs.smoke-user-agent != '' && inputs.smoke-user-agent || format('{0}-deploy-smoke', github.event.repository.name) }}
         run: |
@@ -1154,15 +1243,17 @@ jobs:
             [ -n "$FUNCTION" ] || continue
             echo "::group::${FUNCTION} GET /health"
 
-            META=$(aws lambda invoke \
-              --function-name "$FUNCTION" \
-              --cli-binary-format raw-in-base64-out \
-              --payload file://event.json \
-              --cli-read-timeout 60 \
-              response.json)
-            echo "$META"
+            for ATTEMPT in $(seq 1 "$PROBE_ATTEMPTS"); do
+              rm -f response.json
+              META=$(aws lambda invoke \
+                --function-name "$FUNCTION" \
+                --cli-binary-format raw-in-base64-out \
+                --payload file://event.json \
+                --cli-read-timeout 60 \
+                response.json) || META="The invoke of ${FUNCTION} failed."
+              echo "$META"
 
-            STATUS=$(python3 -c '
+              STATUS=$(python3 -c '
           import json, sys
 
           try:
@@ -1172,6 +1263,12 @@ jobs:
               sys.exit(0)
           print(payload.get("statusCode", "missing") if isinstance(payload, dict) else "not-an-object")
           ')
+              if [ "$STATUS" = "200" ] || [ "$ATTEMPT" -ge "$PROBE_ATTEMPTS" ]; then
+                break
+              fi
+              echo "${FUNCTION} answered GET /health with ${STATUS} on attempt ${ATTEMPT} of ${PROBE_ATTEMPTS}; the apply on this commit may still be propagating."
+              sleep 5
+            done
 
             if [ "$STATUS" = "200" ]; then
               echo "${FUNCTION} answered GET /health with 200."

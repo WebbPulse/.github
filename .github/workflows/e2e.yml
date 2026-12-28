@@ -1256,162 +1256,40 @@ jobs:
             core.setOutput("may-yield", String(mayYield));
             core.notice(reason);
 
+      - name: Resolve the Terraform wait ref
+        id: terraform-wait-ref
+        if: inputs.terraform-workspaces != ''
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Terraform wait
+        if: inputs.terraform-workspaces != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.terraform-wait-ref.outputs.ref }}
+          path: .terraform-wait-tooling
+          sparse-checkout: actions/terraform-wait
+          persist-credentials: false
+
       - name: Wait for the Terraform runs on the deployed commit
         id: terraform
         if: inputs.terraform-workspaces != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          WORKSPACES: ${{ inputs.terraform-workspaces }}
-          SETTLE_SECONDS: ${{ inputs.terraform-settle-seconds }}
-          TIMEOUT_MINUTES: ${{ inputs.terraform-timeout-minutes }}
-          PLANE_CHECK: webbpulse-terraform
-          POLL_SECONDS: "20"
-          PROBE_COMMITS: "10"
-          UNWIRED_GRACE_SECONDS: "30"
-        run: |
-          set -euo pipefail
-
-          for VALUE in "$SETTLE_SECONDS" "$TIMEOUT_MINUTES"; do
-            if ! [[ "$VALUE" =~ ^[0-9]+$ ]]; then
-              echo "::error::terraform-settle-seconds and terraform-timeout-minutes must be whole numbers, got '${VALUE}'."
-              exit 1
-            fi
-          done
-
-          mapfile -t NAMES < <(echo "$WORKSPACES" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' || true)
-          if [ "${#NAMES[@]}" -eq 0 ]; then
-            echo "terraform-workspaces names no workspace, so there is nothing to wait for."
-            exit 0
-          fi
-          if [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = "none" ]; then
-            echo "::notice::terraform-workspaces is none: the caller declares that ${REPOSITORY} has no control-plane workspace for this environment yet, so the suite starts without waiting on the plane."
-            exit 0
-          fi
-
-          newest_check() {
-            local ENCODED
-            ENCODED=$(jq -rn --arg value "$1" '$value | @uri')
-            gh api "repos/${REPOSITORY}/commits/${TARGET_SHA}/check-runs?check_name=${ENCODED}&filter=all&per_page=100" \
-              --jq "[.check_runs[] | select(.app.slug == \"${PLANE_CHECK}\")] | sort_by(.started_at, .id) | last // empty | {status, conclusion, completed_at, title: (.output.title // \"\")}"
-          }
-
-          plane_history() {
-            local PARENTS PARENT FOUND
-            if ! PARENTS=$(gh api "repos/${REPOSITORY}/commits?sha=${TARGET_SHA}&per_page=$(( PROBE_COMMITS + 1 ))" --jq '.[1:][].sha'); then
-              echo unknown
-              return
-            fi
-            if [ -z "$PARENTS" ]; then
-              echo unknown
-              return
-            fi
-            for PARENT in $PARENTS; do
-              if ! FOUND=$(gh api "repos/${REPOSITORY}/commits/${PARENT}/check-runs?check_name=${PLANE_CHECK}&filter=all&per_page=100" \
-                --jq "[.check_runs[] | select(.app.slug == \"${PLANE_CHECK}\")] | length"); then
-                echo unknown
-                return
-              fi
-              if [ "$FOUND" != "0" ]; then
-                echo seen
-                return
-              fi
-            done
-            echo unseen
-          }
-
-          echo "Waiting for runs on ${NAMES[*]} at ${TARGET_SHA}, for up to ${TIMEOUT_MINUTES} minutes."
-          STARTED=$(date +%s)
-          DEADLINE=$(( STARTED + TIMEOUT_MINUTES * 60 ))
-          LAST_WAITING=""
-          PLANE_HISTORY=""
-
-          while :; do
-            WAITING=""
-            LATEST_DONE=0
-            REPORT=()
-            FAILED=()
-
-            if ! AGGREGATE=$(newest_check "$PLANE_CHECK"); then
-              WAITING="the GitHub API, which refused the ${PLANE_CHECK} check run read"
-            elif [ -z "$AGGREGATE" ]; then
-              if [ -z "$PLANE_HISTORY" ]; then
-                PLANE_HISTORY=$(plane_history)
-              fi
-              if [ "$PLANE_HISTORY" = "unseen" ] && [ $(( $(date +%s) - STARTED )) -ge "$UNWIRED_GRACE_SECONDS" ]; then
-                echo "::error::No control-plane workspace is wired for ${REPOSITORY} (${NAMES[*]}): the plane has not reported on ${TARGET_SHA} or on any of the ${PROBE_COMMITS} commits before it. WebbPulse-Platform declares the workspaces; wire one there, or pass terraform-workspaces: none until it exists. The suite did not start."
-                exit 1
-              fi
-              WAITING="the plane to report on this commit: there is no ${PLANE_CHECK} check run on it yet"
-            else
-              for NAME in "${NAMES[@]}"; do
-                if ! STATE=$(newest_check "${PLANE_CHECK}/${NAME}"); then
-                  WAITING="the GitHub API, which refused the ${PLANE_CHECK}/${NAME} check run read"
-                  break
-                fi
-                if [ -z "$STATE" ]; then
-                  REPORT+=("${NAME}: no run on this commit.")
-                  continue
-                fi
-                STATUS=$(jq -r '.status' <<<"$STATE")
-                CONCLUSION=$(jq -r '.conclusion // ""' <<<"$STATE")
-                TITLE=$(jq -r '.title' <<<"$STATE")
-                if [ "$STATUS" != "completed" ]; then
-                  WAITING="${NAME}, whose run is ${STATUS} (${TITLE})"
-                  break
-                fi
-                if [ "$CONCLUSION" = "action_required" ]; then
-                  echo "::error::The run on ${NAME} at ${TARGET_SHA} is held for confirmation (${TITLE}). Every WebbPulse Terraform workspace auto-applies and the plan on the pull request is the only gate, so a held run means ${NAME} is not set to auto-apply. Set auto-apply on it in WebbPulse-Platform, discard the held run, then re-run this job. The suite did not start."
-                  exit 1
-                fi
-                DONE=$(date -d "$(jq -r '.completed_at' <<<"$STATE")" +%s)
-                if [ "$DONE" -gt "$LATEST_DONE" ]; then
-                  LATEST_DONE=$DONE
-                fi
-                REPORT+=("${NAME}: ${CONCLUSION} (${TITLE}).")
-                if [ "$CONCLUSION" != "success" ] && [ "$CONCLUSION" != "neutral" ]; then
-                  FAILED+=("${NAME} ended ${CONCLUSION} (${TITLE})")
-                fi
-              done
-            fi
-
-            if [ -z "$WAITING" ]; then
-              break
-            fi
-
-            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
-              echo "::error::Waited ${TIMEOUT_MINUTES} minutes for the Terraform runs of ${NAMES[*]} on ${TARGET_SHA} and was still waiting on ${WAITING}. The suite did not start. Finish or discard that run, then re-run this job."
-              exit 1
-            fi
-
-            if [ "$WAITING" != "$LAST_WAITING" ]; then
-              echo "Waiting on ${WAITING}."
-              LAST_WAITING="$WAITING"
-            fi
-            sleep "$POLL_SECONDS"
-          done
-
-          printf '%s\n' "${REPORT[@]}"
-
-          if [ "${#FAILED[@]}" -gt 0 ]; then
-            for ENTRY in "${FAILED[@]}"; do
-              echo "::error::The run on ${ENTRY} at ${TARGET_SHA}, so the environment does not hold this commit. The suite did not start."
-            done
-            exit 1
-          fi
-
-          if [ "$LATEST_DONE" -eq 0 ]; then
-            echo "No named workspace ran on this commit, so no settle window applies."
-            exit 0
-          fi
-
-          REMAINING=$(( SETTLE_SECONDS - ($(date +%s) - LATEST_DONE) ))
-          if [ "$REMAINING" -gt 0 ]; then
-            echo "The newest run finished $(( SETTLE_SECONDS - REMAINING )) seconds ago; settling for ${REMAINING} more seconds."
-            sleep "$REMAINING"
-          else
-            echo "The newest run finished over ${SETTLE_SECONDS} seconds ago, so the settle window has already passed."
-          fi
+        uses: ./.terraform-wait-tooling/actions/terraform-wait
+        with:
+          terraform-workspaces: ${{ inputs.terraform-workspaces }}
+          sha: ${{ env.TARGET_SHA }}
+          waiter: suite
+          enforce: "true"
+          settle-seconds: ${{ inputs.terraform-settle-seconds }}
+          timeout-minutes: ${{ inputs.terraform-timeout-minutes }}
 
       - name: Yield to a deploy that started on this commit
         id: deploy-recheck

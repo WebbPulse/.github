@@ -16,6 +16,9 @@ from typing import Literal
 
 NOT_FOUND_MARKER = "(ResourceNotFoundException)"
 ACCESS_DENIED_MARKER = "(AccessDeniedException)"
+CONFLICT_MARKER = "(ResourceConflictException)"
+PUBLISH_ATTEMPTS = 6
+PUBLISH_RETRY_SECONDS = 5.0
 
 Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
 Sleeper = Callable[[float], None]
@@ -42,6 +45,10 @@ class SmokeError(Exception):
 
 class PreflightError(Exception):
     """The newly published version could not be checked, or did not answer /health with 200, so no alias moves."""
+
+
+class PublishError(Exception):
+    """A function did not settle, or its new version could not be published."""
 
 
 class RollbackError(Exception):
@@ -998,6 +1005,96 @@ def preflight(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> str
     )
 
 
+def propagation_probe(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> int:
+    """Give an apply on the same commit time to reach the published version, before any alias moves.
+
+    A policy attachment takes a while to reach a running function, so the version this run
+    published is invoked until it answers 200. Only an enforced probe stops the deploy.
+
+    Args:
+        args: Parsed propagation-probe arguments.
+        runner: Runs the AWS CLI command.
+        sleeper: Waits between attempts.
+
+    Returns:
+        The process exit code.
+    """
+    try:
+        line = preflight(args, runner, sleeper)
+    except PreflightError as error:
+        level = "error" if args.enforce else "warning"
+        message = f"{error} The Terraform apply on this commit may not have propagated yet."
+        print(f"::{level}::{message}", file=sys.stderr)
+        return 1 if args.enforce else 0
+    print(f"Propagation probe: {line}.")
+    return 0
+
+
+def settle_function(function: str, region: str, runner: Runner) -> None:
+    """Wait until no update of the function is in progress.
+
+    Args:
+        function: The function name.
+        region: The AWS region.
+        runner: Runs the AWS CLI command.
+
+    Raises:
+        PublishError: The function did not settle.
+    """
+    waiter = ["aws", "lambda", "wait", "function-updated-v2", "--region", region, "--function-name", function]
+    result = runner(waiter)
+    if result.returncode != 0:
+        raise PublishError(f"{function} did not settle: {' '.join(result.stderr.split())}")
+
+
+def publish(args: argparse.Namespace, runner: Runner, sleeper: Sleeper) -> str:
+    """Publish a version of one function, waiting out updates another writer has in flight.
+
+    A Terraform apply on the same commit can start an update between the wait and the publish.
+    Lambda refuses the publish with ResourceConflictException and changes nothing, so only that
+    refusal is retried, after the function has settled again.
+
+    Args:
+        args: Parsed publish arguments. A code_sha256 publishes $LATEST as it is, and the S3
+            object is published otherwise.
+        runner: Runs the AWS CLI command.
+        sleeper: Waits between attempts.
+
+    Returns:
+        The published version.
+
+    Raises:
+        PublishError: The function did not settle, or the publish was refused for another reason
+            or on every attempt.
+    """
+    target = ["--region", args.region, "--function-name", args.function]
+    if args.code_sha256:
+        command = ["aws", "lambda", "publish-version", *target, "--code-sha256", args.code_sha256]
+    else:
+        command = ["aws", "lambda", "update-function-code", *target]
+        command += ["--s3-bucket", args.s3_bucket, "--s3-key", args.s3_key]
+        if args.s3_object_version:
+            command += ["--s3-object-version", args.s3_object_version]
+        command.append("--publish")
+    command += ["--query", "Version", "--output", "text"]
+    for attempt in range(1, PUBLISH_ATTEMPTS + 1):
+        settle_function(args.function, args.region, runner)
+        result = runner(command)
+        if result.returncode == 0:
+            return result.stdout.strip()
+        reason = " ".join(result.stderr.split())
+        if CONFLICT_MARKER not in reason:
+            raise PublishError(reason)
+        if attempt < PUBLISH_ATTEMPTS:
+            print(
+                f"Another update of {args.function} is in progress, on attempt {attempt} of {PUBLISH_ATTEMPTS}."
+                " Waiting and retrying.",
+                file=sys.stderr,
+            )
+            sleeper(attempt * PUBLISH_RETRY_SECONDS)
+    raise PublishError(f"{args.function} still had another update in progress after {PUBLISH_ATTEMPTS} attempts.")
+
+
 def load_moves(path: Path) -> list[AliasMove]:
     """Read the aliases a run moved, one JSON object per line.
 
@@ -1235,7 +1332,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         argv: Arguments after the program name.
 
     Returns:
-        The parsed namespace, with command set to presence, publish-plan, verify, smoke, preflight or rollback.
+        The parsed namespace, with command set to the subcommand that was given.
     """
     parser = argparse.ArgumentParser(description="Plan and verify a lambda-api deploy.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1270,15 +1367,26 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     smoke_parser.add_argument("--result-out", default="")
 
     preflight_parser = commands.add_parser("preflight")
-    preflight_parser.add_argument("--targets", required=True)
-    preflight_parser.add_argument("--requested", required=True)
-    preflight_parser.add_argument("--published", required=True)
-    preflight_parser.add_argument("--decisions", required=True)
-    preflight_parser.add_argument("--function", required=True)
-    preflight_parser.add_argument("--path", default="/health")
-    preflight_parser.add_argument("--region", required=True)
-    preflight_parser.add_argument("--attempts", type=int, default=6)
+    probe_parser = commands.add_parser("propagation-probe")
+    for version_parser in (preflight_parser, probe_parser):
+        version_parser.add_argument("--targets", required=True)
+        version_parser.add_argument("--requested", required=True)
+        version_parser.add_argument("--published", required=True)
+        version_parser.add_argument("--decisions", required=True)
+        version_parser.add_argument("--function", required=True)
+        version_parser.add_argument("--path", default="/health")
+        version_parser.add_argument("--region", required=True)
+        version_parser.add_argument("--attempts", type=int, default=6)
     preflight_parser.add_argument("--result-out", default="")
+    probe_parser.add_argument("--enforce", action="store_true")
+
+    publish_parser = commands.add_parser("publish")
+    publish_parser.add_argument("--function", required=True)
+    publish_parser.add_argument("--region", required=True)
+    publish_parser.add_argument("--code-sha256", default="")
+    publish_parser.add_argument("--s3-bucket", default="")
+    publish_parser.add_argument("--s3-key", default="")
+    publish_parser.add_argument("--s3-object-version", default="")
 
     rollback_parser = commands.add_parser("rollback")
     rollback_parser.add_argument("--moved", required=True)
@@ -1292,7 +1400,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str], runner: Runner = aws_runner, sleeper: Sleeper = time.sleep) -> int:
-    """Run the presence, publish-plan, verify, smoke, preflight or rollback command.
+    """Run one subcommand.
 
     Args:
         argv: Arguments after the program name.
@@ -1303,6 +1411,15 @@ def main(argv: list[str], runner: Runner = aws_runner, sleeper: Sleeper = time.s
         The process exit code.
     """
     args = parse_args(argv)
+    if args.command == "publish":
+        try:
+            print(publish(args, runner, sleeper))
+        except PublishError as error:
+            print(f"::error::{error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "propagation-probe":
+        return propagation_probe(args, runner, sleeper)
     if args.command == "preflight":
         code = 0
         try:

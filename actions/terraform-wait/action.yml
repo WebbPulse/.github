@@ -1,0 +1,92 @@
+name: Terraform wait
+description: >-
+  Waits for the WebbPulse Terraform runs on one commit, by reading the
+  `webbpulse-terraform/<workspace>` check runs the control plane's GitHub App publishes on
+  it, so whatever follows sees the applied infrastructure. It uses only the job's
+  `github.token` and no control plane credential. In a public repository the job needs
+  `contents: read`; in a private one it also needs `checks: read`. Run it in its own job
+  just before the job that deploys, so its time is outside that job's timeout.
+
+inputs:
+  terraform-workspaces:
+    description: >-
+      Comma separated workspace names. Empty skips the wait with a log line, and `none`
+      skips it with a notice that the repository has no workspace yet.
+    required: false
+    default: ""
+  sha:
+    description: "The commit whose runs are waited on."
+    required: false
+    default: ${{ github.sha }}
+  waiter:
+    description: >-
+      `deploy` or `suite`: what the wait holds back. A deploy treats a commit the plane has
+      not reported on within report-grace-seconds as having no Terraform change. A suite
+      keeps waiting for the report, and fails when the plane never reported on the
+      repository at all.
+    required: false
+    default: "deploy"
+  enforce:
+    description: >-
+      `true` fails the step when a run errored, is held, or outlasts the timeout. `false`
+      logs a warning naming the workspace and its run, and the step passes.
+    required: false
+    default: "false"
+  settle-seconds:
+    description: "Seconds that must pass after the newest apply finished, for IAM to propagate."
+    required: false
+    default: "30"
+  timeout-minutes:
+    description: "Minutes the wait may take."
+    required: false
+    default: "20"
+  poll-seconds:
+    description: "Seconds between check run reads."
+    required: false
+    default: "20"
+  report-grace-seconds:
+    description: "Seconds the plane has to report on the commit before it is judged absent."
+    required: false
+    default: "30"
+
+outputs:
+  result:
+    description: >-
+      `skipped`, `unchanged` (nothing was applied on the commit), `applied`, `failed`,
+      `held`, `timeout` or `unreadable`.
+    value: ${{ steps.wait.outputs.result }}
+  probe:
+    description: >-
+      `true` when an apply changed the environment or may have, so the caller should allow
+      for IAM propagation.
+    value: ${{ steps.wait.outputs.probe }}
+
+runs:
+  using: composite
+  steps:
+    - name: Wait for the runs
+      id: wait
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACTION_PATH: ${{ github.action_path }}
+        WORKSPACES: ${{ inputs.terraform-workspaces }}
+        TARGET_SHA: ${{ inputs.sha }}
+        WAITER: ${{ inputs.waiter }}
+        ENFORCE: ${{ inputs.enforce }}
+        SETTLE_SECONDS: ${{ inputs.settle-seconds }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        POLL_SECONDS: ${{ inputs.poll-seconds }}
+        GRACE_SECONDS: ${{ inputs.report-grace-seconds }}
+      run: |
+        set -euo pipefail
+        python3 "$ACTION_PATH/terraform_wait.py" \
+          --repository "$GITHUB_REPOSITORY" \
+          --sha "$TARGET_SHA" \
+          --workspaces "$WORKSPACES" \
+          --waiter "$WAITER" \
+          --enforce "$ENFORCE" \
+          --settle-seconds "$SETTLE_SECONDS" \
+          --timeout-minutes "$TIMEOUT_MINUTES" \
+          --poll-seconds "$POLL_SECONDS" \
+          --grace-seconds "$GRACE_SECONDS"

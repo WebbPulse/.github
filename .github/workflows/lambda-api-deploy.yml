@@ -126,9 +126,44 @@ on:
         type: string
         required: false
         default: "ubuntu-24.04"
+      terraform-workspaces:
+        description: >-
+          Comma separated WebbPulse Terraform workspace names whose runs on this commit must
+          finish before anything is published, for example "Example-staging", so new code never
+          runs ahead of the permissions and resources it needs. A commit without a Terraform
+          change costs seconds. "none" declares that the environment has no workspace yet.
+          Empty, the default, does not wait.
+        type: string
+        required: false
+        default: ""
+      enforce-terraform-wait:
+        description: "true fails the deploy, with nothing published, when a run errored, is held or outlasts terraform-timeout-minutes. false, the default, logs a warning naming the workspace and its run, and deploys."
+        type: boolean
+        required: false
+        default: false
+      terraform-settle-seconds:
+        description: "Seconds that must pass after the newest apply finished before the deploy starts, for IAM to propagate."
+        type: number
+        required: false
+        default: 30
+      terraform-timeout-minutes:
+        description: "Minutes the Terraform wait may take, at most 60. It runs in its own job, outside the deploy job's timeout."
+        type: number
+        required: false
+        default: 20
+      propagation-probe-path:
+        description: "GET path of the new version invoked, before any alias moves, until it answers 200 after an apply ran on this commit. Point it at a route that reads what the apply granted. Empty uses smoke-invoke-path. Needs smoke-invoke-function."
+        type: string
+        required: false
+        default: ""
+      propagation-probe-attempts:
+        description: "Tries of propagation-probe-path, five seconds apart. The time counts towards timeout-minutes."
+        type: number
+        required: false
+        default: 60
       tooling-ref:
         description: >-
-          Ref of WebbPulse/.github whose tools/lambda-api-deploy this workflow checks out and runs. Empty,
+          Ref of WebbPulse/.github whose tools/lambda-api-deploy and actions/terraform-wait this workflow checks out and runs. Empty,
           the default, uses the commit this workflow was called at (job.workflow_sha), so a
           caller that pins uses: by SHA runs the script from that same SHA. Set it only to
           override that commit. On WebbPulse/.github itself the commit under test is used
@@ -157,8 +192,52 @@ permissions:
   contents: read
 
 jobs:
+  terraform-wait:
+    name: Wait for the Terraform apply
+    if: inputs.terraform-workspaces != ''
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 75
+    continue-on-error: ${{ !inputs.enforce-terraform-wait }}
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.wait.outputs.result }}
+      probe: ${{ steps.wait.outputs.probe }}
+    steps:
+      - name: Resolve the Terraform wait ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Terraform wait
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .terraform-wait-tooling
+          sparse-checkout: actions/terraform-wait
+          persist-credentials: false
+
+      - name: Wait for the Terraform runs on this commit
+        id: wait
+        uses: ./.terraform-wait-tooling/actions/terraform-wait
+        with:
+          terraform-workspaces: ${{ inputs.terraform-workspaces }}
+          enforce: ${{ inputs.enforce-terraform-wait }}
+          settle-seconds: ${{ inputs.terraform-settle-seconds }}
+          timeout-minutes: ${{ inputs.terraform-timeout-minutes }}
+
   deploy:
     name: Deploy to ${{ inputs.environment }}
+    needs: terraform-wait
+    if: ${{ !cancelled() && (!inputs.enforce-terraform-wait || contains(fromJSON('["success", "skipped"]'), needs.terraform-wait.result)) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     environment: ${{ inputs.environment }}
@@ -177,6 +256,17 @@ jobs:
     env:
       AWS_REGION_INPUT: ${{ inputs.aws-region }}
     steps:
+      - name: Report the Terraform wait
+        env:
+          WORKSPACES: ${{ inputs.terraform-workspaces }}
+          RESULT: ${{ needs.terraform-wait.outputs.result }}
+        run: |
+          if [ -z "$WORKSPACES" ]; then
+            echo "terraform-workspaces is empty, so this deploy did not wait for a Terraform apply."
+          else
+            echo "Terraform wait on ${WORKSPACES}: ${RESULT:-no result}."
+          fi
+
       - name: Resolve and validate the inputs
         id: values
         env:
@@ -447,11 +537,6 @@ jobs:
           set -euo pipefail
           STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
           echo '{}' > "$STATE_DIR/published.json"
-          OBJECT_VERSION_ARGS=()
-          if [ -n "$OBJECT_VERSION" ]; then
-            OBJECT_VERSION_ARGS=(--s3-object-version "$OBJECT_VERSION")
-          fi
-
           while read -r FUNCTION; do
             ACTION=$(jq -r --arg function "$FUNCTION" '.[$function].action' "$STATE_DIR/decisions.json")
             if [ "$ACTION" = "none" ]; then
@@ -465,29 +550,18 @@ jobs:
               continue
             fi
 
-            aws lambda wait function-updated-v2 --region "$AWS_REGION_INPUT" --function-name "$FUNCTION"
-
             if [ "$ACTION" = "config" ]; then
-              LATEST_SHA=$(jq -r --arg function "$FUNCTION" '.[$function].code_sha256' "$STATE_DIR/decisions.json")
-              if ! VERSION=$(aws lambda publish-version \
-                  --region "$AWS_REGION_INPUT" \
-                  --function-name "$FUNCTION" \
-                  --code-sha256 "$LATEST_SHA" \
-                  --query Version \
-                  --output text); then
-                echo "::error::PublishVersion failed on ${FUNCTION}. No alias has moved."
-                exit 1
-              fi
-            elif ! VERSION=$(aws lambda update-function-code \
+              OPERATION=PublishVersion
+              SOURCE_ARGS=(--code-sha256 "$(jq -r --arg function "$FUNCTION" '.[$function].code_sha256' "$STATE_DIR/decisions.json")")
+            else
+              OPERATION=UpdateFunctionCode
+              SOURCE_ARGS=(--s3-bucket "$BUCKET" --s3-key "$KEY" --s3-object-version "$OBJECT_VERSION")
+            fi
+            if ! VERSION=$(python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py publish \
+                --function "$FUNCTION" \
                 --region "$AWS_REGION_INPUT" \
-                --function-name "$FUNCTION" \
-                --s3-bucket "$BUCKET" \
-                --s3-key "$KEY" \
-                "${OBJECT_VERSION_ARGS[@]}" \
-                --publish \
-                --query Version \
-                --output text); then
-              echo "::error::UpdateFunctionCode failed on ${FUNCTION}. No alias has moved."
+                "${SOURCE_ARGS[@]}"); then
+              echo "::error::${OPERATION} failed on ${FUNCTION}. No alias has moved."
               exit 1
             fi
             if ! [[ "$VERSION" =~ ^[0-9]+$ ]]; then
@@ -520,6 +594,31 @@ jobs:
             echo "::notice::source-code-hash was not given, so the published code was not checked against it."
           fi
           echo "published-versions=$(jq -c 'map_values(.version)' "$STATE_DIR/published.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the apply to reach the new version
+        if: needs.terraform-wait.outputs.probe == 'true' && inputs.smoke-invoke-function != '' && steps.presence.outputs.any-present == 'true'
+        env:
+          SMOKE_INVOKE_FUNCTION: ${{ inputs.smoke-invoke-function }}
+          PROBE_PATH: ${{ inputs.propagation-probe-path || inputs.smoke-invoke-path }}
+          PROBE_ATTEMPTS: ${{ inputs.propagation-probe-attempts }}
+          ENFORCE: ${{ inputs.enforce-terraform-wait }}
+        run: |
+          set -euo pipefail
+          STATE_DIR="$RUNNER_TEMP/lambda-api-deploy"
+          ENFORCE_ARGS=()
+          if [ "$ENFORCE" = "true" ]; then
+            ENFORCE_ARGS=(--enforce)
+          fi
+          python3 .lambda-api-deploy-tooling/tools/lambda-api-deploy/deploy_targets.py propagation-probe \
+            --targets "$STATE_DIR/targets.json" \
+            --requested "$STATE_DIR/requested.json" \
+            --published "$STATE_DIR/published.json" \
+            --decisions "$STATE_DIR/decisions.json" \
+            --function "$SMOKE_INVOKE_FUNCTION" \
+            --path "$PROBE_PATH" \
+            --region "$AWS_REGION_INPUT" \
+            --attempts "$PROBE_ATTEMPTS" \
+            "${ENFORCE_ARGS[@]}"
 
       - name: Check the new version before any alias moves
         if: inputs.smoke-invoke-function != '' && steps.presence.outputs.any-present == 'true'

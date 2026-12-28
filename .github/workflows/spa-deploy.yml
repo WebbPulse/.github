@@ -251,6 +251,31 @@ on:
         type: number
         required: false
         default: 60
+      terraform-workspaces:
+        description: >-
+          Comma separated WebbPulse Terraform workspace names whose runs on this commit must
+          finish before anything is published, for example "Example-staging", so new code never
+          runs ahead of the permissions and resources it needs. A commit without a Terraform
+          change costs seconds. "none" declares that the environment has no workspace yet.
+          Empty, the default, does not wait.
+        type: string
+        required: false
+        default: ""
+      enforce-terraform-wait:
+        description: "true fails the deploy, with nothing published, when a run errored, is held or outlasts terraform-timeout-minutes. false, the default, logs a warning naming the workspace and its run, and deploys."
+        type: boolean
+        required: false
+        default: false
+      terraform-settle-seconds:
+        description: "Seconds that must pass after the newest apply finished before the deploy starts, for IAM to propagate."
+        type: number
+        required: false
+        default: 30
+      terraform-timeout-minutes:
+        description: "Minutes the Terraform wait may take, at most 60. It runs in its own job, outside the deploy job's timeout."
+        type: number
+        required: false
+        default: 20
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/spa-deploy the backend wait checks out and
@@ -322,10 +347,52 @@ jobs:
             --poll-seconds "$POLL_SECONDS" \
             --grace-seconds "$GRACE_SECONDS"
 
+  terraform-wait:
+    name: Wait for the Terraform apply
+    if: inputs.terraform-workspaces != ''
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 75
+    continue-on-error: ${{ !inputs.enforce-terraform-wait }}
+    permissions:
+      contents: read
+    outputs:
+      result: ${{ steps.wait.outputs.result }}
+      probe: ${{ steps.wait.outputs.probe }}
+    steps:
+      - name: Resolve the Terraform wait ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the Terraform wait
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .terraform-wait-tooling
+          sparse-checkout: actions/terraform-wait
+          persist-credentials: false
+
+      - name: Wait for the Terraform runs on this commit
+        id: wait
+        uses: ./.terraform-wait-tooling/actions/terraform-wait
+        with:
+          terraform-workspaces: ${{ inputs.terraform-workspaces }}
+          enforce: ${{ inputs.enforce-terraform-wait }}
+          settle-seconds: ${{ inputs.terraform-settle-seconds }}
+          timeout-minutes: ${{ inputs.terraform-timeout-minutes }}
+
   deploy:
     name: Build and deploy the SPA
-    needs: wait-backend
-    if: ${{ !cancelled() && (needs.wait-backend.result == 'success' || needs.wait-backend.result == 'skipped') }}
+    needs: [wait-backend, terraform-wait]
+    if: ${{ !cancelled() && (needs.wait-backend.result == 'success' || needs.wait-backend.result == 'skipped') && (!inputs.enforce-terraform-wait || contains(fromJSON('["success", "skipped"]'), needs.terraform-wait.result)) }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 30
     environment: ${{ inputs.environment != '' && inputs.environment || inputs.s3-bucket == '' && (github.ref_name == inputs.production-branch && inputs.production-environment || inputs.staging-environment) || '' }}
@@ -333,6 +400,17 @@ jobs:
       id-token: write
       contents: read
     steps:
+      - name: Report the Terraform wait
+        env:
+          WORKSPACES: ${{ inputs.terraform-workspaces }}
+          RESULT: ${{ needs.terraform-wait.outputs.result }}
+        run: |
+          if [ -z "$WORKSPACES" ]; then
+            echo "terraform-workspaces is empty, so this deploy did not wait for a Terraform apply."
+          else
+            echo "Terraform wait on ${WORKSPACES}: ${RESULT:-no result}."
+          fi
+
       - name: Resolve the deploy target
         id: resolve
         env:
