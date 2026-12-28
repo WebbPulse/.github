@@ -21,11 +21,12 @@ on:
         default: ""
       zizmor-audits:
         description: >-
-          zizmor audits to run, separated by commas or whitespace, such as
-          `template-injection`. Empty, the default, skips zizmor.
+          zizmor audits to run, separated by commas or whitespace. The default runs
+          `template-injection`, so every caller gets it without opting in. Empty skips
+          zizmor.
         type: string
         required: false
-        default: ""
+        default: template-injection
       zizmor-enforce:
         description: >-
           Whether zizmor findings fail the job. False, the default, reports them as
