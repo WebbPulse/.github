@@ -1308,6 +1308,7 @@ def test_real_plans_that_remove_only_configuration_merge(addresses: tuple[str, .
         "aws_ecr_repository.api",
         "aws_route53_zone.main",
         "aws_route53domains_registered_domain.main",
+        "aws_ses_domain_identity.main",
         "aws_sesv2_email_identity.domain",
         "aws_sqs_queue.work",
         "aws_lambda_function.api",
@@ -1344,7 +1345,52 @@ def test_a_replaced_table_holds_the_release() -> None:
     assert merge(api, entry=target(plan_allowlist=[])).outcome == "held"
 
 
-def test_no_type_that_stores_something_is_listed_as_replaceable() -> None:
+DELETE_ONLY_ADDRESSES = (
+    "module.worker.aws_iam_role.this",
+    'aws_route53_record.this["old"]',
+    "aws_kms_alias.data",
+)
+
+
+@pytest.mark.parametrize("address", DELETE_ONLY_ADDRESSES)
+def test_deleting_a_role_record_or_alias_merges(address: str) -> None:
+    """A reviewed plain delete of one of these already ran on staging, so it passes."""
+    api = FakeGitHub(merge_bodies(**removal_plan(address)))
+
+    report = merge(api, entry=target(plan_allowlist=[]))
+
+    assert report.outcome == "merged", report.detail
+
+
+@pytest.mark.parametrize("address", DELETE_ONLY_ADDRESSES)
+@pytest.mark.parametrize("line", ["- `-/+ {}`", "  # {} must be replaced"])
+def test_replacing_a_role_record_or_alias_holds_the_release(address: str, line: str) -> None:
+    """A new principal id, a DNS gap or a renamed alias needs someone to look."""
+    api = FakeGitHub(
+        merge_bodies(
+            plan_summary="Terraform plan: 1 to add, 0 to change, 1 to destroy.",
+            plan_text=line.format(address),
+        )
+    )
+
+    report = merge(api, entry=target(plan_allowlist=[]))
+
+    assert report.outcome == "held"
+    assert address in gate_named(report, "production-plan").detail
+
+
+def test_an_address_named_as_both_deleted_and_replaced_counts_as_replaced() -> None:
+    """Conflicting lines about one resource are read the careful way."""
+    reading = planner.read_plan(
+        "Terraform plan: 1 to add, 0 to change, 1 to destroy.",
+        "- `- aws_iam_role.app`\n- `-/+ aws_iam_role.app`",
+    )
+
+    assert reading.addresses == ("aws_iam_role.app",)
+    assert reading.deleted == frozenset()
+
+
+def test_no_type_that_stores_something_is_listed_as_removable() -> None:
     """Nothing in the list is a store, a key, an identity or a zone."""
     stores = (
         "aws_dynamodb_",
@@ -1361,8 +1407,10 @@ def test_no_type_that_stores_something_is_listed_as_replaceable() -> None:
     )
     exact = {"aws_s3_bucket", "aws_s3_object", "aws_cloudwatch_log_group", "aws_ecr_repository"}
 
-    assert not [name for name in planner.REPLACEABLE_TYPES if name.startswith(stores)]
-    assert not planner.REPLACEABLE_TYPES & exact
+    listed = planner.REPLACEABLE_TYPES | planner.DELETABLE_TYPES
+    assert not [name for name in listed if name.startswith(stores)]
+    assert not listed & exact
+    assert not planner.REPLACEABLE_TYPES & planner.DELETABLE_TYPES
 
 
 def test_a_destroy_the_check_run_does_not_name_is_held_even_with_an_allowlist() -> None:

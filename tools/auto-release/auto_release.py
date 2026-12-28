@@ -48,8 +48,8 @@ then puts its own pending `release-freeze` status on the staging head and judges
 release pull request's gates: `all-checks-passed` and, for a product with a staging
 workspace, `e2e (staging)` green on the head, the head still a last known good staging
 commit, a CLEAN merge state, a production plan that did not error and destroys or replaces
-only resource types in `REPLACEABLE_TYPES` or addresses in the repository's
-`plan_allowlist`, and no workflow changes. It
+only resource types in `REPLACEABLE_TYPES`, plain deletes of `DELETABLE_TYPES`, or
+addresses in the repository's `plan_allowlist`, and no workflow changes. It
 merges as a merge commit when every gate holds. After a merge it asserts that `main` gained
 nothing but the merge commit, and hands the rule suite check to the owning orchestrator,
 since the release App holds no Administration permission. A failing gate is commented on
@@ -147,9 +147,12 @@ TERMINAL_E2E: frozenset[str] = frozenset({"success", "failure"})
 DESTROY_PATTERN = re.compile(r"\b([0-9]+) to destroy\b")
 NO_CHANGES_PATTERN = re.compile(r"\bTerraform plan: no changes\.")
 RESOURCE_REMOVAL_PATTERN = re.compile(
-    r"^\s*#\s+(\S+)\s+(?:will be destroyed|must be replaced)\b", re.MULTILINE
+    r"^\s*#\s+(?P<address>\S+)\s+(?P<action>will be destroyed|must be replaced)\b", re.MULTILINE
 )
-PLANE_REMOVAL_PATTERN = re.compile(r"^- (`+) ?(?:-/\+|-) (.+?) ?\1(?!`)", re.MULTILINE)
+PLANE_REMOVAL_PATTERN = re.compile(
+    r"^- (`+) ?(?P<action>-/\+|-) (?P<address>.+?) ?\1(?!`)", re.MULTILINE
+)
+DELETE_ACTIONS: frozenset[str] = frozenset({"will be destroyed", "-"})
 ADDRESS_TYPE_PATTERN = re.compile(
     r"""(?:module\.[A-Za-z_][\w-]*(?:\[(?:[0-9]+|"(?:[^"\\]|\\.)*")\])?\.)*"""
     r"""(?P<type>[a-z][a-z0-9]*_[a-z0-9_]+)\.[A-Za-z_][\w-]*"""
@@ -179,13 +182,10 @@ REPLACEABLE_TYPES: frozenset[str] = frozenset(
         "aws_ecr_repository_policy",
         "aws_ecs_task_definition",
         "aws_iam_policy",
-        "aws_iam_role",
         "aws_iam_role_policy",
         "aws_iam_role_policy_attachment",
-        "aws_kms_alias",
         "aws_lambda_function_event_invoke_config",
         "aws_lambda_permission",
-        "aws_route53_record",
         "aws_s3_bucket_cors_configuration",
         "aws_s3_bucket_notification",
         "aws_scheduler_schedule",
@@ -195,6 +195,9 @@ REPLACEABLE_TYPES: frozenset[str] = frozenset(
         "aws_sqs_queue_policy",
         "aws_sqs_queue_redrive_allow_policy",
     }
+)
+DELETABLE_TYPES: frozenset[str] = frozenset(
+    {"aws_iam_role", "aws_kms_alias", "aws_route53_record"}
 )
 MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
@@ -2208,8 +2211,9 @@ def production_plan_gate(
     The plane's `webbpulse-terraform` check on the head must have passed. The production
     workspace must have planned on the head, unless that check says no workspace runs on
     it; a plan that never posted holds the release. The plan must not have errored, and
-    every resource it destroys or replaces must be of a type in `REPLACEABLE_TYPES` or
-    match the repository's `plan_allowlist`.
+    every resource it destroys or replaces must be of a type in `REPLACEABLE_TYPES`, be a
+    plain delete of a type in `DELETABLE_TYPES`, or match the repository's
+    `plan_allowlist`.
 
     Args:
         api: The GitHub client.
@@ -2267,11 +2271,13 @@ class PlanReading:
             summary states neither a count nor "no changes".
         addresses: The resource addresses the run's text names as destroyed or replaced.
         summary: The summary the reading came from, for hold messages.
+        deleted: The addresses the text only ever names as destroyed, never as replaced.
     """
 
     destroys: int | None
     addresses: tuple[str, ...]
     summary: str
+    deleted: frozenset[str] = frozenset()
 
 
 def read_plan(summary: str, text: str) -> PlanReading:
@@ -2296,35 +2302,43 @@ def read_plan(summary: str, text: str) -> PlanReading:
     else:
         destroys = None
     named = [
-        *RESOURCE_REMOVAL_PATTERN.findall(text),
-        *(match.group(2) for match in PLANE_REMOVAL_PATTERN.finditer(text)),
+        (removal.group("address"), removal.group("action") in DELETE_ACTIONS)
+        for pattern in (RESOURCE_REMOVAL_PATTERN, PLANE_REMOVAL_PATTERN)
+        for removal in pattern.finditer(text)
     ]
-    addresses = tuple(dict.fromkeys(named))
-    return PlanReading(destroys, addresses, summary)
+    addresses = tuple(dict.fromkeys(address for address, _ in named))
+    replaced = {address for address, deleted in named if not deleted}
+    return PlanReading(destroys, addresses, summary, frozenset(addresses) - replaced)
 
 
-def replaceable(address: str) -> bool:
-    """Say whether a removed resource is of a type that holds nothing worth keeping.
+def removable(address: str, *, deleted: bool) -> bool:
+    """Say whether a resource may be removed without anyone looking first.
 
-    `REPLACEABLE_TYPES` lists configuration Terraform puts back exactly as it was. Any
-    other type is not replaceable, and neither is an address whose type cannot be read,
-    so a type nobody has classified holds the release.
+    `REPLACEABLE_TYPES` lists configuration Terraform puts back exactly as it was, so
+    destroying or replacing it is safe. `DELETABLE_TYPES` may be deleted but not replaced:
+    a new role has a new principal id, a replaced DNS record leaves a gap, and a replaced
+    key alias has a new name. Any other type, or an address whose type cannot be read,
+    is not removable, so a type nobody has classified holds the release.
 
     Args:
         address: The resource's full address, module path and instance key included.
+        deleted: Whether the plan deletes the resource without replacing it.
 
     Returns:
-        True when the resource type is listed.
+        True when the resource may go.
     """
     match = ADDRESS_TYPE_PATTERN.fullmatch(address)
-    return match is not None and match.group("type") in REPLACEABLE_TYPES
+    if match is None:
+        return False
+    kind = match.group("type")
+    return kind in REPLACEABLE_TYPES or (deleted and kind in DELETABLE_TYPES)
 
 
 def plan_reading_gate(reading: PlanReading, workspace: str, allowlist: tuple[str, ...]) -> Gate:
     """Judge what a read plan removes by resource type and the repository's allowlist.
 
     A destroy passes only when the run names every removed address and each one is
-    `replaceable` or matches an allowlist pattern; a count the text does not account for
+    `removable` or matches an allowlist pattern; a count the text does not account for
     is held, so nothing is merged on a plan that was not read in full.
 
     Args:
@@ -2356,7 +2370,7 @@ def plan_reading_gate(reading: PlanReading, workspace: str, allowlist: tuple[str
     outside = [
         address
         for address in reading.addresses
-        if not replaceable(address)
+        if not removable(address, deleted=address in reading.deleted)
         and not any(fnmatch.fnmatchcase(address, pattern) for pattern in allowlist)
     ]
     if outside:
@@ -2369,7 +2383,7 @@ def plan_reading_gate(reading: PlanReading, workspace: str, allowlist: tuple[str
     return Gate(
         name,
         passed=True,
-        detail=f"The `{workspace}` plan destroys or replaces only replaceable or allowlisted "
+        detail=f"The `{workspace}` plan removes only replaceable, deletable or allowlisted "
         f"{', '.join(reading.addresses)}.",
     )
 
