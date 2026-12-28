@@ -5572,6 +5572,10 @@ sections to the body: the promoted sha and why it is good, the included pull req
 ticket keys read from the squash-merge subjects, and the commits left behind with their
 reasons. At most two repositories release at a time.
 
+Repositories with nothing releasable, and releases a gate holds, are listed in the plan
+job's log and summary. Since 3.188.0 this replaces the issue the plan job kept in this
+repository, which never worked because Issues are off here.
+
 ### Merging
 
 Since 3.79.0 (PLAT-505). A repository opts in with `"auto_merge": true` in `repos.json`;
@@ -5599,7 +5603,7 @@ pull request, the `merge` job:
    | `checks` | `all-checks-passed` and `e2e (staging)` passed on the pull request head. |
    | `known-good` | The head is on `staging`, and the plane's apply of the `staging_workspace` on it did not fail, as in [What it promotes](#what-it-promotes). A release pull request opened by hand at another commit is held. Since 3.97.0. |
    | `merge-state` | GitHub's `mergeable_state` is `clean`. Since 3.97.0 every other state holds the release: `blocked`, `dirty`, `unknown`, `unstable`, `behind`, `draft` and `has_hooks`. A BLOCKED release is never merged around. |
-   | `production-plan` | The plane's `webbpulse-terraform` check passed on the head (PLAT-365), and the `webbpulse-terraform/<production_workspace>` plan, when one ran, destroys nothing. Terraform counts a replace as a destroy, so a replace needs the label too. A pull request in the batch carrying `allow-destroy` lets a destroy through. |
+   | `production-plan` | The plane's `webbpulse-terraform` check passed on the head (PLAT-365), and every resource the `webbpulse-terraform/<production_workspace>` plan destroys or replaces is of a type in `REPLACEABLE_TYPES` in `auto_release.py` or matches the repository's `plan_allowlist`. The listed types are configuration Terraform puts back as it was: IAM roles and policies, API routes, EventBridge rules and targets, alarms, Lambda permissions, DNS records and similar. Everything else holds, including tables, buckets, keys, secrets, parameters, user pools, log groups, queues, image repositories, hosted zones, email identities, functions, distributions and any type nobody has listed. A plan that does not name every removed address holds. Since 3.188.0. |
    | `workflow-changes` | Every commit in `main...<promoted sha>` that touches `.github/workflows/` (judged against its first parent, so a back-merge counts) is the merge commit of a pull request merged into `staging` that the WebbPulse Reviewer App (`webbpulse-reviewer[bot]`, App 6281094) approved at the exact head it merged. A later dismissal or request for changes from the App cancels the approval. A workflow commit with no such pull request, a missing or stale approval, incomplete pagination, a commit too large to list, or any API error holds the release. The nightly merger and [promote](#promoteyml) both apply it. |
 
 4. When every gate holds, merges with `gh pr merge --merge --match-head-commit <sha>`:
@@ -5782,6 +5786,10 @@ The second pass exists because the checks on a release pull request run on its
 `release/*` branch, which the doorbell ignores, so nothing would ring when they finish.
 A release still held after it waits for the next doorbell or the `auto-release.yml`
 schedule.
+
+Since 3.188.0 a hold or a failed job also fails a last job, `Release needs attention`, and
+`auto-release.yml` has the same job. The release doorbell raises an alarm when a check of
+that name fails on `main`, so a hold reaches someone without anyone watching the run.
 
 Runs queue per repository (`promote-<owner/name>`) and are never cancelled while running.
 GitHub keeps only the newest waiting run, which loses nothing because each run reads

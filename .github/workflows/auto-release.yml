@@ -162,10 +162,10 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      issues: write
     outputs:
       mode: ${{ steps.plan.outputs.mode }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      held: ${{ steps.plan.outputs.held }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,12 +185,11 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || '' }}
           ONLY: ${{ inputs.repositories }}
           HAS_CLIENT_ID: ${{ vars.RELEASE_APP_CLIENT_ID != '' }}
-          REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
           python -I tools/auto-release/auto_release.py \
             --stage plan \
-            --report-repository "$REPOSITORY" \
+            --report \
             --event "$EVENT" \
             --dry-run-input "$DRY_RUN" \
             --has-client-id "$HAS_CLIENT_ID" \
@@ -218,3 +217,16 @@ jobs:
       notes: ${{ matrix.notes }}
       environment: release
     secrets: inherit
+
+  attention:
+    name: Release needs attention
+    needs: [gate, prepare, merge, plan, release]
+    if: ${{ !cancelled() && (contains(needs.*.result, 'failure') || needs.plan.outputs.held == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail so the release doorbell raises an alarm
+        run: |
+          echo "::error::A release is held or a job failed. The plan job's log names each held release."
+          exit 1
