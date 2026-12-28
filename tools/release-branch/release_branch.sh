@@ -91,6 +91,25 @@ resolve() {
   } >> "$GITHUB_OUTPUT"
 }
 
+workflow_blobs() {
+  gh api "repos/${REPOSITORY}/contents/.github/workflows?ref=$1" | jq -c 'map({(.path): .sha}) | add // {}'
+}
+
+explain_refused_cut() {
+  local call="POST repos/${REPOSITORY}/git/refs" cut tip files
+  if ! cut=$(workflow_blobs "$SHA" 2>/dev/null) || ! tip=$(workflow_blobs "$STAGING_BRANCH" 2>/dev/null); then
+    echo "::error::Release held: GitHub refused '${call}' (create ${BRANCH} at ${SHA}) with HTTP 403, and the workflow files could not be read to compare them with ${STAGING_BRANCH}."
+    return
+  fi
+  files=$(jq -rn --argjson cut "$cut" --argjson tip "$tip" \
+    '[($cut + $tip | keys[]) | select($cut[.] != $tip[.])] | join(", ")')
+  if [ -n "$files" ]; then
+    echo "::error::Release held: GitHub refused '${call}' (create ${BRANCH} at ${SHA}) with HTTP 403. The release token has no workflows permission, and these workflow files differ from the tip of ${STAGING_BRANCH}: ${files}. Release a green commit whose workflow files match the tip."
+  else
+    echo "::error::Release held: GitHub refused '${call}' (create ${BRANCH} at ${SHA}) with HTTP 403. No workflow file differs from the tip of ${STAGING_BRANCH}, so the cause is something else, such as the token's contents permission, a ruleset or a rate limit."
+  fi
+}
+
 open_release() {
   WORK=$(mktemp -d)
 
@@ -98,7 +117,13 @@ open_release() {
     | jq -r --arg ref "refs/heads/${BRANCH}" 'map(select(.ref == $ref)) | first | .object.sha // empty')
   if [ -z "$EXISTING" ]; then
     jq -n --arg ref "refs/heads/${BRANCH}" --arg sha "$SHA" '{ref: $ref, sha: $sha}' > "${WORK}/ref.json"
-    gh api "repos/${REPOSITORY}/git/refs" --method POST --input "${WORK}/ref.json" >/dev/null
+    if ! gh api "repos/${REPOSITORY}/git/refs" --method POST --input "${WORK}/ref.json" >/dev/null 2>"${WORK}/ref.err"; then
+      cat "${WORK}/ref.err" >&2
+      if grep -q 'HTTP 403' "${WORK}/ref.err"; then
+        explain_refused_cut
+      fi
+      exit 1
+    fi
     echo "Created ${BRANCH} at ${SHA}."
   elif [ "$EXISTING" != "$SHA" ]; then
     echo "::error::${BRANCH} already exists at ${EXISTING}, not ${SHA}. A release branch never moves; delete it or release another commit."

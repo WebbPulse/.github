@@ -639,6 +639,86 @@ def test_open_fails_when_the_branch_lookup_fails(tmp_path: Path) -> None:
     assert not any(key.startswith("POST") for key in result.requested())
 
 
+REFUSED = {"http_error": "Resource not accessible by integration (HTTP 403)"}
+CREATE_REF = "POST repos/WebbPulse/Example/git/refs"
+WORKFLOWS_AT = "GET repos/WebbPulse/Example/contents/.github/workflows?ref="
+
+
+def workflow_listing(**blobs: str) -> list[dict[str, str]]:
+    """Build a workflow directory listing as the contents API returns it.
+
+    Args:
+        **blobs: Workflow name without its extension mapped to its blob id.
+
+    Returns:
+        One entry per file.
+    """
+    return [{"path": f".github/workflows/{name}.yml", "sha": blob} for name, blob in blobs.items()]
+
+
+def test_a_refused_cut_names_the_call_and_the_differing_workflow_files(
+    tmp_path: Path,
+) -> None:
+    """A 403 on the branch holds the release and says which files block it."""
+    fixture = open_fixture(
+        **{
+            CREATE_REF: REFUSED,
+            WORKFLOWS_AT + SHA: workflow_listing(ci="1", e2e="2"),
+            WORKFLOWS_AT + "staging": workflow_listing(ci="1", e2e="3", new="4"),
+        }
+    )
+
+    result = open_release(tmp_path, fixture)
+
+    assert result.process.returncode == 1
+    assert "::error::Release held" in result.log
+    assert CREATE_REF in result.log
+    assert ".github/workflows/e2e.yml, .github/workflows/new.yml" in result.log
+    assert "ci.yml" not in result.log
+    assert "POST repos/WebbPulse/Example/pulls" not in result.requested()
+    assert result.outputs == {}
+
+
+def test_a_refused_cut_with_matching_workflows_does_not_blame_them(
+    tmp_path: Path,
+) -> None:
+    """When every workflow file matches the tip, the message points elsewhere."""
+    fixture = open_fixture(
+        **{
+            CREATE_REF: REFUSED,
+            WORKFLOWS_AT + SHA: workflow_listing(ci="1"),
+            WORKFLOWS_AT + "staging": workflow_listing(ci="1"),
+        }
+    )
+
+    result = open_release(tmp_path, fixture)
+
+    assert result.process.returncode == 1
+    assert "No workflow file differs" in result.log
+
+
+def test_a_refused_cut_still_names_the_call_when_the_files_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    """A failed comparison never hides the refused call."""
+    result = open_release(tmp_path, open_fixture(**{CREATE_REF: REFUSED}))
+
+    assert result.process.returncode == 1
+    assert CREATE_REF in result.log
+    assert "could not be read" in result.log
+
+
+def test_another_failure_to_cut_keeps_githubs_error(tmp_path: Path) -> None:
+    """Only a 403 is explained; any other error is shown as GitHub gave it."""
+    fixture = open_fixture(**{CREATE_REF: {"http_error": "Reference update failed (HTTP 422)"}})
+
+    result = open_release(tmp_path, fixture)
+
+    assert result.process.returncode == 1
+    assert "Reference update failed (HTTP 422)" in result.log
+    assert "Release held" not in result.log
+
+
 def test_open_closes_and_deletes_the_superseded_release(tmp_path: Path) -> None:
     """The superseded release is closed with a pointer and its branch deleted after the new one opens."""
     superseded = json.dumps(

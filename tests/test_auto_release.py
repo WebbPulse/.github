@@ -3656,3 +3656,118 @@ def test_one_failed_read_does_not_hide_the_other_products(
     assert code == 0
     assert f"| {REPO} | discovery-failed | read failed. |" in text
     assert (f"| {OTHER} | not-enrolled |" in text) is judged
+
+
+def workflows_at(ref: str, blobs: dict[str, str]) -> dict[str, object]:
+    """Serve the workflow directory listing of one commit.
+
+    Args:
+        ref: The commit.
+        blobs: File name under `.github/workflows` mapped to its blob id.
+
+    Returns:
+        Path mapped to body.
+    """
+    return {
+        f"repos/{REPO}/contents/.github/workflows?ref={ref}": [
+            {"name": name, "path": f".github/workflows/{name}", "sha": blob}
+            for name, blob in blobs.items()
+        ]
+    }
+
+
+def test_the_walk_back_cuts_an_older_commit_whose_workflows_match_the_tip() -> None:
+    """An older green commit is released when its workflow files are the staging tip's."""
+    api = FakeGitHub(
+        responses()
+        | green(MIDDLE)
+        | workflows_at(MIDDLE, {"ci.yml": "1", "e2e.yml": "2"})
+        | workflows_at(NEW, {"ci.yml": "1", "e2e.yml": "2"})
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == "due"
+    assert decision.sha == MIDDLE
+
+
+def test_a_green_tip_is_cut_when_an_older_green_commit_does_not_match_it() -> None:
+    """The tip always matches itself, so it is released without reading any workflow."""
+    api = FakeGitHub(
+        responses()
+        | green(NEW)
+        | green(MIDDLE)
+        | workflows_at(MIDDLE, {"e2e.yml": "1"})
+        | workflows_at(NEW, {"e2e.yml": "2"})
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == "due"
+    assert decision.sha == NEW
+    assert not any("/contents/" in call for call in api.calls)
+
+
+def test_a_commit_that_does_not_match_a_tip_not_yet_green_is_held_naming_the_files() -> None:
+    """Changed, added and removed workflow files hold the release, even past an older match."""
+    api = FakeGitHub(
+        responses()
+        | green(MIDDLE)
+        | green(OLD)
+        | workflows_at(OLD, {"ci.yml": "1", "e2e.yml": "3", "new.yml": "4"})
+        | workflows_at(MIDDLE, {"ci.yml": "1", "e2e.yml": "2", "gone.yml": "5"})
+        | workflows_at(NEW, {"ci.yml": "1", "e2e.yml": "3", "new.yml": "4"})
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == "workflows-differ"
+    assert decision.sha is None
+    assert planner.matrix([decision]) == []
+    named = "`.github/workflows/e2e.yml`, `.github/workflows/gone.yml`, `.github/workflows/new.yml`"
+    assert named in decision.detail
+    assert "ci.yml" not in decision.detail
+    assert [verdict.sha for verdict in decision.left_behind] == [NEW]
+    report = planner.not_released_report([decision], "")
+    assert report is not None
+    assert ".github/workflows/e2e.yml" in report
+
+
+def test_an_open_release_of_the_chosen_commit_is_not_held_for_its_workflows() -> None:
+    """A branch that already exists needs no cut, so a later workflow change is no hold."""
+    api = FakeGitHub(
+        responses(pulls=[pull(50, "release/2026-12-08-bbbbbbb", MIDDLE)])
+        | green(MIDDLE)
+        | workflows_at(MIDDLE, {"e2e.yml": "1"})
+        | workflows_at(NEW, {"e2e.yml": "2"})
+    )
+
+    assert decide(api).outcome == "release-open"
+
+
+def test_an_unreadable_workflow_directory_fails_the_decision() -> None:
+    """Only a missing directory counts as empty; any other refusal is an error."""
+    refused = planner.ApiError("GET returned HTTP 500", status=500, rate_limited=False)
+    path = f"repos/{REPO}/contents/.github/workflows?ref={MIDDLE}"
+    api = FakeGitHub(responses() | green(MIDDLE), {path: refused})
+
+    with pytest.raises(planner.ApiError):
+        decide(api)
+
+
+def test_a_promote_pass_reports_the_workflow_hold() -> None:
+    """Promote on green names the hold as its result and opens nothing."""
+    api = FakeGitHub(
+        responses()
+        | green(MIDDLE)
+        | workflows_at(MIDDLE, {"e2e.yml": "1"})
+        | workflows_at(NEW, {"e2e.yml": "2"})
+    )
+
+    promotion = planner.promote_repository(
+        api, target() | {"auto_merge": "live"}, "live", FakeMerger(api), NOW, SETTINGS
+    )
+
+    assert promotion.outcome == "workflows-differ"
+    assert planner.promote_outputs(promotion)["open"] == "false"
+    assert ".github/workflows/e2e.yml" in planner.promote_summary(promotion)

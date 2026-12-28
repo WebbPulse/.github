@@ -130,6 +130,7 @@ jobs:
             up-to-date) LINE="Not promoted: main already carries the newest green staging commit." ;;
             release-open) LINE="Not promoted: a release pull request is already open and still waiting on its gates." ;;
             no-green-commit) LINE="Not promoted: no recent staging commit has a passing \`e2e (staging)\`." ;;
+            workflows-differ) LINE="Not promoted: the newest green staging commit's workflow files differ from staging's tip, so the release waits for the tip. The promote stage's summary names the files." ;;
             not-enrolled) LINE="Not promoted: this repository is not enrolled in tools/auto-release/repos.json." ;;
             error) LINE="Not promoted: the promote stage reported an error; see its log." ;;
             "") LINE="Not promoted: the promote stage failed before it reported a result; see its log." ;;
