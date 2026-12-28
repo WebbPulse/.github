@@ -1,6 +1,6 @@
 # WebbPulse
 
-WebbPulse builds and runs software products. Everything is designed, built, deployed and supported end to end by [Tyler Webb](https://portfolio.webbpulse.com), a software engineer, on infrastructure WebbPulse runs itself.
+WebbPulse builds and runs software products. Everything is designed, built, deployed and supported end to end on infrastructure WebbPulse runs itself.
 
 ## Products
 
@@ -8,7 +8,7 @@ WebbPulse builds and runs software products. Everything is designed, built, depl
 | --- | --- | --- |
 | [Standupless](https://github.com/WebbPulse/Standupless) | An issue tracker for small software teams. Teams, cycles, projects and a roadmap, with list and board views. A GitHub App links pull requests to issues and moves them as the work ships, and an API, webhooks, a CLI and an MCP server let scripts and coding agents work in it too. WebbPulse plans its own work in it. | [standupless.dev](https://standupless.dev) |
 | [CarModPicker](https://github.com/WebbPulse/CarModPicker) | Plan, track and share a car build. Keep cars and build lists, attach parts to phased builds and log progress in forum-style threads. A companion Chrome extension captures part details from retailer pages. | [carmodpicker.com](https://www.carmodpicker.com) |
-| [WebbPulse-Portfolio](https://github.com/WebbPulse/WebbPulse-Portfolio) | Tyler's portfolio and blog. | [portfolio.webbpulse.com](https://portfolio.webbpulse.com) |
+| [WebbPulse-Portfolio](https://github.com/WebbPulse/WebbPulse-Portfolio) | Portfolio and blog. | [portfolio.webbpulse.com](https://portfolio.webbpulse.com) |
 | [WebbPulse-Site](https://github.com/WebbPulse/WebbPulse-Site) | The WebbPulse company site, a static React app. | [webbpulse.com](https://webbpulse.com) |
 
 ## In development
@@ -52,6 +52,4 @@ The public repositories are source available under the [PolyForm Strict License 
 ## Contact
 
 - Website: [webbpulse.com](https://webbpulse.com)
-- Portfolio: [portfolio.webbpulse.com](https://portfolio.webbpulse.com)
-- LinkedIn: [tylert2610](https://www.linkedin.com/in/tylert2610/)
-- Email: tyler@webbpulse.com
+- Email: support@webbpulse.com
