@@ -1,0 +1,66 @@
+name: Staging turn
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check-0:
+    name: Check now
+    uses: ./.github/workflows/staging-turn-check.yml
+    permissions:
+      contents: read
+    with:
+      timer: false
+
+  check-1:
+    name: Check 1
+    needs: check-0
+    if: needs.check-0.outputs.held == 'true'
+    uses: ./.github/workflows/staging-turn-check.yml
+    permissions:
+      contents: read
+
+  check-2:
+    name: Check 2
+    needs: check-1
+    if: needs.check-1.outputs.held == 'true'
+    uses: ./.github/workflows/staging-turn-check.yml
+    permissions:
+      contents: read
+
+  check-3:
+    name: Check 3
+    needs: check-2
+    if: needs.check-2.outputs.held == 'true'
+    uses: ./.github/workflows/staging-turn-check.yml
+    permissions:
+      contents: read
+
+  check-4:
+    name: Check 4
+    needs: check-3
+    if: needs.check-3.outputs.held == 'true'
+    uses: ./.github/workflows/staging-turn-check.yml
+    permissions:
+      contents: read
+
+  check-5:
+    name: Check 5
+    needs: check-4
+    if: needs.check-4.outputs.held == 'true'
+    uses: ./.github/workflows/staging-turn-check.yml
+    permissions:
+      contents: read
+
+  check-6:
+    name: Check 6
+    needs: check-5
+    if: needs.check-5.outputs.held == 'true'
+    uses: ./.github/workflows/staging-turn-check.yml
+    permissions:
+      contents: read
+    with:
+      last: true

@@ -157,44 +157,8 @@ permissions:
   contents: read
 
 jobs:
-  staging-turn:
-    name: Wait for the staging suite
-    if: github.event_name == 'push' && github.ref_name == 'staging'
-    runs-on: ${{ inputs.runner }}
-    timeout-minutes: 90
-    continue-on-error: true
-    permissions:
-      contents: read
-    steps:
-      - name: Resolve the tooling ref
-        id: tooling-ref
-        shell: bash
-        env:
-          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TOOLING_REF" ]; then
-            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
-            exit 1
-          fi
-          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the staging turn action
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: WebbPulse/.github
-          ref: ${{ steps.tooling-ref.outputs.ref }}
-          path: .staging-turn-tooling
-          sparse-checkout: actions/staging-turn
-          persist-credentials: false
-
-      - name: Let the suite on the older commit finish
-        uses: ./.staging-turn-tooling/actions/staging-turn
-
   deploy:
     name: Deploy to ${{ inputs.environment }}
-    needs: staging-turn
-    if: ${{ !cancelled() }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     environment: ${{ inputs.environment }}

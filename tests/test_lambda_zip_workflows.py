@@ -47,8 +47,8 @@ def inputs_of(name: str) -> dict[str, dict[str, object]]:
     return inputs
 
 
-def main_job(name: str) -> dict[str, object]:
-    """Return the one job of a shared workflow that does its work, beside the wait for a staging turn.
+def only_job(name: str) -> dict[str, object]:
+    """Return the single job of a shared workflow.
 
     Args:
         name: The workflow file name.
@@ -58,9 +58,8 @@ def main_job(name: str) -> dict[str, object]:
     """
     jobs = workflow(name)["jobs"]
     assert isinstance(jobs, dict)
-    working = [job for job_id, job in jobs.items() if job_id != "staging-turn"]
-    assert len(working) == 1
-    job = working[0]
+    assert len(jobs) == 1
+    job = next(iter(jobs.values()))
     assert isinstance(job, dict)
     return job
 
@@ -72,7 +71,7 @@ def test_every_script_the_workflow_runs_ships_in_its_sparse_checkout(name: str) 
     text = (WORKFLOWS / name).read_text(encoding="utf-8")
     sparse = [
         step["with"]["sparse-checkout"]
-        for step in main_job(name)["steps"]
+        for step in only_job(name)["steps"]
         if isinstance(step, dict)
         and isinstance(step.get("with"), dict)
         and step["with"].get("repository") == "WebbPulse/.github"
@@ -88,7 +87,7 @@ def test_every_script_the_workflow_runs_ships_in_its_sparse_checkout(name: str) 
 @pytest.mark.parametrize("name", sorted(TOOLS))
 def test_the_job_is_bounded_least_privilege_and_serialised(name: str) -> None:
     """The job has a timeout, only the OIDC and read scopes, and a non-cancelling concurrency group."""
-    job = main_job(name)
+    job = only_job(name)
     timeout = job["timeout-minutes"]
     if isinstance(timeout, str):
         match = re.fullmatch(r"\$\{\{ inputs\.([a-z-]+) \}\}", timeout)

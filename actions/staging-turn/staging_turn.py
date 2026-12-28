@@ -1,13 +1,14 @@
-"""Hold a staging deploy until the suite verifying an older commit has finished (PLAT-1076).
+"""Judge whether a staging deploy may start or an older commit's suite must finish first (PLAT-1076).
 
 A staging deploy that lands while `e2e (staging)` runs replaces the environment under the suite,
 so the suite proves nothing about either commit. With steady merges that happened to every suite
-and no release was ever cut. This wait runs just before a deploy changes staging and holds it
-while an older commit is still being deployed or verified. Deploys and suites then alternate, and
-each finished suite is a verdict on one commit.
+and no release was ever cut. This judges once and says whether to hold. staging-turn.yml asks
+again after an Environment wait timer, so a held deploy keeps no runner. Deploys and suites then
+alternate, and each finished suite is a verdict on one commit.
 
-Only older commits are waited on, so two waits never wait on each other. The wait is a courtesy,
-never a gate: when it runs out, or GitHub cannot be read, the deploy goes ahead with a warning.
+Only older commits hold a deploy, so two deploys never hold each other. The turn is a courtesy,
+never a gate: on the last check, or when GitHub refuses a read, the deploy goes ahead with a
+warning.
 """
 
 from __future__ import annotations
@@ -21,26 +22,21 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
+from pathlib import Path
 from typing import Protocol
 
 E2E_CHECK = "e2e (staging)"
-TURN_JOB = "Wait for the staging suite"
 CHECK_APP = "github-actions"
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 ANCESTORS = 10
-POLL_SECONDS = 120
-WAIT_SECONDS = 75 * 60
 SUITE_START_SECONDS = 6 * 60
+PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
 REFUSALS = frozenset({HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND})
 USER_AGENT = "webbpulse-staging-turn"
-
-Clock = Callable[[], float]
-Sleeper = Callable[[float], None]
-Logger = Callable[[str], None]
 
 
 class ReadError(Exception):
@@ -77,29 +73,14 @@ class SuiteCheck:
     """One `e2e (staging)` check run on a commit.
 
     Attributes:
-        check_id: The check run's id.
         status: The check status, such as in_progress or completed.
         changed_at: When the check opened or completed, whichever is later, in seconds since the epoch.
         url: The page of the run that published it.
     """
 
-    check_id: int
     status: str
     changed_at: float
     url: str
-
-
-@dataclass(frozen=True)
-class Hold:
-    """Why the deploy has to wait.
-
-    Attributes:
-        reason: One line for the job log.
-        check_id: The unfinished suite check waited on, or None when the hold is not a check.
-    """
-
-    reason: str
-    check_id: int | None = None
 
 
 class Reader(Protocol):
@@ -109,20 +90,12 @@ class Reader(Protocol):
         """List the commits just before the deployed one, newest first."""
         ...
 
-    def turn_taken(self) -> bool:
-        """Tell whether an earlier job of this run already took the turn."""
-        ...
-
     def deploys(self) -> list[DeployRun]:
         """List the recent runs of the listed deploy workflows on staging."""
         ...
 
     def checks(self, sha: str) -> list[SuiteCheck]:
         """List the suite checks on one commit."""
-        ...
-
-    def check_finished(self, check_id: int) -> bool:
-        """Tell whether one suite check has completed."""
         ...
 
 
@@ -144,88 +117,63 @@ def parse_timestamp(value: object) -> float:
     return (moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)).timestamp()
 
 
-def find_hold(reader: Reader, own_run_id: int, now: float) -> Hold | None:
+def find_hold(reader: Reader, own_run_id: int, now: float) -> str:
     """Decide whether an older commit is still being deployed or verified on staging.
 
     Args:
         reader: Reads the commits, deploys and checks.
-        own_run_id: The deploy run that is waiting.
+        own_run_id: The deploy run asking for its turn.
         now: The current time, in seconds since the epoch.
 
     Returns:
-        The reason to wait, or None when the deploy may change staging.
+        Why the deploy has to wait, or an empty string when it may change staging.
     """
     ancestors = reader.ancestors()
     older = set(ancestors)
     deploys = [run for run in reader.deploys() if run.run_id != own_run_id and run.head_sha in older]
     for run in deploys:
         if run.status != "completed":
-            return Hold(f"{run.name} run {run.run_id} is still deploying older commit {run.head_sha[:7]}.")
+            return f"{run.name} run {run.run_id} is still deploying older commit {run.head_sha[:7]}."
     newest_check = 0.0
     for sha in ancestors:
         for check in reader.checks(sha):
             if check.status != "completed":
-                return Hold(f"`{E2E_CHECK}` is verifying older commit {sha[:7]} ({check.url}).", check.check_id)
+                return f"`{E2E_CHECK}` is verifying older commit {sha[:7]} ({check.url})."
             newest_check = max(newest_check, check.changed_at)
     landed = [run for run in deploys if run.conclusion == "success"]
     if landed:
         last = max(landed, key=lambda run: run.updated_at)
         if newest_check < last.updated_at and now - last.updated_at < SUITE_START_SECONDS:
-            return Hold(f"{last.name} just deployed older commit {last.head_sha[:7]}, and its suite has not started yet.")
-    return None
+            return f"{last.name} just deployed older commit {last.head_sha[:7]}, and its suite has not started yet."
+    return ""
 
 
-def wait(
-    reader: Reader,
-    own_run_id: int,
-    *,
-    clock: Clock = time.time,
-    sleep: Sleeper = time.sleep,
-    log: Logger = print,
-) -> bool:
-    """Wait until no older commit is being deployed or verified, or the wait runs out.
-
-    While one suite check is unfinished only that check is read, to spare the REST budget.
+def judge(reader: Reader, own_run_id: int, now: float, *, last: bool) -> tuple[bool, str]:
+    """Decide whether to hold the deploy, and say why.
 
     Args:
         reader: Reads the commits, deploys and checks.
-        own_run_id: The deploy run that is waiting.
-        clock: Returns the current time in seconds since the epoch.
-        sleep: Sleeps for the given seconds.
-        log: Writes one line to the job log.
+        own_run_id: The deploy run asking for its turn.
+        now: The current time, in seconds since the epoch.
+        last: Whether no later check follows, so the deploy goes ahead whatever this one finds.
 
     Returns:
-        True when staging was free, False when the deploy goes ahead without knowing that.
+        Whether to hold, and one line for the job log.
     """
-    deadline = clock() + WAIT_SECONDS
-    held: Hold | None = None
-    reason = ""
-    while True:
-        try:
-            if held is None and reader.turn_taken():
-                log("An earlier job of this run already took the turn, so this one goes straight on.")
-                return True
-            if held is None or held.check_id is None or reader.check_finished(held.check_id):
-                held = find_hold(reader, own_run_id, clock())
-            if held is None:
-                log("No older commit is being deployed or verified, so this deploy may change staging.")
-                return True
-            current = held.reason
-        except RefusedError as error:
-            log(f"::warning::GitHub refused a read ({error}), so this deploy goes ahead without knowing whether a suite is running.")
-            return False
-        except ReadError as error:
-            current = f"GitHub did not answer: {error}"
-        if current != reason:
-            log(f"Waiting: {current}")
-            reason = current
-        if clock() + POLL_SECONDS > deadline:
-            log(
-                f"::warning::Waited {WAIT_SECONDS // 60} minutes and staging is still busy, so this deploy goes ahead. "
-                f"A suite running now cannot vouch for its commit. Last reason: {reason}"
-            )
-            return False
-        sleep(POLL_SECONDS)
+    try:
+        reason = find_hold(reader, own_run_id, now)
+    except RefusedError as error:
+        return False, f"::warning::GitHub refused a read ({error}), so this deploy goes ahead without knowing whether a suite is running."
+    except ReadError as error:
+        reason = f"GitHub did not answer: {error}"
+    if not reason:
+        return False, "No older commit is being deployed or verified, so this deploy may change staging."
+    if last:
+        return False, (
+            "::warning::This was the last check and staging is still busy, so this deploy goes ahead. "
+            f"A suite running now cannot vouch for its commit. Reason: {reason}"
+        )
+    return True, f"Held until the next check: {reason}"
 
 
 class GitHubReader:
@@ -238,7 +186,7 @@ class GitHubReader:
             api_url: The REST API root, for example https://api.github.com.
             repository: The repository as owner/name.
             sha: The commit being deployed.
-            run_id: The deploy run that is waiting.
+            run_id: The deploy run asking for its turn.
             workflows: The names of the deploy workflows the suite waits on.
             token: The job's GITHUB_TOKEN.
         """
@@ -318,15 +266,6 @@ class GitHubReader:
         shas = [str(entry.get("sha")) for entry in listed]
         return [sha for sha in shas if sha != self.sha and FULL_SHA.fullmatch(sha)]
 
-    def turn_taken(self) -> bool:
-        """Tell whether an earlier job of this run already took the turn.
-
-        Returns:
-            True when a turn job of this run has succeeded.
-        """
-        jobs = self.entries(f"actions/runs/{self.run_id}/jobs", "jobs", {"per_page": "100"})
-        return any(str(job.get("name")).endswith(TURN_JOB) and job.get("conclusion") == "success" for job in jobs)
-
     def deploys(self) -> list[DeployRun]:
         """List the recent runs of the listed deploy workflows on staging.
 
@@ -340,6 +279,8 @@ class GitHubReader:
             run_id = entry.get("id")
             name = entry.get("name")
             if not isinstance(run_id, int) or not isinstance(name, str) or name not in self.workflows:
+                continue
+            if entry.get("event") in PULL_REQUEST_EVENTS:
                 continue
             runs.append(
                 DeployRun(
@@ -365,31 +306,17 @@ class GitHubReader:
         found: list[SuiteCheck] = []
         query = {"check_name": E2E_CHECK, "filter": "all", "per_page": "100"}
         for entry in self.entries(f"commits/{sha}/check-runs", "check_runs", query):
-            check_id = entry.get("id")
             app = entry.get("app")
-            if not isinstance(check_id, int) or not isinstance(app, dict) or app.get("slug") != CHECK_APP:
+            if not isinstance(app, dict) or app.get("slug") != CHECK_APP:
                 continue
             found.append(
                 SuiteCheck(
-                    check_id=check_id,
                     status=str(entry.get("status") or ""),
                     changed_at=max(parse_timestamp(entry.get("started_at")), parse_timestamp(entry.get("completed_at"))),
                     url=str(entry.get("details_url") or entry.get("html_url") or ""),
                 )
             )
         return found
-
-    def check_finished(self, check_id: int) -> bool:
-        """Tell whether one suite check has completed.
-
-        Args:
-            check_id: The check run's id.
-
-        Returns:
-            True once its status is completed.
-        """
-        answer = self.read(f"check-runs/{check_id}")
-        return isinstance(answer, dict) and answer.get("status") == "completed"
 
 
 def parse_workflows(text: str) -> tuple[str, ...]:
@@ -409,26 +336,27 @@ def parse_workflows(text: str) -> tuple[str, ...]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the wait from the command line.
+    """Judge one turn from the command line and write `held` to GITHUB_OUTPUT.
 
     Args:
         argv: The arguments, or None for sys.argv.
 
     Returns:
-        0 whenever the deploy may go ahead, which includes a wait that ran out; 1 on bad arguments.
+        0 once judged, held or not; 1 on bad arguments.
     """
     parser = argparse.ArgumentParser(description="Hold a staging deploy until the suite on an older commit has finished.")
     parser.add_argument("--repository", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-id", required=True, type=int)
     parser.add_argument("--workflows", required=True, help="JSON list of the deploy workflow names.")
+    parser.add_argument("--last", action="store_true", help="No later check follows, so never hold.")
     arguments = parser.parse_args(argv)
     if not FULL_SHA.fullmatch(arguments.sha):
         print("::error::--sha must be a full lowercase commit sha.")
         return 1
     workflows = parse_workflows(arguments.workflows)
     if not workflows:
-        print("::notice::This repository's e2e.yml names no deploy workflow, so only unfinished suite checks are waited on.")
+        print("::notice::This repository's e2e.yml names no deploy workflow, so only unfinished suite checks hold this deploy.")
     reader = GitHubReader(
         os.environ.get("GITHUB_API_URL", "https://api.github.com"),
         arguments.repository,
@@ -437,7 +365,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         workflows,
         os.environ.get("GH_TOKEN", ""),
     )
-    wait(reader, arguments.run_id)
+    held, line = judge(reader, arguments.run_id, time.time(), last=arguments.last)
+    print(line)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with Path(output).open("a", encoding="utf-8") as handle:
+            handle.write(f"held={'true' if held else 'false'}\n")
     return 0
 
 
