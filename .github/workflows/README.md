@@ -2936,7 +2936,10 @@ the branch head always gets a real result. A cancelled suite stays `cancelled`. 
 leaves a warning and keeps the suite's result. This replaces a per-environment
 `cancel-in-progress` group, which would cancel the older suite only once the newer commit's
 e2e run started, after its deploys finished, and would reintroduce the displacement the
-per-commit group avoids. Since 3.93.0 (PLAT-581).
+per-commit group avoids. Since 3.93.0 (PLAT-581). Since 3.191.0 (PLAT-1076) a newer run of a
+workflow that calls a shared deploy workflow counts only once its deploy job has started, so a
+deploy still held by [`actions/staging-turn`](#actionsstaging-turn), or cancelled before its
+turn, leaves the suite's result alone.
 
 **Which check suite the check lands in.** The suite job publishes `e2e (<environment>)` through
 the Checks API with the job's `github.token`, and GitHub files that check run into the oldest
@@ -3863,6 +3866,31 @@ variable in `known-secret-env` covers the artifacts.
 when the copy differs from that commit and warns when webbpulse's `main` has moved on.
 
 ---
+
+## `actions/staging-turn`
+
+A composite action that holds a push deploy to `staging` while an older commit is still being
+deployed there or verified by `e2e (staging)`. Since 3.191.0 (PLAT-1076), `lambda-api-deploy.yml`,
+`spa-deploy.yml` and `lambda-domains-deploy.yml` run it in a job named
+`Wait for the staging suite` just before the job that changes staging. Without it, steady
+merges replaced the environment under every suite, no commit ever got a verdict and no release
+was cut.
+
+- **What it waits for:** an unfinished run, on one of the last 10 commits before the deployed
+  one, of a workflow named in the repository's `e2e.yml` `workflow_run` trigger; an unfinished
+  `e2e (staging)` check on one of those commits; and, for 6 minutes after such a deploy lands,
+  the check its suite is about to open.
+- **What it ignores:** newer commits and deploys of the same commit, so two waits never wait on
+  each other. Production and `workflow_dispatch` deploys skip the job.
+- **Only the newest deploy is kept.** The caller's per-branch `concurrency` group already lets
+  one deploy run and keeps only the newest behind it, so a held deploy queues at most one more.
+- **It never fails a deploy.** After 75 minutes, or at once when GitHub refuses a read, it
+  prints a warning and the deploy goes ahead.
+
+It reads every 2 minutes with the job's `github.token` and needs no permission beyond
+`contents: read` in a public repository. A private caller must also grant `actions: read` and
+`checks: read`. A deploy workflow that uses none of the three shared workflows can call the
+action in its own job.
 
 ## `actions/all-needs-passed`
 

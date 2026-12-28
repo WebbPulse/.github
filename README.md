@@ -29,6 +29,8 @@ names live here. Every one of those values arrives from the calling repository a
   enforces SHA-pinned actions, top-level permissions and job timeouts;
   [`actions/scanned-upload`](actions/scanned-upload/action.yml), which uploads test output
   as an artifact only after scanning it for credentials;
+  [`actions/staging-turn`](actions/staging-turn/action.yml), which holds a staging deploy
+  until the suite verifying an older commit has finished;
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
   unhashed lockfiles, floating installs, undigested images and unlocked Terraform;
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every

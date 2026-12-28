@@ -1,0 +1,36 @@
+name: Staging turn
+description: >-
+  Holds a push deploy to staging while an older commit is still being deployed there or
+  verified by `e2e (staging)`, so a running suite finishes against the commit it started
+  on. Run it in its own job just before the job that changes staging, never inside that
+  job, whose timeout and environment lock should not cover the wait. It never fails a
+  deploy: when the wait runs out or GitHub refuses a read, it warns and lets the deploy go
+  ahead.
+
+runs:
+  using: composite
+  steps:
+    - name: Wait for the suite on the older commit
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        E2E_FILE="$RUNNER_TEMP/staging-turn-e2e.yml"
+        E2E_ERROR="$RUNNER_TEMP/staging-turn-e2e.err"
+        WORKFLOWS="[]"
+        if gh api -H "Accept: application/vnd.github.raw+json" \
+          "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/e2e.yml?ref=${GITHUB_SHA}" >"$E2E_FILE" 2>"$E2E_ERROR"; then
+          WORKFLOWS=$(yq -o=json -I=0 '.on.workflow_run.workflows // []' "$E2E_FILE") || WORKFLOWS="[]"
+        elif grep -q "HTTP 404" "$E2E_ERROR"; then
+          echo "This repository has no e2e.yml, so there is no staging suite to wait for."
+          exit 0
+        else
+          echo "::warning::GitHub did not return e2e.yml, so only unfinished suite checks are waited on."
+        fi
+        python3 "$ACTION_PATH/staging_turn.py" \
+          --repository "$GITHUB_REPOSITORY" \
+          --sha "$GITHUB_SHA" \
+          --run-id "$GITHUB_RUN_ID" \
+          --workflows "$WORKFLOWS"

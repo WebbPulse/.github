@@ -2645,29 +2645,63 @@ jobs:
                     and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
                     and .conclusion != "skipped")]
                | sort_by(.created_at, .id)
-               | unique_by(.head_sha)
-               | sort_by(.created_at, .id)
                | .[]
-               | "\(.head_sha) \(.name) run \(.id)"'); then
+               | "\(.head_sha) \(.id) \(.conclusion // .status) \((.path // "-") | split("@")[0]) \(.name) run \(.id)"'); then
             echo "::warning::GitHub did not list the deploy runs on ${BRANCH}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
             exit 0
           fi
 
+          changed_environment() {
+            local run_id="$1" outcome="$2" path="$3" sha="$4" started file
+            if [ "$outcome" = "success" ]; then
+              return 0
+            fi
+            if ! started=$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
+              | jq -er '[.jobs[]
+                  | select((.name | test("(^| / )(Deploy to staging|Build and deploy the SPA|Deploy and smoke test the domain images)$"))
+                      and .conclusion != "skipped"
+                      and ((.steps // []) | length) > 0)]
+                 | length'); then
+              return 0
+            fi
+            if [ "$started" -gt 0 ]; then
+              return 0
+            fi
+            if ! file=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/${REPOSITORY}/contents/${path}?ref=${sha}"); then
+              return 0
+            fi
+            if grep -qE 'uses: WebbPulse/\.github/\.github/workflows/(lambda-api-deploy|lambda-domains-deploy|spa-deploy)\.yml@' <<<"$file"; then
+              return 1
+            fi
+            return 0
+          }
+
           COMPARED=0
-          while read -r OTHER DEPLOY; do
+          declare -A STATUSES=()
+          while read -r OTHER RUN_ID OUTCOME WORKFLOW_PATH DEPLOY; do
             if [ -z "$OTHER" ]; then
               continue
             fi
-            if [ "$COMPARED" -ge "$MAX_COMPARES" ]; then
-              echo "::warning::Stopped after comparing ${MAX_COMPARES} commits with ${TARGET_SHA}; the check keeps the suite's result."
-              break
-            fi
-            COMPARED=$(( COMPARED + 1 ))
-            if ! STATUS=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${OTHER}" | jq -er '.status'); then
-              echo "::warning::GitHub could not compare ${TARGET_SHA} with ${OTHER}; skipping ${DEPLOY}."
+            if [ -n "${STATUSES[$OTHER]:-}" ] && [ "${STATUSES[$OTHER]}" != "ahead" ]; then
               continue
             fi
-            if [ "$STATUS" = "ahead" ]; then
+            if [ -z "${STATUSES[$OTHER]:-}" ]; then
+              if [ "$COMPARED" -ge "$MAX_COMPARES" ]; then
+                echo "::warning::Stopped after comparing ${MAX_COMPARES} commits with ${TARGET_SHA}; the check keeps the suite's result."
+                break
+              fi
+              COMPARED=$(( COMPARED + 1 ))
+              if ! STATUS=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${OTHER}" | jq -er '.status'); then
+                echo "::warning::GitHub could not compare ${TARGET_SHA} with ${OTHER}; skipping ${DEPLOY}."
+                STATUS="unknown"
+              fi
+              STATUSES[$OTHER]="$STATUS"
+            fi
+            if [ "${STATUSES[$OTHER]}" = "ahead" ]; then
+              if ! changed_environment "$RUN_ID" "$OUTCOME" "$WORKFLOW_PATH" "$OTHER"; then
+                echo "${DEPLOY} of newer commit ${OTHER} has not changed ${E2E_ENVIRONMENT}: its deploy job never started."
+                continue
+              fi
               echo "::notice::${DEPLOY} deployed ${OTHER}, a newer commit on ${BRANCH}, so ${E2E_ENVIRONMENT} no longer holds ${TARGET_SHA}. This run publishes a neutral check; the newer commit's run publishes the real result."
               echo "by=${OTHER}" >> "$GITHUB_OUTPUT"
               echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
@@ -2675,7 +2709,7 @@ jobs:
             fi
           done <<<"$CANDIDATES"
 
-          echo "No deploy of a newer commit on ${BRANCH} has started, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
+          echo "No deploy of a newer commit on ${BRANCH} has changed it, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
 
       - name: Publish the check run
         id: publish

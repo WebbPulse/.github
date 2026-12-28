@@ -54,7 +54,7 @@ with open(os.environ["GH_FIXTURE"], encoding="utf-8") as handle:
     fixture = json.load(handle)
 with open(state_path, encoding="utf-8") as handle:
     state = json.load(handle)
-url = sys.argv[2]
+url = next(argument for argument in sys.argv[2:] if argument.startswith("repos/"))
 state["calls"].append(url)
 for prefix, responses in fixture.items():
     if url.startswith(prefix):
@@ -69,7 +69,7 @@ with open(state_path, "w", encoding="utf-8") as handle:
 if response is None:
     sys.stderr.write("HTTP 404: " + url + "\\n")
     sys.exit(1)
-sys.stdout.write(json.dumps(response))
+sys.stdout.write(response if isinstance(response, str) else json.dumps(response))
 """
 
 YQ_STUB = """\
@@ -1971,18 +1971,64 @@ def test_a_newer_commits_deploy_supersedes_the_run(tmp_path: Path) -> None:
     assert "publishes a neutral check" in step.log
 
 
-def test_a_newer_deploy_still_running_supersedes_the_run(tmp_path: Path) -> None:
-    """A descendant's deploy that has started but not finished already moved the environment."""
-    newer = f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}"
+SHARED_DEPLOY = "jobs:\n  deploy:\n    uses: WebbPulse/.github/.github/workflows/lambda-api-deploy.yml@v3\n"
+OWN_DEPLOY = "jobs:\n  deploy:\n    runs-on: ubuntu-latest\n"
+STARTED_DEPLOY = {"name": "API / Deploy to staging", "conclusion": None, "steps": [{"name": "Set up job"}]}
+HELD_TURN = {"name": "API / Wait for the staging suite", "conclusion": None, "steps": [{"name": "Set up job"}]}
+CANCELLED_DEPLOY = {"name": "API / Deploy to staging", "conclusion": "cancelled", "steps": []}
+
+
+@pytest.mark.parametrize(
+    ("jobs", "workflow", "status", "conclusion", "replaced"),
+    [
+        ([STARTED_DEPLOY], SHARED_DEPLOY, "in_progress", None, True),
+        ([STARTED_DEPLOY], SHARED_DEPLOY, "completed", "failure", True),
+        ([HELD_TURN], SHARED_DEPLOY, "in_progress", None, False),
+        ([], SHARED_DEPLOY, "in_progress", None, False),
+        ([CANCELLED_DEPLOY], SHARED_DEPLOY, "completed", "cancelled", False),
+        ([], OWN_DEPLOY, "in_progress", None, True),
+        ([], None, "in_progress", None, True),
+        (None, SHARED_DEPLOY, "in_progress", None, True),
+    ],
+)
+def test_an_unfinished_newer_deploy_supersedes_only_once_it_changes_staging(  # noqa: PLR0913
+    tmp_path: Path,
+    jobs: list[object] | None,
+    workflow: str | None,
+    status: str,
+    conclusion: str | None,
+    replaced: bool,  # noqa: FBT001
+) -> None:
+    """A deploy still waiting its turn left the environment alone; one that cannot be read counts as a change."""
+    run = {**deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status=status, conclusion=conclusion), "path": ".github/workflows/deploy.yml"}
+    fixture: dict[str, list[object]] = {
+        TARGET_COMMIT: [committed()],
+        DEPLOYS_SINCE: [{"workflow_runs": [run]}],
+        f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}": [{"status": "ahead"}],
+    }
+    if jobs is not None:
+        fixture["repos/WebbPulse/Example/actions/runs/73/jobs"] = [{"jobs": jobs}]
+    if workflow is not None:
+        fixture["repos/WebbPulse/Example/contents/.github/workflows/deploy.yml"] = [workflow]
+    step = run_supersede(tmp_path, fixture)
+    assert step.process.returncode == 0, step.log
+    assert step.outputs.get("by") == (NEWER_SHA if replaced else None), step.log
+
+
+def test_a_held_deploy_does_not_hide_a_landed_one_of_the_same_commit(tmp_path: Path) -> None:
+    """Each run of a newer commit is judged on its own."""
+    held = {**deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status="in_progress", conclusion=None), "path": ".github/workflows/deploy.yml"}
     step = run_supersede(
         tmp_path,
         {
             TARGET_COMMIT: [committed()],
-            DEPLOYS_SINCE: [{"workflow_runs": [deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status="in_progress", conclusion=None)]}],
-            newer: [{"status": "ahead"}],
+            DEPLOYS_SINCE: [{"workflow_runs": [held, deploy_run("Frontend Deploy", NEWER_SHA, run_id=74)]}],
+            f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}": [{"status": "ahead"}],
+            "repos/WebbPulse/Example/actions/runs/73/jobs": [{"jobs": [HELD_TURN]}],
+            "repos/WebbPulse/Example/contents/.github/workflows/deploy.yml": [SHARED_DEPLOY],
         },
     )
-    assert step.outputs["by"] == NEWER_SHA
+    assert step.outputs == {"by": NEWER_SHA, "deploy": "Frontend Deploy run 74"}
 
 
 @pytest.mark.parametrize("relation", ["behind", "diverged", "identical"])
