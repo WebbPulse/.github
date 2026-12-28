@@ -331,6 +331,15 @@ jobs:
           output-credentials: true
           output-env-credentials: false
 
+      - name: Keep the region for the later steps
+        if: inputs.codeartifact-domain != ''
+        env:
+          REGION: ${{ inputs.aws-region || 'us-west-2' }}
+        run: |
+          set -euo pipefail
+          echo "AWS_REGION=$REGION" >> "$GITHUB_ENV"
+          echo "AWS_DEFAULT_REGION=$REGION" >> "$GITHUB_ENV"
+
       - name: Authenticate the CodeArtifact index for uv
         id: codeartifact-index
         if: inputs.codeartifact-domain != '' && inputs.language == 'python'

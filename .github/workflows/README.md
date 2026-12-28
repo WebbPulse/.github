@@ -3043,7 +3043,7 @@ The stack is three processes and no AWS runtime calls:
   SES. A wait step polls `/_floci/health` for up to 60 seconds. Without `floci-image` neither
   step runs and the stack is the three processes below.
 - **The backend**, started from source by `backend-start-command`, which defaults to
-  `uv run uvicorn app.composition.app:app --host 127.0.0.1 --port 8000`. That is the composed
+  `uv run --no-sync uvicorn app.composition.app:app --host 127.0.0.1 --port 8000`. That is the composed
   app carrying every domain on one port, which is contract equivalent to the deployed fan out
   for everything the suite asserts locally.
 - **The SPA**, built by `frontend-build-command` and served by `preview-command`, which
@@ -3113,7 +3113,7 @@ commit nobody is looking at.
 | `preview-command` | string | `npx vite preview --host 127.0.0.1 --port 4173` | Backgrounded in `frontend-directory`. |
 | `web-base-url` | string | `http://127.0.0.1:4173` | Must match `preview-command`. Becomes `E2E_WEB_BASE_URL`. |
 | `backend-env-json` | string | `{}` | The whole local stack configuration. See below. |
-| `backend-start-command` | string | `uv run uvicorn app.composition.app:app --host 127.0.0.1 --port 8000` | Backgrounded in `working-directory`. |
+| `backend-start-command` | string | `uv run --no-sync uvicorn app.composition.app:app --host 127.0.0.1 --port 8000` | Backgrounded in `working-directory`. |
 | `api-base-url` | string | `http://127.0.0.1:8000` | Must match `backend-start-command`. Becomes `E2E_API_BASE_URL`. |
 | `health-path` | string | `/health` | Polled until 200, capped at 60 seconds. |
 | `table-bootstrap-command` | string | `""` | For example `uv run python scripts/create_dynamo_tables.py`. Empty skips the step. |
@@ -3824,10 +3824,14 @@ Since 3.187.0 (PLAT-1023) every test-output upload in the shared workflows goes 
 the ZAP reports in `e2e.yml`, the affected report, browser artifacts, junit report and stack
 logs in `e2e-local.yml`, and the durations, coverage, shard plans, blob reports and HTML
 reports in `python-ci.yml` and `typescript-ci.yml`. The uploads a later job depends on (the
-pytest shard durations, the coverage data, the Vitest shard plan and the Vitest shard
-reports) set `enforce: "true"`, so a withheld artifact fails the uploading job and the
-coverage gate or merged report never passes on missing data. The `e2e.yml` and
-`e2e-local.yml` uploads also name the job's CodeArtifact token and AWS access key, secret
+pytest shard durations, the coverage data, the Vitest shard plan, and the Vitest and Playwright
+shard reports) set `enforce: "true"`, so a withheld artifact fails the uploading job and the
+coverage gate or merged report never passes on missing data. The Playwright step in
+`typescript-ci.yml` runs without `GITHUB_EVENT_PATH`, so Playwright does not copy the pull
+request's diff into its reports, where a test's fake credential would withhold them. With
+`playwright-shards` above 1, a withheld report of any kind is an error naming the file and the
+rule, a withheld blob fails its shard, and the merge job skips only when every shard passed
+and none wrote a report. The `e2e.yml` and `e2e-local.yml` uploads also name the job's CodeArtifact token and AWS access key, secret
 key and session token, so the scan finds each by value; `e2e-local.yml` also names its npm
 login token and deletes it from the npm config once the frontend install finishes. `typescript-ci.yml` and
 `mutation.yml` delete theirs before the tests run. `python-ci-setup`
@@ -3839,7 +3843,7 @@ token now reaches the dependency install step only: the
 the password's variable name as an output, and the install step fetches the token itself.
 In `e2e-local.yml`, `mutation.yml`, `python-ci-setup` and `typescript-ci-setup` the
 CodeArtifact role's AWS credentials go to the login and install steps only, not to the
-test steps. `e2e.yml` keeps the environment role's credentials in the job, because seeding
+test steps. Those steps still see `AWS_REGION` and `AWS_DEFAULT_REGION`. `e2e.yml` keeps the environment role's credentials in the job, because seeding
 and the suite use them. `container-image.yml` passes its token to the build step through a
 step output instead of `$GITHUB_ENV`.
 

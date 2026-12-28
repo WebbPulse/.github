@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
 import pytest
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import playwright_report_diff
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -168,6 +176,7 @@ def test_e2e_local_clears_the_npm_token_after_the_frontend_install() -> None:
         ("python-ci.yml", "shared-tests", "Upload the coverage report"),
         ("typescript-ci.yml", "vitest-plan", "Upload the shard plan"),
         ("typescript-ci.yml", "vitest-shards", "Upload the shard report"),
+        ("typescript-ci.yml", "playwright", "Upload the shard blob report"),
     ],
 )
 def test_an_artifact_a_later_job_needs_fails_closed(workflow: str, job: str, name: str) -> None:
@@ -271,6 +280,22 @@ def action_steps(path: str) -> list[dict[str, object]]:
     return cast("list[dict[str, object]]", runs["steps"])
 
 
+def codeartifact_steps(source: str) -> list[dict[str, object]]:
+    """Return the steps that sign in to CodeArtifact, from an action or a workflow's job.
+
+    Args:
+        source: An action's path from the repository root, or a workflow file name.
+
+    Returns:
+        The steps of the action, or of the first job that assumes the CodeArtifact role.
+    """
+    if source.startswith("actions/"):
+        return action_steps(source)
+    jobs = cast("dict[str, dict[str, object]]", load(WORKFLOWS / source)["jobs"])
+    candidates = [cast("list[dict[str, object]]", body.get("steps") or []) for body in jobs.values()]
+    return next(steps for steps in candidates if any(step.get("id") == "codeartifact-aws" for step in steps))
+
+
 @pytest.mark.parametrize(
     ("source", "consumers"),
     [
@@ -280,19 +305,9 @@ def action_steps(path: str) -> list[dict[str, object]]:
         ("actions/typescript-ci-setup/action.yml", ["Log in to CodeArtifact for npm"]),
     ],
 )
-def test_the_codeartifact_role_reaches_only_its_consumers(
-    source: str, consumers: list[str]
-) -> None:
+def test_the_codeartifact_role_reaches_only_its_consumers(source: str, consumers: list[str]) -> None:
     """The role's credentials are step outputs passed to the login and install steps, not job env."""
-    if source.startswith("actions/"):
-        steps = action_steps(source)
-    else:
-        jobs = cast("dict[str, dict[str, object]]", load(WORKFLOWS / source)["jobs"])
-        steps = next(
-            cast("list[dict[str, object]]", body["steps"])
-            for body in jobs.values()
-            if any(step.get("id") == "codeartifact-aws" for step in cast("list[dict[str, object]]", body.get("steps") or []))
-        )
+    steps = codeartifact_steps(source)
     configure = inputs(codeartifact_configure(steps))
     assert configure["output-credentials"] is True
     assert configure["output-env-credentials"] is False
@@ -319,3 +334,198 @@ def test_the_npm_login_is_gone_before_the_tests_run(workflow: str, job: str, sui
     assert ":_authToken=/d" in str(named(job_steps(workflow, job), "Remove the npm login")["run"])
     install = "Install the project" if workflow == "mutation.yml" else "Set up Node.js and install dependencies"
     assert order.index(install) < order.index("Remove the npm login") < order.index(suite)
+
+
+FAKE_COOKIE_LINE = "+Cookie: session=" + "Zk3vQ9xLm2Rt7Wp5" * 3
+PLAYWRIGHT_STUB = """
+import json, os, pathlib, zipfile
+event = os.environ.get("GITHUB_EVENT_PATH")
+metadata = {"gitCommit": {"hash": "abc"}}
+if event:
+    metadata["gitDiff"] = os.environ["FAKE_DIFF"]
+line = json.dumps({"method": "onConfigure", "params": {"config": {"metadata": metadata}}})
+with zipfile.ZipFile(pathlib.Path(os.environ["BLOBS"], "report-2.zip"), "w") as archive:
+    archive.writestr("report.jsonl", line)
+"""
+
+
+def run_shell(script: str, environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run a workflow step's script the way the runner does.
+
+    Args:
+        script: The step's `run` text.
+        environment: Variables added to a bare environment.
+
+    Returns:
+        The finished process.
+    """
+    return subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", script],
+        env={"PATH": os.environ["PATH"], **environment},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def scan(directory: Path, tmp_path: Path, enforce: str) -> subprocess.CompletedProcess[str]:
+    """Run the real upload scan on a directory.
+
+    Args:
+        directory: The directory to scan.
+        tmp_path: Where the runner files go.
+        enforce: The action's enforce input.
+
+    Returns:
+        The finished scan.
+    """
+    runner = tmp_path / "runner"
+    runner.mkdir()
+    return subprocess.run(
+        [sys.executable, "-I", str(ROOT / "actions" / "scanned-upload" / "scan.py")],
+        env={
+            "PATH": os.environ["PATH"],
+            "SCAN_PATHS": str(directory),
+            "SCAN_KNOWN_SECRET_ENV": "",
+            "SCAN_ENFORCE": enforce,
+            "RUNNER_TEMP": str(runner),
+            "GITHUB_WORKSPACE": str(tmp_path),
+            "GITHUB_OUTPUT": str(runner / "output"),
+            "GITHUB_STEP_SUMMARY": str(runner / "summary"),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def write_shard_report(tmp_path: Path, *, keep_event: bool) -> Path:
+    """Run the workflow's Playwright step with a stub that captures the diff as Playwright does.
+
+    Args:
+        tmp_path: The test's directory.
+        keep_event: Whether to run the stub without the workflow's own step script.
+
+    Returns:
+        The directory holding the shard's blob report.
+    """
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    stub = tmp_path / "stub.py"
+    stub.write_text(PLAYWRIGHT_STUB, encoding="utf-8")
+    step = named(job_steps("typescript-ci.yml", "playwright"), "Run Playwright tests")
+    script = 'eval "$PLAYWRIGHT_COMMAND"' if keep_event else str(step["run"])
+    done = run_shell(
+        script,
+        {
+            "PLAYWRIGHT_COMMAND": f"'{sys.executable}' '{stub}'",
+            "GITHUB_EVENT_PATH": str(tmp_path / "event.json"),
+            "FAKE_DIFF": FAKE_COOKIE_LINE,
+            "BLOBS": str(blobs),
+        },
+    )
+    assert done.returncode == 0, done.stderr
+    return blobs
+
+
+def test_a_diff_with_a_fake_credential_does_not_reach_the_scan(tmp_path: Path) -> None:
+    """The workflow's step keeps the diff out of the report, so the report is clean and has no gitDiff."""
+    blobs = write_shard_report(tmp_path, keep_event=False)
+    assert playwright_report_diff.main([str(blobs)]) == 0
+    done = scan(blobs, tmp_path, "true")
+    assert done.returncode == 0, done.stdout
+
+
+def test_a_withheld_shard_report_fails_its_job_and_names_the_rule(tmp_path: Path) -> None:
+    """A report the scan withholds fails the shard with an error naming the shard's file and the rule."""
+    blobs = write_shard_report(tmp_path, keep_event=True)
+    assert playwright_report_diff.main([str(blobs)]) == 1
+    done = scan(blobs, tmp_path, "true")
+    assert done.returncode == 1
+    errors = [line for line in done.stdout.splitlines() if line.startswith("::error")]
+    assert any("report-2.zip" in line and "cookie" in line for line in errors), done.stdout
+    assert "Zk3vQ9xLm2Rt7Wp5" not in done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("name", ["Upload the Playwright JSON report", "Upload the Playwright report"])
+def test_every_sharded_playwright_upload_reports_a_withheld_file_as_an_error(name: str) -> None:
+    """With shards a withheld report is an error; without them the mode is unchanged."""
+    step = named(job_steps("typescript-ci.yml", "playwright"), name)
+    assert inputs(step)["enforce"] == "${{ inputs.playwright-shards != 1 }}"
+
+
+def test_the_report_diff_check_needs_a_report(tmp_path: Path) -> None:
+    """An empty download is a failure, not a pass."""
+    assert playwright_report_diff.main([str(tmp_path)]) == 1
+
+
+def test_the_report_diff_check_reads_json_reports(tmp_path: Path) -> None:
+    """A diff nested in a JSON report is found."""
+    (tmp_path / "results-1.json").write_text(json.dumps({"config": {"metadata": {"gitDiff": ""}}}), encoding="utf-8")
+    assert playwright_report_diff.main([str(tmp_path)]) == 1
+
+
+@pytest.mark.parametrize(
+    ("reports", "shards", "code", "found", "annotation"),
+    [
+        ([], "success", 0, "false", "::notice::"),
+        ([], "failure", 1, "false", "::error::"),
+        (["report-1.zip"], "success", 0, "true", ""),
+        (["report-1.zip"], "failure", 0, "true", ""),
+    ],
+)
+def test_the_merge_skips_only_when_no_shard_wrote_a_report(
+    tmp_path: Path, reports: list[str], shards: str, code: int, found: str, annotation: str
+) -> None:
+    """Nothing to merge is clean only when every shard passed, so a withheld report never ends green."""
+    if reports:
+        (tmp_path / "playwright-blobs").mkdir()
+    for name in reports:
+        (tmp_path / "playwright-blobs" / name).write_bytes(b"")
+    output = tmp_path / "output"
+    step = named(job_steps("typescript-ci.yml", "playwright-report"), "Look for shard reports")
+    assert step["env"] == {"SHARDS_RESULT": "${{ needs.playwright.result }}"}
+    done = run_shell(
+        str(step["run"]), {"RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output), "SHARDS_RESULT": shards}
+    )
+    assert done.returncode == code
+    assert output.read_text(encoding="utf-8") == f"found={found}\n"
+    assert done.stdout.startswith(annotation)
+    assert bool(done.stdout) is bool(annotation)
+
+
+def test_the_merge_and_its_upload_run_only_on_found_reports() -> None:
+    """Both steps after the guard depend on it."""
+    steps = job_steps("typescript-ci.yml", "playwright-report")
+    for name in ("Merge the Playwright reports", "Upload the Playwright report"):
+        assert "steps.blobs.outputs.found == 'true'" in str(named(steps, name)["if"])
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["e2e-local.yml", "mutation.yml", "actions/python-ci-setup/action.yml", "actions/typescript-ci-setup/action.yml"],
+)
+def test_the_later_steps_keep_the_region_without_the_credentials(source: str, tmp_path: Path) -> None:
+    """Tests that build an AWS client without a region still find the one the role step used to export."""
+    steps = codeartifact_steps(source)
+    step = named(steps, "Keep the region for the later steps")
+    assert step["if"] == codeartifact_configure(steps)["if"]
+    assert step["env"] == {"REGION": inputs(codeartifact_configure(steps))["aws-region"]}
+    written = tmp_path / "env"
+    done = run_shell(str(step["run"]), {"REGION": "us-west-2", "GITHUB_ENV": str(written)})
+    assert done.returncode == 0, done.stderr
+    assert written.read_text(encoding="utf-8") == "AWS_REGION=us-west-2\nAWS_DEFAULT_REGION=us-west-2\n"
+
+
+def test_the_backend_starts_from_the_installed_environment() -> None:
+    """The index password is gone by then, so the default command must not resolve again."""
+    triggers = cast("dict[object, dict[str, dict[str, dict[str, dict[str, str]]]]]", load(WORKFLOWS / "e2e-local.yml"))
+    default = triggers[True]["workflow_call"]["inputs"]["backend-start-command"]["default"]
+    assert default.startswith("uv run --no-sync ")
+
+
+def test_repo_ci_checks_the_fixture_reports_for_a_diff() -> None:
+    """CI reads the real reports the sharded fixture call uploaded, and the gate waits for it."""
+    jobs = cast("dict[str, dict[str, object]]", load(WORKFLOWS / "ci.yml")["jobs"])
+    assert jobs["playwright-report-diff"]["needs"] == ["typescript-ci-shards"]
+    assert "playwright-report-diff" in cast("list[str]", jobs["all-checks-passed"]["needs"])

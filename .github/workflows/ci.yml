@@ -66,6 +66,27 @@ jobs:
         "tests/fixtures/shards-caller/test/**": []}
       e2e-smoke-tests: e2e/add.spec.js
 
+  playwright-report-diff:
+    name: Playwright reports carry no pull request diff
+    needs: [typescript-ci-shards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the fixture's shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: playwright-blob-tests-fixtures-shards-caller-shard-*
+          path: ${{ runner.temp }}/playwright-blobs
+          merge-multiple: true
+
+      - name: Check the reports for a diff
+        run: python3 tests/playwright_report_diff.py "$RUNNER_TEMP/playwright-blobs"
+
   terraform-lint-clean:
     name: Terraform lint on a clean fixture
     uses: ./.github/workflows/terraform-lint.yml
@@ -593,7 +614,7 @@ jobs:
     name: all-checks-passed
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, semgrep-org-rules, standards-org-semgrep, action-tests, scanned-upload]
+    needs: [workflow-lint, dependency-pins, standards, typescript-ci-pnpm, typescript-ci-shards, playwright-report-diff, terraform-lint-clean, terraform-lint-gates, terraform-lint-rules, terraform-policy-clean, terraform-policy-rules, semgrep-gate, semgrep-org-rules, standards-org-semgrep, action-tests, scanned-upload]
     if: always()
     steps:
       - name: Check out the all-needs-passed action

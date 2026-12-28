@@ -411,10 +411,7 @@ def test_playwright_job_runs_the_plain_command_without_shards() -> None:
 def test_playwright_shards_upload_their_blobs() -> None:
     """Each shard uploads its blob even when its tests fail, so the merged report shows the failures."""
     upload = step("playwright", "Upload the shard blob report")
-    assert upload["if"] == (
-        "always() && inputs.playwright-shards != 1 && steps.plan.outcome == 'success'"
-        " && steps.scanned-upload-tooling.outcome == 'success'"
-    )
+    assert upload["if"] == "always() && inputs.playwright-shards != 1 && steps.plan.outcome == 'success'"
     assert upload["with"]["name"] == "${{ steps.plan.outputs.artifact }}"
     assert upload["with"]["path"] == "${{ runner.temp }}/playwright-blobs/"
 

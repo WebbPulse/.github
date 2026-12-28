@@ -163,6 +163,17 @@ runs:
         output-credentials: true
         output-env-credentials: false
 
+    - name: Keep the region for the later steps
+      if: inputs.codeartifact-domain != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        REGION: ${{ inputs.aws-region || 'us-west-2' }}
+      run: |
+        set -euo pipefail
+        echo "AWS_REGION=$REGION" >> "$GITHUB_ENV"
+        echo "AWS_DEFAULT_REGION=$REGION" >> "$GITHUB_ENV"
+
     - name: Log in to CodeArtifact for npm
       id: codeartifact-npm
       if: inputs.codeartifact-domain != ''

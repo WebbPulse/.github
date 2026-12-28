@@ -112,7 +112,7 @@ on:
         description: "Command that starts the backend, run in working-directory in the background."
         type: string
         required: false
-        default: "uv run uvicorn app.composition.app:app --host 127.0.0.1 --port 8000"
+        default: "uv run --no-sync uvicorn app.composition.app:app --host 127.0.0.1 --port 8000"
       api-base-url:
         description: "Origin the backend answers on. Must match backend-start-command's host and port."
         type: string
@@ -628,6 +628,15 @@ jobs:
           aws-region: ${{ inputs.aws-region || 'us-west-2' }}
           output-credentials: true
           output-env-credentials: false
+
+      - name: Keep the region for the later steps
+        if: inputs.codeartifact-domain != ''
+        env:
+          REGION: ${{ inputs.aws-region || 'us-west-2' }}
+        run: |
+          set -euo pipefail
+          echo "AWS_REGION=$REGION" >> "$GITHUB_ENV"
+          echo "AWS_DEFAULT_REGION=$REGION" >> "$GITHUB_ENV"
 
       - name: Authenticate the CodeArtifact index for uv
         id: codeartifact-index
