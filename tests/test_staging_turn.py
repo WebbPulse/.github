@@ -1,4 +1,4 @@
-"""Behaviour of actions/staging-turn and the deploy jobs that wait on it (PLAT-1076)."""
+"""Behaviour of actions/staging-turn and the workflows that run it (PLAT-1076)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import sys
 import threading
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
 
@@ -29,62 +30,21 @@ OLDEST = "c" * 40
 NEWER = "d" * 40
 OWN_RUN = 900
 NOW = 1_800_000_000.0
-DEPLOY_JOBS = {
-    "lambda-api-deploy.yml": "deploy",
-    "spa-deploy.yml": "deploy",
-    "lambda-domains-deploy.yml": "deploy-images",
-}
-
-
-@dataclass
-class Clock:
-    """A clock that only moves when the wait sleeps.
-
-    Attributes:
-        now: The current time.
-        sleeps: Every sleep asked for.
-    """
-
-    now: float = NOW
-    sleeps: list[float] = field(default_factory=list[float])
-
-    def read(self) -> float:
-        """Return the current time.
-
-        Returns:
-            Seconds since the epoch.
-        """
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        """Move the clock on.
-
-        Args:
-            seconds: How far.
-        """
-        self.sleeps.append(seconds)
-        self.now += seconds
 
 
 @dataclass
 class FakeReader:
-    """Answers the wait from memory.
+    """Answers the judge from memory.
 
     Attributes:
         runs: The deploy runs on staging.
         suites: The suite checks by commit.
-        taken: Whether an earlier job of this run took the turn.
-        finishes_after: How many single-check reads say unfinished before one says finished.
-        errors: Errors to raise from the first reads, in turn.
-        listings: How many times the deploys were listed.
+        error: The error the first read raises, if any.
     """
 
     runs: list[subject.DeployRun] = field(default_factory=list[subject.DeployRun])
     suites: dict[str, list[subject.SuiteCheck]] = field(default_factory=dict[str, list[subject.SuiteCheck]])
-    taken: bool = False
-    finishes_after: int = 0
-    errors: list[Exception] = field(default_factory=list[Exception])
-    listings: int = 0
+    error: Exception | None = None
 
     def ancestors(self) -> list[str]:
         """List the commits before the deployed one.
@@ -92,17 +52,9 @@ class FakeReader:
         Returns:
             Two older commits, newest first.
         """
-        if self.errors:
-            raise self.errors.pop(0)
+        if self.error is not None:
+            raise self.error
         return [OLDER, OLDEST]
-
-    def turn_taken(self) -> bool:
-        """Tell whether the turn was taken.
-
-        Returns:
-            The configured answer.
-        """
-        return self.taken
 
     def deploys(self) -> list[subject.DeployRun]:
         """List the deploy runs.
@@ -110,7 +62,6 @@ class FakeReader:
         Returns:
             The configured runs.
         """
-        self.listings += 1
         return self.runs
 
     def checks(self, sha: str) -> list[subject.SuiteCheck]:
@@ -123,22 +74,6 @@ class FakeReader:
             The configured checks.
         """
         return self.suites.get(sha, [])
-
-    def check_finished(self, check_id: int) -> bool:
-        """Tell whether a check has finished, completing it once it has.
-
-        Args:
-            check_id: The check.
-
-        Returns:
-            True after finishes_after reads.
-        """
-        if self.finishes_after > 0:
-            self.finishes_after -= 1
-            return False
-        for sha, checks in self.suites.items():
-            self.suites[sha] = [suite("completed", check_id=check.check_id) if check.check_id == check_id else check for check in checks]
-        return True
 
 
 def deploy(sha: str, *, status: str = "completed", conclusion: str = "success", ago: float = 3600, run_id: int = 1) -> subject.DeployRun:
@@ -157,72 +92,63 @@ def deploy(sha: str, *, status: str = "completed", conclusion: str = "success", 
     return subject.DeployRun(run_id, "Deploy Backend", sha, status, conclusion if status == "completed" else "", NOW - ago)
 
 
-def suite(status: str, *, ago: float = 0, check_id: int = 5) -> subject.SuiteCheck:
+def suite(status: str, *, ago: float = 0) -> subject.SuiteCheck:
     """Build one suite check.
 
     Args:
         status: The check status.
         ago: How long ago it last changed, in seconds.
-        check_id: The check id.
 
     Returns:
         The check.
     """
-    return subject.SuiteCheck(check_id, status, NOW - ago, "https://example.test/run")
+    return subject.SuiteCheck(status, NOW - ago, "https://example.test/run")
 
 
-def run_wait(reader: FakeReader) -> tuple[bool, Clock, str]:
-    """Run the wait on a fake clock.
+def judge(reader: FakeReader, *, last: bool = False) -> tuple[bool, str]:
+    """Judge one turn at NOW.
 
     Args:
         reader: The answers.
+        last: Whether no later check follows.
 
     Returns:
-        Whether staging was free, the clock and the log.
+        Whether to hold, and the log line.
     """
-    clock = Clock()
-    lines: list[str] = []
-    free = subject.wait(reader, OWN_RUN, clock=clock.read, sleep=clock.sleep, log=lines.append)
-    return free, clock, "\n".join(lines)
+    return subject.judge(reader, OWN_RUN, NOW, last=last)
 
 
 def test_a_quiet_staging_is_free_at_once() -> None:
-    """A deploy with nothing older in flight waits for nothing."""
-    free, clock, _ = run_wait(FakeReader(runs=[deploy(OLDER)], suites={OLDER: [suite("completed", ago=60)]}))
-    assert free
-    assert clock.sleeps == []
+    """A deploy with nothing older in flight is not held."""
+    held, _ = judge(FakeReader(runs=[deploy(OLDER)], suites={OLDER: [suite("completed", ago=60)]}))
+    assert not held
 
 
 @pytest.mark.parametrize("sha", [OLDER, OLDEST])
 def test_the_suite_on_an_older_commit_finishes_first(sha: str) -> None:
-    """The deploy waits out the suite, reading only that check while it runs."""
-    reader = FakeReader(suites={sha: [suite("in_progress")]}, finishes_after=3)
-    free, clock, log = run_wait(reader)
-    assert free
-    assert clock.sleeps == [subject.POLL_SECONDS] * 4
-    assert reader.listings == 2
-    assert f"verifying older commit {sha[:7]}" in log
+    """An unfinished suite on any recent ancestor holds the deploy."""
+    held, line = judge(FakeReader(suites={sha: [suite("in_progress")]}))
+    assert held
+    assert f"verifying older commit {sha[:7]}" in line
 
 
-@pytest.mark.parametrize("status", ["queued", "pending", "in_progress"])
+@pytest.mark.parametrize("status", ["queued", "pending", "waiting", "in_progress"])
 def test_an_older_deploy_goes_first(status: str) -> None:
     """An unfinished deploy of an older commit is waited on."""
     hold = subject.find_hold(FakeReader(runs=[deploy(OLDER, status=status)]), OWN_RUN, NOW)
-    assert hold is not None
-    assert "still deploying older commit" in hold.reason
+    assert "still deploying older commit" in hold
 
 
 @pytest.mark.parametrize("run", [deploy(NEWER, status="in_progress"), deploy(SHA, status="in_progress"), deploy(OLDER, status="in_progress", run_id=OWN_RUN)])
 def test_only_older_commits_are_waited_on(run: subject.DeployRun) -> None:
     """A newer commit's deploy, a sibling's and this very run never hold it, so waits cannot deadlock."""
-    assert subject.find_hold(FakeReader(runs=[run]), OWN_RUN, NOW) is None
+    assert subject.find_hold(FakeReader(runs=[run]), OWN_RUN, NOW) == ""
 
 
 def test_a_suite_about_to_start_is_waited_on() -> None:
     """A deploy that just landed gets the time its suite needs to open its check."""
     hold = subject.find_hold(FakeReader(runs=[deploy(OLDER, ago=30)]), OWN_RUN, NOW)
-    assert hold is not None
-    assert "has not started yet" in hold.reason
+    assert "has not started yet" in hold
 
 
 @pytest.mark.parametrize(
@@ -236,38 +162,27 @@ def test_a_suite_about_to_start_is_waited_on() -> None:
 )
 def test_no_suite_is_expected(run: subject.DeployRun, checks: list[subject.SuiteCheck]) -> None:
     """A deploy that landed long ago, did not land or already has its verdict holds nothing."""
-    assert subject.find_hold(FakeReader(runs=[run], suites={OLDER: checks}), OWN_RUN, NOW) is None
+    assert subject.find_hold(FakeReader(runs=[run], suites={OLDER: checks}), OWN_RUN, NOW) == ""
 
 
-def test_a_second_deploy_job_of_the_same_run_goes_straight_on() -> None:
-    """One run takes one turn, however many deploy jobs it has."""
-    reader = FakeReader(suites={OLDER: [suite("in_progress")]}, taken=True)
-    free, clock, _ = run_wait(reader)
-    assert free
-    assert clock.sleeps == []
-
-
-def test_the_wait_runs_out_and_deploys_with_a_warning() -> None:
+def test_the_last_check_deploys_with_a_warning() -> None:
     """A suite that never ends delays the deploy, never blocks it."""
-    free, clock, log = run_wait(FakeReader(suites={OLDER: [suite("in_progress")]}, finishes_after=10_000))
-    assert not free
-    assert sum(clock.sleeps) <= subject.WAIT_SECONDS
-    assert "::warning::" in log
+    held, line = judge(FakeReader(suites={OLDER: [suite("in_progress")]}), last=True)
+    assert not held
+    assert line.startswith("::warning::")
 
 
-def test_a_failed_read_is_tried_again() -> None:
-    """An outage is waited through."""
-    free, clock, _ = run_wait(FakeReader(errors=[subject.ReadError("HTTP 502")]))
-    assert free
-    assert clock.sleeps == [subject.POLL_SECONDS]
+def test_an_outage_holds_until_the_next_check() -> None:
+    """A read GitHub may answer later is asked again."""
+    held, _ = judge(FakeReader(error=subject.ReadError("HTTP 502")))
+    assert held
 
 
 def test_a_refused_read_deploys_at_once() -> None:
-    """A token that may not read never will, so the wait does not burn its whole time."""
-    free, clock, log = run_wait(FakeReader(errors=[subject.RefusedError("HTTP 403")]))
-    assert not free
-    assert clock.sleeps == []
-    assert "::warning::" in log
+    """A token that may not read never will, so the deploy is not held for it."""
+    held, line = judge(FakeReader(error=subject.RefusedError("HTTP 403")))
+    assert not held
+    assert line.startswith("::warning::")
 
 
 class ApiHandler(http.server.BaseHTTPRequestHandler):
@@ -335,7 +250,6 @@ def test_the_reader_parses_what_github_answers(api: str) -> None:
     """Commits, deploys, checks and jobs come back typed and filtered."""
     run = {"id": 1, "name": "Deploy Backend", "head_sha": OLDER, "status": "completed", "conclusion": "success", "updated_at": "2027-01-15T08:00:00Z"}
     check = {
-        "id": 5,
         "status": "completed",
         "started_at": "2027-01-15T07:00:00Z",
         "completed_at": "2027-01-15T08:00:00Z",
@@ -344,17 +258,13 @@ def test_the_reader_parses_what_github_answers(api: str) -> None:
     }
     ApiHandler.answers = {
         "/repos/o/r/commits?": (200, {}, [{"sha": SHA}, {"sha": OLDER}]),
-        "/repos/o/r/actions/runs?": (200, {}, {"workflow_runs": [run, {**run, "id": 2, "name": "CI"}]}),
-        f"/repos/o/r/commits/{OLDER}/check-runs": (200, {}, {"check_runs": [check, {**check, "id": 6, "app": {"slug": "other"}}]}),
-        "/repos/o/r/check-runs/5": (200, {}, check),
-        f"/repos/o/r/actions/runs/{OWN_RUN}/jobs": (200, {}, {"jobs": [{"name": f"Deploy / {subject.TURN_JOB}", "conclusion": "success"}]}),
+        "/repos/o/r/actions/runs?": (200, {}, {"workflow_runs": [run, {**run, "id": 2, "name": "CI"}, {**run, "id": 3, "event": "pull_request"}]}),
+        f"/repos/o/r/commits/{OLDER}/check-runs": (200, {}, {"check_runs": [check, {**check, "app": {"slug": "other"}}]}),
     }
     reader = github_reader(api)
     assert reader.ancestors() == [OLDER]
     assert reader.deploys() == [subject.DeployRun(1, "Deploy Backend", OLDER, "completed", "success", NOW)]
-    assert reader.checks(OLDER) == [subject.SuiteCheck(5, "completed", NOW, "https://example.test/run")]
-    assert reader.check_finished(5)
-    assert reader.turn_taken()
+    assert reader.checks(OLDER) == [subject.SuiteCheck("completed", NOW, "https://example.test/run")]
 
 
 @pytest.mark.parametrize(
@@ -368,7 +278,7 @@ def test_the_reader_parses_what_github_answers(api: str) -> None:
     ],
 )
 def test_refusals_are_told_apart_from_outages(api: str, status: int, headers: dict[str, str], error: type[Exception]) -> None:
-    """Only an answer that will not change ends the wait early."""
+    """Only an answer that will not change ends the turn early."""
     ApiHandler.answers = {"/repos/o/r/commits": (status, headers, {})}
     with pytest.raises(error):
         github_reader(api).ancestors()
@@ -400,33 +310,50 @@ def workflow_jobs(name: str) -> dict[str, dict[str, object]]:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"]
 
 
-@pytest.mark.parametrize(("name", "job"), DEPLOY_JOBS.items())
-def test_every_shared_deploy_takes_a_turn_first(name: str, job: str) -> None:
-    """The deploy job hangs off the turn, runs whatever the turn said and the turn never fails the run."""
-    jobs = workflow_jobs(name)
-    turn = jobs["staging-turn"]
-    needs = jobs[job]["needs"]
-    assert needs == "staging-turn" or (isinstance(needs, list) and "staging-turn" in needs)
-    assert "!cancelled()" in str(jobs[job]["if"])
-    assert "staging-turn" not in str(jobs[job]["if"])
-    assert turn["name"] == subject.TURN_JOB
-    assert turn["continue-on-error"] is True
-    assert turn["permissions"] == {"contents": "read"}
-    assert isinstance(turn["timeout-minutes"], int)
-    assert turn["timeout-minutes"] * 60 > subject.WAIT_SECONDS + subject.POLL_SECONDS
+@pytest.mark.parametrize(("status", "last", "held"), [("in_progress", [], "true"), ("in_progress", ["--last"], "false"), ("completed", [], "false")])
+def test_the_command_writes_its_verdict(  # noqa: PLR0913, PLR0917
+    api: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, last: list[str], held: str
+) -> None:
+    """The step output tells the workflow whether to check again."""
+    check = {"status": status, "started_at": "2027-01-15T07:00:00Z", "app": {"slug": "github-actions"}}
+    ApiHandler.answers = {
+        "/repos/o/r/commits?": (200, {}, [{"sha": SHA}, {"sha": OLDER}]),
+        f"/repos/o/r/commits/{OLDER}/check-runs": (200, {}, {"check_runs": [check]}),
+    }
+    output = tmp_path / "output"
+    monkeypatch.setenv("GITHUB_API_URL", api)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    assert subject.main(["--repository", "o/r", "--sha", SHA, "--run-id", "1", "--workflows", "[]", *last]) == 0
+    assert output.read_text(encoding="utf-8") == f"held={held}\n"
 
 
-@pytest.mark.parametrize("name", DEPLOY_JOBS)
-def test_only_a_push_to_staging_waits(name: str) -> None:
-    """Production and hand-dispatched deploys never wait."""
-    condition = str(workflow_jobs(name)["staging-turn"]["if"])
-    assert "github.event_name == 'push' && github.ref_name == 'staging'" in condition
+def test_each_check_follows_a_held_one_and_only_the_last_gives_up() -> None:
+    """The first check needs no timer, later ones run only while held, and the last never holds."""
+    jobs = workflow_jobs("staging-turn.yml")
+    names = [f"check-{index}" for index in range(len(jobs))]
+    assert list(jobs) == names
+    assert jobs["check-0"]["with"] == {"timer": False}
+    for before, name in pairwise(names):
+        assert jobs[name]["needs"] == before
+        assert jobs[name]["if"] == f"needs.{before}.outputs.held == 'true'"
+        assert jobs[name].get("with") == ({"last": True} if name == names[-1] else None)
+    assert {str(job["uses"]) for job in jobs.values()} == {"./.github/workflows/staging-turn-check.yml"}
 
 
-def test_the_e2e_step_knows_the_deploy_jobs_by_name() -> None:
-    """The supersede step matches the names the shared deploy jobs really have."""
+def test_a_check_holds_no_role_and_never_fails_the_deploy() -> None:
+    """The check reads only, binds the timer alone and keeps the name the e2e supersede step skips."""
+    check = workflow_jobs("staging-turn-check.yml")["check"]
+    assert check["permissions"] == {"contents": "read"}
+    assert check["continue-on-error"] is True
+    assert check["environment"] == "${{ inputs.timer && 'staging-turn' || '' }}"
     script = (WORKFLOWS / "e2e.yml").read_text(encoding="utf-8")
-    for name, job in DEPLOY_JOBS.items():
-        title = str(workflow_jobs(name)[job]["name"]).replace("${{ inputs.environment }}", "staging")
-        assert title in script
-        assert name.removesuffix(".yml") in script
+    assert f'endswith(" / {check["name"]}")' in script
+
+
+def test_only_a_push_to_staging_is_judged() -> None:
+    """Elsewhere the check job still succeeds, so jobs that need it are not skipped."""
+    steps = workflow_jobs("staging-turn-check.yml")["check"]["steps"]
+    assert isinstance(steps, list)
+    turn = next(step for step in steps if step.get("id") == "turn")
+    assert turn["if"] == "github.event_name == 'push' && github.ref_name == 'staging'"
+    assert steps[0]["if"] == "github.event_name != 'push' || github.ref_name != 'staging'"

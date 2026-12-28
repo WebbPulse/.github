@@ -835,10 +835,14 @@ jobs:
             fi
 
             ACTIVE=""
+            HISTORY=""
             for ATTEMPT in $(seq 1 "$SETTLE_ATTEMPTS"); do
+              if [ -z "$HISTORY" ]; then
+                HISTORY=$(gh api "repos/${REPOSITORY}/commits?sha=${SHA}&per_page=100" | jq -ce 'map(.sha)') || HISTORY=""
+              fi
               if ! ACTIVE=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${FALLBACK_BRANCH}&per_page=100" \
-                | jq -r --argjson names "$NAMES_JSON" --arg sha "$SHA" \
-                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
+                | jq -r --argjson names "$NAMES_JSON" --argjson history "${HISTORY:-null}" --arg sha "$SHA" \
+                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and ($history == null or (.head_sha as $head | $history | index($head))) and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
                 ACTIVE="the runs list, which the GitHub API refused"
               fi
               if [ -z "$ACTIVE" ]; then
@@ -1533,12 +1537,13 @@ jobs:
           URL="${E2E_API_BASE_URL%/}${HEALTH_PATH}"
 
           backend_skipped_since() {
-            local deployed="$1" newest
+            local deployed="$1" newest history
             [ -n "$BACKEND_DEPLOY_WORKFLOW" ] || return 1
             [ "$(gh api "repos/${REPOSITORY}/compare/${deployed}...${TARGET_SHA}" --jq '.status' 2>/dev/null || true)" = "ahead" ] || return 1
+            history=$(gh api "repos/${REPOSITORY}/commits?sha=${TARGET_SHA}&per_page=100" 2>/dev/null | jq -ce 'map(.sha)') || return 1
             newest=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&per_page=100" 2>/dev/null \
-              | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" \
-                '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
+              | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" --argjson history "$history" \
+                '[.workflow_runs[] | select(.name == $name and (.head_sha as $sha | $history | index($sha)))] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
             [ "$newest" = "${deployed} completed success" ]
           }
 
@@ -2641,44 +2646,37 @@ jobs:
             | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" \
               '[.workflow_runs[]
                 | select(.head_sha != $sha
+                    and .event != "pull_request" and .event != "pull_request_target"
                     and (.name as $name | $names | index($name))
                     and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
                     and .conclusion != "skipped")]
                | sort_by(.created_at, .id)
                | .[]
-               | "\(.head_sha) \(.id) \(.conclusion // .status) \((.path // "-") | split("@")[0]) \(.name) run \(.id)"'); then
+               | "\(.head_sha) \(.id) \(.conclusion // .status) \(.name) run \(.id)"'); then
             echo "::warning::GitHub did not list the deploy runs on ${BRANCH}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
             exit 0
           fi
 
           changed_environment() {
-            local run_id="$1" outcome="$2" path="$3" sha="$4" started file
+            local run_id="$1" outcome="$2" started
             if [ "$outcome" = "success" ]; then
               return 0
             fi
             if ! started=$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
-              | jq -er '[.jobs[]
-                  | select((.name | test("(^| / )(Deploy to staging|Build and deploy the SPA|Deploy and smoke test the domain images)$"))
-                      and .conclusion != "skipped"
-                      and ((.steps // []) | length) > 0)]
-                 | length'); then
+              | jq -er 'if .total_count > (.jobs | length) then 1 else
+                  [.jobs[]
+                    | select((.name | endswith(" / Wait for the staging suite") | not)
+                        and .conclusion != "skipped"
+                        and ((.steps // []) | length) > 0)]
+                  | length end'); then
               return 0
             fi
-            if [ "$started" -gt 0 ]; then
-              return 0
-            fi
-            if ! file=$(gh api -H "Accept: application/vnd.github.raw+json" "repos/${REPOSITORY}/contents/${path}?ref=${sha}"); then
-              return 0
-            fi
-            if grep -qE 'uses: WebbPulse/\.github/\.github/workflows/(lambda-api-deploy|lambda-domains-deploy|spa-deploy)\.yml@' <<<"$file"; then
-              return 1
-            fi
-            return 0
+            [ "$started" -gt 0 ]
           }
 
           COMPARED=0
           declare -A STATUSES=()
-          while read -r OTHER RUN_ID OUTCOME WORKFLOW_PATH DEPLOY; do
+          while read -r OTHER RUN_ID OUTCOME DEPLOY; do
             if [ -z "$OTHER" ]; then
               continue
             fi
@@ -2698,8 +2696,8 @@ jobs:
               STATUSES[$OTHER]="$STATUS"
             fi
             if [ "${STATUSES[$OTHER]}" = "ahead" ]; then
-              if ! changed_environment "$RUN_ID" "$OUTCOME" "$WORKFLOW_PATH" "$OTHER"; then
-                echo "${DEPLOY} of newer commit ${OTHER} has not changed ${E2E_ENVIRONMENT}: its deploy job never started."
+              if ! changed_environment "$RUN_ID" "$OUTCOME"; then
+                echo "${DEPLOY} of newer commit ${OTHER} has not changed ${E2E_ENVIRONMENT}: no job past its staging turn started."
                 continue
               fi
               echo "::notice::${DEPLOY} deployed ${OTHER}, a newer commit on ${BRANCH}, so ${E2E_ENVIRONMENT} no longer holds ${TARGET_SHA}. This run publishes a neutral check; the newer commit's run publishes the real result."
