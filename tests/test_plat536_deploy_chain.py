@@ -190,16 +190,17 @@ def run_matrix(tmp_path: Path, domains: list[str]) -> dict[str, str]:
     return dict(pairs)
 
 
-def test_a_deploy_reaches_the_smoke_test_in_three_jobs_in_series() -> None:
-    """Resolve, build and deploy are the whole chain, whatever the number of domains."""
-    assert chain_length(DEPLOY_CHAIN_END, frozenset()) == MAX_DEPLOY_CHAIN
+def test_a_deploy_reaches_the_smoke_test_in_three_jobs_and_a_staging_turn() -> None:
+    """Resolve, build and deploy are the whole chain but for the turn, which only a staging push takes."""
+    assert chain_length(DEPLOY_CHAIN_END, frozenset()) == MAX_DEPLOY_CHAIN + 1
     assert needs("build-images") == ["resolve-env"]
-    assert needs(DEPLOY_CHAIN_END) == ["resolve-env", "build-images"]
+    assert needs("staging-turn") == ["resolve-env", "build-images"]
+    assert needs(DEPLOY_CHAIN_END) == ["resolve-env", "build-images", "staging-turn"]
 
 
 def test_the_plane_follow_up_hangs_off_the_deploy_job() -> None:
     """The opt in plane jobs add at most two hops after the deploy."""
-    assert chain_length("deploy-new-functions", frozenset()) == MAX_DEPLOY_CHAIN + 2
+    assert chain_length("deploy-new-functions", frozenset()) == MAX_DEPLOY_CHAIN + 3
     assert needs("new-functions") == ["resolve-env", DEPLOY_CHAIN_END]
 
 

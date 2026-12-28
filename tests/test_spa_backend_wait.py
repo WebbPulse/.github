@@ -888,7 +888,7 @@ def jobs() -> dict[str, dict[str, object]]:
 def test_the_deploy_waits_on_the_backend_job_and_never_runs_after_it_fails() -> None:
     """The deploy needs the wait and runs only when it passed or was skipped for an empty input."""
     deploy = jobs()["deploy"]
-    assert deploy["needs"] == "wait-backend"
+    assert deploy["needs"] == ["wait-backend", "staging-turn"]
     condition = str(deploy["if"])
     assert "needs.wait-backend.result == 'success'" in condition
     assert "needs.wait-backend.result == 'skipped'" in condition
