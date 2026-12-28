@@ -443,11 +443,11 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `enforce-bundle-budget` | boolean | `false` | Deprecated since 3.103.0 (PLAT-623): accepted, has no effect, and prints a notice. A bundle breach (CLI exit 1) is always a warning. Exit 2, a broken budget file or a missing manifest, and a missing CLI always fail. Since 3.98.0. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
-| `playwright-shards` | number | `1` | Parallel jobs for `playwright-command`, 1 to 8. 1 keeps the single `Playwright end to end tests` job. Above 1, `Playwright end to end tests (shard i of n)` jobs run `playwright-command` with `--shard=i/n --reporter=list,blob`, each uploading its own `test-results/` as `<report name>-shard-<i>`, and a `Playwright report` job runs `playwright merge-reports --reporter=html` and uploads the one report under the usual report name. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
+| `playwright-shards` | number | `1` | Parallel jobs for `playwright-command`, 1 to 8. 1 keeps the single `Playwright end to end tests` job. Above 1, `Playwright end to end tests (shard i of n)` jobs run `playwright-command` with `--shard=i/n --reporter=list,blob`, and a `Playwright report` job runs `playwright merge-reports --reporter=html`. Since 3.186.0 (SEC-89) neither the shards' `test-results/` nor the merged report is uploaded. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
 | `playwright-uv-project` | string | `""` | Directory, from the repository root, of a Python project the end to end server runs from. When set, the `playwright` job installs the uv the shared Python CI pins (setup-uv at the same commit and version), runs `uv sync --locked` there before the browsers install, and leaves `uv` on `PATH` for the Playwright command or its `webServer`. Empty installs no Python. Since 3.72.0 (PLAT-464). |
 | `playwright-python-version` | string | `""` | Python version uv provisions for `playwright-uv-project`. Empty lets uv choose from the project's `.python-version` or `requires-python`. Since 3.72.0 (PLAT-464). |
-| `playwright-report-name` | string | `""` | Artifact name for the `playwright` job's upload of `playwright-report/` and `test-results/` (traces from `trace: 'retain-on-failure'`) under `working-directory`. Empty derives `playwright-report-<working-directory>`, with every run of characters outside letters, digits, `.`, `-` and `_` turned into one `-` (`frontend/dashboard` uploads `playwright-report-frontend-dashboard`), so two calls from different directories in one run never collide. Set it when one caller runs the job more than once from the same directory, as in a matrix. Since 3.88.0 (PLAT-407); before, every call uploaded `playwright-report/` alone as `playwright-report`. |
+| `playwright-report-name` | string | `""` | Has no effect since 3.186.0 (SEC-89): the report and traces are not uploaded, because Playwright runs with the job's AWS credentials in its environment and nothing scanned them. Before, the artifact name for the `playwright` job's upload of `playwright-report/` and `test-results/` (traces from `trace: 'retain-on-failure'`) under `working-directory`. Empty derives `playwright-report-<working-directory>`, with every run of characters outside letters, digits, `.`, `-` and `_` turned into one `-` (`frontend/dashboard` uploads `playwright-report-frontend-dashboard`), so two calls from different directories in one run never collide. Set it when one caller runs the job more than once from the same directory, as in a matrix. Since 3.88.0 (PLAT-407); before, every call uploaded `playwright-report/` alone as `playwright-report`. |
 | `build-env-json` | string | `{}` | JSON object of build variables, for example `VITE_` values. |
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
@@ -3082,8 +3082,10 @@ By default the local suite reports without blocking:
 A product that wants a red local suite to block its pull requests sets
 `fail-on-suite-failure: true` and adds the calling job to `all-checks-passed`'s `needs`. The
 last step then exits non-zero for any suite outcome other than success, after the check run,
-the junit report, the browser artifacts and the stack logs are published, so the job and the
-aggregator go red together with the check run. Without the input, a calling job in the
+the junit report and the stack logs are published, so the job and the aggregator go red
+together with the check run. The browser artifacts (traces and screenshots) are not uploaded
+since 3.186.0 (SEC-89): the suite runs with credentials in its environment and nothing
+scanned them. Without the input, a calling job in the
 aggregator's `needs` stays green on a red suite and the pull request looks mergeable.
 
 The check run is created through the API under `check-name`, so it is not one of the job's own

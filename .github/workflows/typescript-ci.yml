@@ -232,7 +232,8 @@ on:
         default: ""
       playwright-report-name:
         description: >-
-          Artifact name for the Playwright report and test-results. Empty, the default,
+          Artifact name for the Playwright report and test-results. Unused since
+          3.186.0 (SEC-89), which stopped uploading them unscanned. Empty, the default,
           derives playwright-report-<working-directory> with every character outside
           letters, digits, dot, dash and underscore turned into a dash, so two calls
           with different working directories in one run upload distinct artifacts. Set
@@ -854,17 +855,6 @@ jobs:
           retention-days: 1
           if-no-files-found: warn
 
-      - name: Upload the Playwright report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ inputs.playwright-shards == 1 && steps.report-name.outputs.name || format('{0}-shard-{1}', steps.report-name.outputs.name, matrix.shard) }}
-          path: |
-            ${{ inputs.working-directory }}/playwright-report/
-            ${{ inputs.working-directory }}/test-results/
-          retention-days: 7
-          if-no-files-found: ignore
-
       - name: Upload the shard blob report
         if: always() && inputs.playwright-shards != 1 && steps.plan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -993,15 +983,6 @@ jobs:
           MERGE_COMMAND: ${{ steps.plan.outputs.command }}
           PLAYWRIGHT_HTML_OPEN: never
         run: eval "$MERGE_COMMAND"
-
-      - name: Upload the Playwright report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.report-name.outputs.name }}
-          path: ${{ inputs.working-directory }}/playwright-report/
-          retention-days: 7
-          if-no-files-found: ignore
 
       - name: Put the CI tooling back for the post steps
         if: always()

@@ -386,7 +386,7 @@ def test_playwright_job_keeps_its_name_without_shards() -> None:
 
 
 def test_playwright_job_runs_the_plain_command_without_shards() -> None:
-    """Without shards the command, report and artifact name are what they were before."""
+    """Without shards the command is what it was before."""
     plan = step("playwright", "Plan the shard")
     assert plan["if"] == "inputs.playwright-shards != 1"
     assert "playwright-shard" in plan["run"]
@@ -397,12 +397,6 @@ def test_playwright_job_runs_the_plain_command_without_shards() -> None:
     )
     assert run["env"]["PLAYWRIGHT_BLOB_OUTPUT_DIR"] == (
         "${{ inputs.playwright-shards != 1 && format('{0}/playwright-blobs', runner.temp) || '' }}"
-    )
-    report = step("playwright", "Upload the Playwright report")
-    assert report["if"] == "always()"
-    assert report["with"]["name"] == (
-        "${{ inputs.playwright-shards == 1 && steps.report-name.outputs.name || "
-        "format('{0}-shard-{1}', steps.report-name.outputs.name, matrix.shard) }}"
     )
     for tooling in ("Resolve the tooling ref", "Check out the CI tooling", "Move the shard tooling out of the workspace"):
         assert "if" not in step("playwright", tooling)
@@ -417,17 +411,15 @@ def test_playwright_shards_upload_their_blobs() -> None:
 
 
 def test_playwright_report_job() -> None:
-    """The report job merges the shards into one HTML report under the usual name."""
+    """The report job merges the shards into one HTML report."""
     job = jobs()["playwright-report"]
     assert job["name"] == "Playwright report"
     assert job["needs"] == ["playwright"]
     assert "inputs.playwright-shards != 1" in job["if"]
     assert "always()" in job["if"]
-    sequence = ["Name the Playwright report", "Plan the merge", "Download the shard reports", "Merge the Playwright reports", "Upload the Playwright report"]
+    sequence = ["Name the Playwright report", "Plan the merge", "Download the shard reports", "Merge the Playwright reports"]
     assert [name for name in names("playwright-report") if name in sequence] == sequence
     assert "playwright-merge" in step("playwright-report", "Plan the merge")["run"]
-    upload = step("playwright-report", "Upload the Playwright report")["with"]
-    assert upload["name"] == "${{ steps.report-name.outputs.name }}"
     assert step("playwright-report", "Name the Playwright report")["run"] == step("playwright", "Name the Playwright report")["run"]
 
 
