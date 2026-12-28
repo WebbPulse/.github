@@ -619,6 +619,58 @@ def test_an_open_release_of_an_older_commit_is_superseded() -> None:
     assert planner.matrix([decision])[0]["supersede"] is True
 
 
+@pytest.mark.parametrize(
+    ("age", "statuses", "outcome"),
+    [
+        (timedelta(minutes=5), [], "release-open"),
+        (timedelta(minutes=9, seconds=59), ["completed"], "release-open"),
+        (timedelta(minutes=10), ["completed"], "due"),
+        (timedelta(minutes=60), ["completed", "in_progress"], "release-open"),
+        (timedelta(minutes=60), ["queued"], "release-open"),
+        (timedelta(minutes=60), ["completed"], "due"),
+        (timedelta(hours=1, minutes=59), ["in_progress"], "release-open"),
+        (timedelta(hours=2), ["in_progress"], "due"),
+    ],
+)
+def test_a_release_still_being_checked_is_not_superseded(
+    age: timedelta, statuses: list[str], outcome: str
+) -> None:
+    """A newer good commit waits for a release whose checks are running, up to two hours."""
+    opened = pull(7, "release/2026-12-08-aaaaaaa", OLD) | {"created_at": (NOW - age).isoformat()}
+    found = {"check_runs": [{"status": status} for status in statuses]}
+    api = FakeGitHub(
+        responses(pulls=[opened])
+        | green(NEW)
+        | {f"repos/{REPO}/commits/{OLD}/check-runs?per_page=100&page=1": found}
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == outcome
+    assert decision.supersede is (outcome == "due")
+
+
+def test_an_unfinished_check_on_a_later_page_protects_the_release() -> None:
+    """Every page of check runs is read before a release counts as finished."""
+    opened = pull(7, "release/2026-12-08-aaaaaaa", OLD) | {
+        "created_at": (NOW - timedelta(minutes=60)).isoformat()
+    }
+    path = f"repos/{REPO}/commits/{OLD}/check-runs?per_page=100&page="
+    api = FakeGitHub(
+        responses(pulls=[opened])
+        | green(NEW)
+        | {
+            f"{path}1": {"check_runs": [{"status": "completed"}] * 100},
+            f"{path}2": {"check_runs": [{"status": "queued"}]},
+        }
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == "release-open"
+    assert "#7 at aaaaaaa is still being checked" in decision.detail
+
+
 def test_an_open_release_newer_than_the_last_good_commit_is_not_rolled_back() -> None:
     """A release someone pinned to a newer commit is never replaced by an older one."""
     api = FakeGitHub(responses(pulls=[pull(7, "release/2026-12-09-ccccccc", NEW)]) | green(MIDDLE))

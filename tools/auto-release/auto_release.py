@@ -211,6 +211,9 @@ REVIEW_PAGE_SIZE = 100
 COMMIT_FILE_LIMIT = 3000
 COMPARE_FILE_LIMIT = 300
 MERGE_PARENTS = 2
+CHECK_RUNS_PAGE = 100
+RELEASE_STARTING = timedelta(minutes=10)
+RELEASE_IN_FLIGHT = timedelta(hours=2)
 WORKFLOW_FILE = "auto-release.yml"
 PACIFIC = ZoneInfo("America/Los_Angeles")
 FIRST_PASS_FROM = time(4, 0)
@@ -1351,6 +1354,48 @@ def released_today(
     return None
 
 
+def release_in_flight(
+    api: GitHub, repository: str, pull: dict[str, object], now: datetime
+) -> bool:
+    """Say whether an open release is still being checked, so nothing may replace it yet.
+
+    Checks take a moment to appear on a new pull request, so one younger than
+    `RELEASE_STARTING` counts as in flight whatever its head carries. After
+    `RELEASE_IN_FLIGHT` a check that never finished no longer protects the release, or one
+    stuck run would keep a fix from being released.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        pull: The open release pull request.
+        now: The current time, aware.
+
+    Returns:
+        True while the release may still merge on its own.
+    """
+    created = pull.get("created_at")
+    if not isinstance(created, str):
+        return False
+    age = now - datetime.fromisoformat(created)
+    if age < RELEASE_STARTING:
+        return True
+    if age >= RELEASE_IN_FLIGHT:
+        return False
+    head = str(_nested(pull, "head", "sha"))
+    page = 1
+    while True:
+        body = _as_dict(
+            api.get(f"repos/{repository}/commits/{head}/check-runs?per_page=100&page={page}"),
+            "check-runs",
+        )
+        runs = _as_list(body.get("check_runs", []), "check-runs")
+        if any(run.get("status") != "completed" for run in runs):
+            return True
+        if len(runs) < CHECK_RUNS_PAGE:
+            return False
+        page += 1
+
+
 def rejected_releases(api: GitHub, repository: str) -> dict[str, int]:
     """Find the release commits whose release pull request was closed without merging.
 
@@ -1681,6 +1726,14 @@ def plan_repository(
                 "release-open",
                 f"Release pull request #{pull.get('number')} already pins "
                 f"{str(head)[:7]}; {chosen.sha[:7]} is the last known good commit.",
+                left_behind=tuple(left_behind),
+            )
+        if release_in_flight(api, repository, pull, now):
+            return Decision(
+                repository,
+                "release-open",
+                f"Release pull request #{pull.get('number')} at {str(head)[:7]} is still being "
+                f"checked, so {chosen.sha[:7]} waits for it.",
                 left_behind=tuple(left_behind),
             )
         supersede = True

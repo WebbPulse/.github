@@ -5557,8 +5557,8 @@ the night it is good.
 | --- | --- |
 | `up-to-date` | `main` already has every `staging` commit. |
 | `no-green-commit` | None of the newest 30 `staging` commits `main` lacks is known good. Nothing is opened or commented. |
-| `release-open` | A `staging` pull request into `main` is open, or an open `release/*` pull request already pins the chosen commit or a newer one. |
-| `due` | The chosen commit is released under the title `<KEY-N>: Release <YYYY-MM-DD>`. When an open release pins an older commit, it is superseded. |
+| `release-open` | A `staging` pull request into `main` is open, or an open `release/*` pull request already pins the chosen commit or a newer one. Since 3.189.0, also while an open `release/*` pull request of an older commit is still being checked: any check run on its head is unfinished, or it is under 10 minutes old. After 2 hours an unfinished check no longer protects it. |
+| `due` | The chosen commit is released under the title `<KEY-N>: Release <YYYY-MM-DD>`. When an open release pins an older commit and its checks have finished, it is superseded. |
 | `error`, `rate-limited` | A request failed. The run goes on with the other repositories and fails at the end. A rate limit refusal stops every later request at once, with no retry, so the run never spends the budget other workflows share. |
 
 ### Releasing
