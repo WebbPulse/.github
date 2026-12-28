@@ -819,170 +819,12 @@ jobs:
             --count "$SHARD_COUNT" \
             --working-directory "$WORKING_DIRECTORY"
 
-      - name: Add the JSON reporter to the Playwright tests
-        id: affected-playwright
-        if: inputs.affected-tests == 'report'
-        continue-on-error: true
-        env:
-          PLAYWRIGHT_COMMAND: ${{ inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command }}
-          SHARD_INDEX: ${{ matrix.shard }}
-          SHARD_COUNT: ${{ inputs.playwright-shards }}
-          WORKING_DIRECTORY: ${{ inputs.working-directory }}
-        run: |
-          set -euo pipefail
-          python3 "$RUNNER_TEMP/affected-tests/affected_tests.py" playwright-command \
-            --command "$PLAYWRIGHT_COMMAND" \
-            --shard "$SHARD_INDEX" \
-            --count "$SHARD_COUNT" \
-            --json-dir "$RUNNER_TEMP/affected-playwright" \
-            --working-directory "$WORKING_DIRECTORY"
-
       - name: Run Playwright tests
         id: playwright
         env:
-          PLAYWRIGHT_COMMAND: ${{ steps.affected-playwright.outputs.command || (inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command) }}
+          PLAYWRIGHT_COMMAND: ${{ inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command }}
           PLAYWRIGHT_BLOB_OUTPUT_DIR: ${{ inputs.playwright-shards != 1 && format('{0}/playwright-blobs', runner.temp) || '' }}
-          PLAYWRIGHT_JSON_OUTPUT_FILE: ${{ steps.affected-playwright.outputs.json-file }}
         run: eval "$PLAYWRIGHT_COMMAND"
-
-      - name: Upload the Playwright JSON report
-        if: always() && steps.affected-playwright.outcome == 'success' && steps.playwright.outcome != 'skipped'
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.affected-playwright.outputs.artifact }}
-          path: ${{ steps.affected-playwright.outputs.json-file }}
-          retention-days: 1
-          if-no-files-found: warn
-
-      - name: Upload the shard blob report
-        if: always() && inputs.playwright-shards != 1 && steps.plan.outcome == 'success'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.plan.outputs.artifact }}
-          path: ${{ runner.temp }}/playwright-blobs/
-          retention-days: 1
-          if-no-files-found: ignore
-
-      - name: Put the CI tooling back for the post steps
-        if: always()
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          if [ -d "$RUNNER_TEMP/typescript-ci-tooling-action" ]; then
-            rm -rf .typescript-ci-tooling
-            mv "$RUNNER_TEMP/typescript-ci-tooling-action" .typescript-ci-tooling
-          fi
-
-  playwright-report:
-    name: Playwright report
-    needs: [playwright]
-    if: always() && inputs.run-playwright && inputs.playwright-shards != 1 && needs.playwright.result != 'cancelled' && needs.playwright.result != 'skipped'
-    runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-    defaults:
-      run:
-        working-directory: ${{ inputs.working-directory }}
-    steps:
-      - name: Name the Playwright report
-        id: report-name
-        working-directory: .
-        env:
-          REPORT_NAME: ${{ inputs.playwright-report-name }}
-          WORKING_DIRECTORY: ${{ inputs.working-directory }}
-        run: |
-          set -euo pipefail
-          name="$REPORT_NAME"
-          if [ -z "$name" ]; then
-            suffix="$(printf '%s' "$WORKING_DIRECTORY" | sed -E 's#^(\./)+##; s#[^A-Za-z0-9._-]+#-#g; s#^[-.]+##; s#[-.]+$##')"
-            name="playwright-report${suffix:+-$suffix}"
-          fi
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Resolve the tooling ref
-        id: tooling-ref
-        shell: bash
-        env:
-          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$TOOLING_REF" ]; then
-            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
-            exit 1
-          fi
-          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the CI tooling
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: WebbPulse/.github
-          ref: ${{ steps.tooling-ref.outputs.ref }}
-          path: .typescript-ci-tooling
-          sparse-checkout: |
-            /actions/typescript-ci-setup/
-            /tools/test-shards/
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Move the shard tooling out of the workspace
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          mv .typescript-ci-tooling/tools/test-shards "$RUNNER_TEMP/test-shards"
-
-      - name: Set up Node.js and install dependencies
-        uses: ./.typescript-ci-tooling/actions/typescript-ci-setup
-        with:
-          working-directory: ${{ inputs.working-directory }}
-          node-version: ${{ inputs.node-version }}
-          package-manager: ${{ inputs.package-manager }}
-          cache-dependency-path: ${{ inputs.cache-dependency-path }}
-          install-command: ${{ inputs.install-command }}
-          codeartifact-domain: ${{ inputs.codeartifact-domain }}
-          codeartifact-repository: ${{ inputs.codeartifact-repository }}
-          codeartifact-namespace: ${{ inputs.codeartifact-namespace }}
-          aws-region: ${{ inputs.aws-region }}
-          role-to-assume: ${{ secrets.role-to-assume }}
-          ci-aws-role-arn: ${{ vars.CI_AWS_ROLE_ARN }}
-          codeartifact-read-role-arn: ${{ vars.CODEARTIFACT_READ_ROLE_ARN }}
-          codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
-          codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
-      - name: Move the CI tooling out of the workspace
-        working-directory: ${{ github.workspace }}
-        run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
-
-
-      - name: Plan the merge
-        id: plan
-        env:
-          WORKING_DIRECTORY: ${{ inputs.working-directory }}
-        run: |
-          set -euo pipefail
-          python3 "$RUNNER_TEMP/test-shards/test_shards.py" playwright-merge \
-            --blob-dir "$RUNNER_TEMP/playwright-blobs" \
-            --working-directory "$WORKING_DIRECTORY" \
-            --workspace "$GITHUB_WORKSPACE"
-
-      - name: Download the shard reports
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ${{ steps.plan.outputs.pattern }}
-          path: ${{ runner.temp }}/playwright-blobs
-          merge-multiple: true
-
-      - name: Merge the Playwright reports
-        env:
-          MERGE_COMMAND: ${{ steps.plan.outputs.command }}
-          PLAYWRIGHT_HTML_OPEN: never
-        run: eval "$MERGE_COMMAND"
 
       - name: Put the CI tooling back for the post steps
         if: always()
@@ -1527,15 +1369,6 @@ jobs:
           path: ${{ runner.temp }}/affected-vitest-blobs
           merge-multiple: true
 
-      - name: Download the Playwright JSON reports
-        if: steps.names.outcome == 'success'
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ${{ steps.names.outputs.playwright-pattern }}
-          path: ${{ runner.temp }}/affected-playwright
-          merge-multiple: true
-
       - name: Compare the selection with the full run
         id: report
         if: steps.names.outcome == 'success'
@@ -1569,7 +1402,7 @@ jobs:
     name: all-checks-passed
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 10
-    needs: [typescript-ci, vitest-plan, vitest-shards, vitest-report, playwright, playwright-report, property-tests]
+    needs: [typescript-ci, vitest-plan, vitest-shards, vitest-report, playwright, property-tests]
     if: always() && inputs.summary-job
     steps:
       - name: Resolve the tooling ref

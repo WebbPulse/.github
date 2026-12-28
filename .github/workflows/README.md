@@ -443,7 +443,7 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `enforce-bundle-budget` | boolean | `false` | Deprecated since 3.103.0 (PLAT-623): accepted, has no effect, and prints a notice. A bundle breach (CLI exit 1) is always a warning. Exit 2, a broken budget file or a missing manifest, and a missing CLI always fail. Since 3.98.0. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
-| `playwright-shards` | number | `1` | Parallel jobs for `playwright-command`, 1 to 8. 1 keeps the single `Playwright end to end tests` job. Above 1, `Playwright end to end tests (shard i of n)` jobs run `playwright-command` with `--shard=i/n --reporter=list,blob`, and a `Playwright report` job runs `playwright merge-reports --reporter=html`. Since 3.186.0 (SEC-89) neither the shards' `test-results/` nor the merged report is uploaded. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
+| `playwright-shards` | number | `1` | Parallel jobs for `playwright-command`, 1 to 8. 1 keeps the single `Playwright end to end tests` job. Above 1, `Playwright end to end tests (shard i of n)` jobs run `playwright-command` with `--shard=i/n --reporter=list,blob`. Since 3.186.0 (SEC-89) the shards upload no `test-results/` or blob report, and there is no `Playwright report` job to merge them; each shard's log shows its failures. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
 | `playwright-uv-project` | string | `""` | Directory, from the repository root, of a Python project the end to end server runs from. When set, the `playwright` job installs the uv the shared Python CI pins (setup-uv at the same commit and version), runs `uv sync --locked` there before the browsers install, and leaves `uv` on `PATH` for the Playwright command or its `webServer`. Empty installs no Python. Since 3.72.0 (PLAT-464). |
 | `playwright-python-version` | string | `""` | Python version uv provisions for `playwright-uv-project`. Empty lets uv choose from the project's `.python-version` or `requires-python`. Since 3.72.0 (PLAT-464). |
@@ -474,8 +474,7 @@ CodeArtifact login and install, which costs 30 to 40 seconds, so sharding pays o
 once a suite runs for more than about two minutes; 3 is the recommended value.
 
 Shards never skip a test: Vitest and Playwright split the test files between them,
-and a failed shard fails `all-checks-passed`. The Playwright report job runs even
-when a shard fails, so the merged report shows the failures. A Vitest shard cannot pass a
+and a failed shard fails `all-checks-passed`. A Vitest shard cannot pass a
 whole-suite coverage threshold on its own, so shards zero the thresholds and the
 report job enforces them, and the `coverage_min_*` gate, on the merged coverage.
 
@@ -531,10 +530,11 @@ every unit test. The end to end tests are `e2e-smoke-tests` plus every spec
 spec. Pushes, schedules and dispatches report "full suite by policy".
 
 The full run's unit tests write a Vitest blob report (the single-job command gets
-`--reporter=default --reporter=blob`, and failed shards upload theirs too), and the
-Playwright jobs write a JSON report (`--reporter=list,html,json`, or `list,blob,json` in
-a shard). These flags replace the reporters in the caller's configs. The
-`Affected test report` job reads them and writes a table to the job summary and
+`--reporter=default --reporter=blob`, and failed shards upload theirs too). These flags
+replace the reporters in the caller's config. Since 3.186.0 (SEC-89) the Playwright jobs
+upload no JSON report, because it can carry attachment paths and bodies, so the end to end
+verdict is *cannot tell* when the suite ran. The
+`Affected test report` job reads the unit reports and writes a table to the job summary and
 `affected-tests-report-<dir>` as an artifact. Its verdicts: *caught every failure*
 when each failing file is in the selection or everything was selected; *MISSED a
 failure*, with a warning naming the files; *cannot tell* when a narrowed selection

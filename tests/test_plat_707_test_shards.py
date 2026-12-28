@@ -392,8 +392,7 @@ def test_playwright_job_runs_the_plain_command_without_shards() -> None:
     assert "playwright-shard" in plan["run"]
     run = step("playwright", "Run Playwright tests")
     assert run["env"]["PLAYWRIGHT_COMMAND"] == (
-        "${{ steps.affected-playwright.outputs.command || "
-        "(inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command) }}"
+        "${{ inputs.playwright-shards == 1 && inputs.playwright-command || steps.plan.outputs.command }}"
     )
     assert run["env"]["PLAYWRIGHT_BLOB_OUTPUT_DIR"] == (
         "${{ inputs.playwright-shards != 1 && format('{0}/playwright-blobs', runner.temp) || '' }}"
@@ -402,34 +401,13 @@ def test_playwright_job_runs_the_plain_command_without_shards() -> None:
         assert "if" not in step("playwright", tooling)
 
 
-def test_playwright_shards_upload_their_blobs() -> None:
-    """Each shard uploads its blob even when its tests fail, so the merged report shows the failures."""
-    upload = step("playwright", "Upload the shard blob report")
-    assert upload["if"] == "always() && inputs.playwright-shards != 1 && steps.plan.outcome == 'success'"
-    assert upload["with"]["name"] == "${{ steps.plan.outputs.artifact }}"
-    assert upload["with"]["path"] == "${{ runner.temp }}/playwright-blobs/"
-
-
-def test_playwright_report_job() -> None:
-    """The report job merges the shards into one HTML report."""
-    job = jobs()["playwright-report"]
-    assert job["name"] == "Playwright report"
-    assert job["needs"] == ["playwright"]
-    assert "inputs.playwright-shards != 1" in job["if"]
-    assert "always()" in job["if"]
-    sequence = ["Name the Playwright report", "Plan the merge", "Download the shard reports", "Merge the Playwright reports"]
-    assert [name for name in names("playwright-report") if name in sequence] == sequence
-    assert "playwright-merge" in step("playwright-report", "Plan the merge")["run"]
-    assert step("playwright-report", "Name the Playwright report")["run"] == step("playwright", "Name the Playwright report")["run"]
-
-
 def test_all_checks_passed_waits_for_every_shard_job() -> None:
     """The required check covers the shard and report jobs."""
     final = jobs()["all-checks-passed"]
-    assert final["needs"] == ["typescript-ci", "vitest-plan", "vitest-shards", "vitest-report", "playwright", "playwright-report", "property-tests"]
+    assert final["needs"] == ["typescript-ci", "vitest-plan", "vitest-shards", "vitest-report", "playwright", "property-tests"]
 
 
-@pytest.mark.parametrize("job", ["vitest-shards", "vitest-report", "playwright-report"])
+@pytest.mark.parametrize("job", ["vitest-shards", "vitest-report"])
 def test_new_jobs_set_up_like_the_main_job(job: str) -> None:
     """The shard and report jobs install the project exactly as the main job does."""
     shared = ["Check out the repository", "Resolve the tooling ref", "Check out the CI tooling", "Set up Node.js and install dependencies"]
