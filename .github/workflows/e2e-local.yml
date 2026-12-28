@@ -620,37 +620,39 @@ jobs:
           echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
 
       - name: Configure AWS credentials via OIDC for CodeArtifact
+        id: codeartifact-aws
         if: inputs.codeartifact-domain != ''
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
           aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+          output-credentials: true
+          output-env-credentials: false
 
       - name: Authenticate the CodeArtifact index for uv
+        id: codeartifact-index
         if: inputs.codeartifact-domain != ''
         env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
           CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
         run: |
           set -euo pipefail
           INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
           INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
           echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
+          echo "password-env=UV_INDEX_${INDEX}_PASSWORD" >> "$GITHUB_OUTPUT"
+          echo "The install step fetches the $CODEARTIFACT_INDEX index token for itself and keeps it to that step."
 
       - name: Log in to CodeArtifact for npm
+        id: codeartifact-npm
         if: inputs.codeartifact-domain != '' && inputs.codeartifact-repository != ''
         env:
           CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
           CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
           CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+          AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
+          AWS_REGION: ${{ inputs.aws-region || 'us-west-2' }}
         run: |
           set -euo pipefail
           aws codeartifact login \
@@ -659,12 +661,49 @@ jobs:
             --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
             --repository "$CODEARTIFACT_REPOSITORY" \
             --namespace "$CODEARTIFACT_NAMESPACE"
+          USERCONFIG=$(npm config get userconfig)
+          TOKEN=$(sed -n 's#^//[^[:space:]]*\.codeartifact\.[^[:space:]]*:_authToken=##p' "$USERCONFIG" | tail -n 1)
+          if [ -z "$TOKEN" ]; then
+            echo "::error::CodeArtifact login wrote no npm token."
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
 
       - name: Install the e2e dependency group
+        id: e2e-install
         working-directory: ${{ inputs.working-directory }}
         env:
           INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_PASSWORD_ENV: ${{ steps.codeartifact-index.outputs.password-env }}
+          AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
+          AWS_REGION: ${{ inputs.aws-region || 'us-west-2' }}
+        run: |
+          set -eo pipefail
+          if [ -n "$CODEARTIFACT_PASSWORD_ENV" ]; then
+            if ! [[ "$CODEARTIFACT_PASSWORD_ENV" =~ ^UV_INDEX_[A-Z0-9_]+_PASSWORD$ ]]; then
+              echo "::error::The CodeArtifact index resolved to an unexpected variable name, $CODEARTIFACT_PASSWORD_ENV."
+              exit 1
+            fi
+            TOKEN=$(aws codeartifact get-authorization-token \
+              --domain "$CODEARTIFACT_DOMAIN" \
+              --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+              --query authorizationToken \
+              --output text)
+            if [ -z "$TOKEN" ] || [ "$TOKEN" = "None" ]; then
+              echo "::error::CodeArtifact returned no authorization token."
+              exit 1
+            fi
+            echo "::add-mask::$TOKEN"
+            echo "codeartifact-token=$TOKEN" >> "$GITHUB_OUTPUT"
+            export "${CODEARTIFACT_PASSWORD_ENV}=${TOKEN}"
+            unset TOKEN
+          fi
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         working-directory: ${{ inputs.working-directory }}
@@ -775,6 +814,14 @@ jobs:
           else
             npm ci --no-progress
           fi
+
+      - name: Remove the npm login
+        if: steps.codeartifact-npm.outcome == 'success'
+        run: |
+          set -euo pipefail
+          USERCONFIG=$(npm config get userconfig)
+          sed -i.bak '/\.codeartifact\..*:_authToken=/d' "$USERCONFIG"
+          rm -f "$USERCONFIG.bak"
 
       - name: Apply the frontend build environment
         env:
@@ -1477,11 +1524,47 @@ jobs:
             --root "$PWD" \
             --output "$RUNNER_TEMP/affected-tests-report/report.json"
 
-      - name: Upload the affected test report
-        if: "!cancelled() && steps.affected-report.outcome == 'success' && steps.affected-names.outcome == 'success'"
-        continue-on-error: true
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Collect the floci log
+        if: always() && inputs.floci-image != ''
+        working-directory: ${{ inputs.working-directory }}
+        run: docker logs floci > floci.log 2>&1 || true
+
+      - name: Resolve the scanned upload tooling ref
+        id: scanned-upload-ref
+        if: always()
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the scanned upload action
+        id: scanned-upload-tooling
+        if: always() && steps.scanned-upload-ref.outcome == 'success'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.scanned-upload-ref.outputs.ref }}
+          path: .scanned-upload-tooling
+          sparse-checkout: actions/scanned-upload
+          persist-credentials: false
+
+      - name: Upload the affected test report
+        if: "!cancelled() && steps.affected-report.outcome == 'success' && steps.affected-names.outcome == 'success' && steps.scanned-upload-tooling.outcome == 'success'"
+        continue-on-error: true
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.e2e-install.outputs.codeartifact-token }}
+          SCAN_CODEARTIFACT_NPM_TOKEN: ${{ steps.codeartifact-npm.outputs.token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.e2e-install.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.codeartifact-npm.outputs.token != '' && 'SCAN_CODEARTIFACT_NPM_TOKEN' || '' }} ${{ steps.codeartifact-aws.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.codeartifact-aws.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.codeartifact-aws.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
           name: ${{ steps.affected-names.outputs.e2e-local-report-artifact }}
           path: |
             ${{ runner.temp }}/affected-tests-report/selection.json
@@ -1489,24 +1572,49 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
 
-      - name: Upload the junit report
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Upload the browser artifacts
+        if: always() && steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.e2e-install.outputs.codeartifact-token }}
+          SCAN_CODEARTIFACT_NPM_TOKEN: ${{ steps.codeartifact-npm.outputs.token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
         with:
+          known-secret-env: ${{ steps.e2e-install.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.codeartifact-npm.outputs.token != '' && 'SCAN_CODEARTIFACT_NPM_TOKEN' || '' }} ${{ steps.codeartifact-aws.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.codeartifact-aws.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.codeartifact-aws.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          name: e2e-local-browser
+          path: ${{ inputs.working-directory }}/e2e-browser-artifacts
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload the junit report
+        if: always() && steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.e2e-install.outputs.codeartifact-token }}
+          SCAN_CODEARTIFACT_NPM_TOKEN: ${{ steps.codeartifact-npm.outputs.token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.e2e-install.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.codeartifact-npm.outputs.token != '' && 'SCAN_CODEARTIFACT_NPM_TOKEN' || '' }} ${{ steps.codeartifact-aws.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.codeartifact-aws.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.codeartifact-aws.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
           name: e2e-local-junit
           path: ${{ inputs.working-directory }}/e2e-results.xml
           retention-days: 7
           if-no-files-found: ignore
 
-      - name: Collect the floci log
-        if: always() && inputs.floci-image != ''
-        working-directory: ${{ inputs.working-directory }}
-        run: docker logs floci > floci.log 2>&1 || true
-
       - name: Upload the stack logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.e2e-install.outputs.codeartifact-token }}
+          SCAN_CODEARTIFACT_NPM_TOKEN: ${{ steps.codeartifact-npm.outputs.token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
         with:
+          known-secret-env: ${{ steps.e2e-install.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.codeartifact-npm.outputs.token != '' && 'SCAN_CODEARTIFACT_NPM_TOKEN' || '' }} ${{ steps.codeartifact-aws.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.codeartifact-aws.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.codeartifact-aws.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
           name: e2e-local-logs
           path: |
             ${{ inputs.working-directory }}/backend.log
@@ -1514,6 +1622,11 @@ jobs:
             ${{ inputs.frontend-directory }}/preview.log
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Remove the scanned upload action
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf .scanned-upload-tooling
 
       - name: Publish the check run
         if: always()

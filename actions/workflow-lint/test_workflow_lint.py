@@ -1234,6 +1234,11 @@ def artifact_repo(root: Path, step: str) -> Path:
             "uses: ./local\n        with:\n          pytest-args: --tb auto",
             "shows local variables",
         ),
+        (
+            'run: echo "UV_INDEX_${INDEX}_PASSWORD=$VALUE" >> "$GITHUB_ENV"',
+            "to `$GITHUB_ENV`",
+        ),
+        ('run: echo "CODEARTIFACT_AUTH_TOKEN=$VALUE" >> $GITHUB_ENV', "to `$GITHUB_ENV`"),
     ],
 )
 def test_steps_that_can_leak_credentials_warn_until_enforced(
@@ -1261,10 +1266,13 @@ def test_steps_that_can_leak_credentials_warn_until_enforced(
         'run: echo "$PLAIN $TOKEN_COUNT ${TOKEN:+set}"',
         "run: pytest --tb=short -q tests",
         "run: ls -l && pytest --tb short",
+        'run: echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"',
+        'run: echo "password-env=UV_INDEX_${INDEX}_PASSWORD" >> "$GITHUB_OUTPUT"',
+        """run: echo "Export it with echo \\"E2E_USER_PASSWORD=<value>\\" >> \\"\\$GITHUB_ENV\\"\"""",
     ],
 )
 def test_safe_steps_pass(tmp_path: Path, lint: Lint, step: str) -> None:
-    """Masking, pipes, files, other variables and short tracebacks are accepted."""
+    """Masking, pipes, files, other variables, short tracebacks and non-secret env writes are accepted."""
     if step.startswith("run: ls"):
         step = "run: |\n          ls -l\n          pytest --tb short"
     assert lint(artifact_repo(tmp_path, step)) == (0, [])

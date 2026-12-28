@@ -539,14 +539,31 @@ jobs:
           echo "label=$label" >> "$GITHUB_OUTPUT"
           echo "Durations: $label."
 
+      - name: Check out the scanned upload action
+        id: scanned-upload-tooling
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .scanned-upload-tooling
+          sparse-checkout: actions/scanned-upload
+          persist-credentials: false
+
       - name: Share the planned durations with the shards
         if: (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
         with:
+          enforce: "true"
           name: pytest-shard-durations-${{ steps.scope.outputs.scope }}
           path: ${{ runner.temp }}/pytest-shard-durations/durations.json
           retention-days: 1
           if-no-files-found: error
+
+      - name: Remove the scanned upload action
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf .scanned-upload-tooling
 
       - id: shards
         name: Plan the pytest shards
@@ -890,6 +907,7 @@ jobs:
           mv .python-ci-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
 
       - name: Set up uv and install dependencies
+        id: ci-setup
         uses: ./.python-ci-tooling/actions/python-ci-setup
         with:
           working-directory: ${{ inputs.working-directory }}
@@ -994,10 +1012,27 @@ jobs:
           fi
           python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" record --output "durations-$LABEL.json" "pytest-$LABEL.xml"
 
-      - name: Upload the test durations
-        if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Check out the scanned upload action
+        id: scanned-upload-tooling
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .scanned-upload-tooling
+          sparse-checkout: actions/scanned-upload
+          persist-credentials: false
+
+      - name: Upload the test durations
+        if: (always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')) && steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
           name: durations-${{ needs.discover.outputs.scope }}--${{ matrix.label }}
           path: ${{ inputs.working-directory }}/durations-${{ matrix.label }}.json
           retention-days: 7
@@ -1005,8 +1040,15 @@ jobs:
 
       - name: Upload the coverage report
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
         with:
+          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          enforce: "true"
           name: coverage-${{ matrix.label }}
           path: |
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.xml
@@ -1014,6 +1056,11 @@ jobs:
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.data
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Remove the scanned upload action
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf .scanned-upload-tooling
 
       - name: Put the CI tooling back for the post steps
         if: always()
@@ -1079,6 +1126,7 @@ jobs:
           mv .python-ci-tooling/tools/pytest-shards "$RUNNER_TEMP/pytest-shards"
 
       - name: Set up uv and install dependencies
+        id: ci-setup
         uses: ./.python-ci-tooling/actions/python-ci-setup
         with:
           working-directory: ${{ inputs.working-directory }}
@@ -1186,15 +1234,6 @@ jobs:
           fi
           python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" record --output "durations-$LABEL.json" "pytest-$LABEL.xml"
 
-      - name: Upload the test durations
-        if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: durations-${{ needs.discover.outputs.scope }}--${{ matrix.label }}
-          path: ${{ inputs.working-directory }}/durations-${{ matrix.label }}.json
-          retention-days: 7
-          if-no-files-found: ignore
-
       - name: Coverage summary
         if: always()
         env:
@@ -1222,10 +1261,43 @@ jobs:
           print(f"| Branch coverage | {branch_rate:.2f}% |")
           PY
 
+      - name: Check out the scanned upload action
+        id: scanned-upload-tooling
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .scanned-upload-tooling
+          sparse-checkout: actions/scanned-upload
+          persist-credentials: false
+
+      - name: Upload the test durations
+        if: (always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '')) && steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          name: durations-${{ needs.discover.outputs.scope }}--${{ matrix.label }}
+          path: ${{ inputs.working-directory }}/durations-${{ matrix.label }}.json
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Upload the coverage report
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
         with:
+          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          enforce: "true"
           name: coverage-${{ matrix.label }}
           path: |
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.xml
@@ -1233,6 +1305,11 @@ jobs:
             ${{ inputs.working-directory }}/coverage-${{ matrix.label }}.data
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Remove the scanned upload action
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf .scanned-upload-tooling
 
       - name: Put the CI tooling back for the post steps
         if: always()
@@ -1351,8 +1428,20 @@ jobs:
           path: ${{ runner.temp }}/pytest-durations-cache/durations.json
           key: pytest-durations-${{ needs.discover.outputs.scope }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+      - name: Check out the scanned upload action
+        id: scanned-upload-tooling
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .scanned-upload-tooling
+          sparse-checkout: actions/scanned-upload
+          persist-credentials: false
+
       - name: Upload the merged durations
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.scanned-upload-tooling.outcome == 'success'
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
         with:
           name: pytest-durations-${{ needs.discover.outputs.scope }}
           path: ${{ runner.temp }}/pytest-durations/

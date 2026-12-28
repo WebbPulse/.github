@@ -71,6 +71,7 @@ SHAPES = {
         "00112233445566778899aabbccddeeff",
     ),
     "token route": ("credential-path", f"https://app.example.test/reset-password/{FAKE}?lang=en", FAKE),
+    "shared route": ("credential-path", f"https://app.example.test/shared/{FAKE}", FAKE),
     "encoded parameter": ("credential-parameter", f"next=%2Fcb%3Fpage%3D1%26invite_token%3D{FAKE}", FAKE),
     "signed url": ("credential-parameter", f"https://cdn.invalid/a?Expires=1&Signature={FAKE}&Key-Pair-Id=K", FAKE),
     "secret access key": ("credential-field", f"{{'AWS_SECRET_ACCESS_KEY': '{FAKE}'}}", FAKE),
@@ -286,6 +287,7 @@ def test_an_unknown_bare_fragment_withholds_a_trace(run_scan: Scan, output: Path
         "https://app.example.test/invites#%5Bredacted%5D",
         "https://app.example.test/reset-password/%5Bredacted%5D",
         "https://app.example.test/share/index-B3kd92xy71.js",
+        "https://app.example.test/shared/index-B3kd92xy71.js",
         "/sprite.svg#icon-chevron-down",
         "color: #a1b2c3d4; background: url(/a.png)",
         "/a/b&#x27deadbeef12;",
@@ -541,6 +543,62 @@ def test_every_container_is_opened(run_scan: Scan, output: Path, name: str, cont
     """Compression, nesting, UTF-16 and Playwright's embedded report hide nothing."""
     (output / name).write_bytes(content)
     assert_withheld(run_scan(), "bearer-auth", FAKE)
+
+
+CLOUDFRONT_COOKIES = ("CloudFront-Policy", "CloudFront-Signature", "CloudFront-Key-Pair-Id")
+
+
+@pytest.mark.parametrize("name", CLOUDFRONT_COOKIES)
+@pytest.mark.parametrize(
+    "spell",
+    [
+        lambda name: f"Cookie: theme=***; {name}={FAKE}",
+        lambda name: f"Set-Cookie: {name}={FAKE}; Path=/; Secure",
+        lambda name: f"sent {name}={FAKE} to the gate",
+        lambda name: f"jar {{'{name}': '{FAKE}'}}",
+        lambda name: f"pair ('{name}', '{FAKE}')",
+        lambda name: f"cookie {{'name': '{name}', 'value': '{FAKE}'}}",
+        lambda name: json.dumps({"cookies": [{"name": name, "value": FAKE, "domain": "x.invalid"}], "origins": []}),
+        lambda name: json.dumps({"params": {"cookie": {"value": FAKE, "name": name}}}),
+        lambda name: json.dumps({"jar": {name: FAKE}}),
+    ],
+    ids=["cookie", "set-cookie", "bare", "mapping", "pair", "repr", "storage state", "lone cookie", "json mapping"],
+)
+@pytest.mark.parametrize("packed", ["file", "trace", "html report"])
+def test_a_cloudfront_gate_cookie_withholds_the_upload(
+    run_scan: Scan, output: Path, name: str, spell: Callable[[str], str], packed: str
+) -> None:
+    """Each signed gate cookie is found in a file, in a trace, and in a trace zipped inside Playwright's report."""
+    content = spell(name).encode()
+    trace = zipped({"resources/body.json" if content.startswith(b"{") else "resources/body.txt": content})
+    report = base64.b64encode(zipped({"data/trace.zip": trace}))
+    files = {
+        "file": ("storage-state.json" if content.startswith(b"{") else "run.log", content),
+        "trace": ("trace.zip", trace),
+        "html report": (
+            "index.html",
+            b'<template id="playwrightReportBase64">data:application/zip;base64,' + report + b"</template>",
+        ),
+    }
+    path, data = files[packed]
+    (output / path).write_bytes(data)
+    assert_withheld(run_scan(), "cloudfront-cookie", FAKE)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '["CloudFront-Policy", "CloudFront-Signature", "CloudFront-Key-Pair-Id"]',
+        "CloudFront-Policy=[redacted]; CloudFront-Signature=***; CloudFront-Key-Pair-Id=",
+        "const header = `CloudFront-Policy=${policy}`;",
+        "The CloudFront-Policy cookie was missing",
+        json.dumps({"cookies": [{"name": "CloudFront-Policy", "value": "[redacted]"}]}),
+    ],
+)
+def test_naming_a_gate_cookie_without_its_value_is_uploaded(run_scan: Scan, output: Path, text: str) -> None:
+    """Cookie names, templates and redacted values are not credentials."""
+    (output / "run.log").write_text(text, encoding="utf-8")
+    assert run_scan().outputs.get("clean") == "true"
 
 
 def test_a_path_cannot_inject_a_workflow_command(run_scan: Scan, output: Path) -> None:
