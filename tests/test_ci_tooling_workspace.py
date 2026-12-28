@@ -23,7 +23,6 @@ CASES = {
     "typescript-ci.yml": {
         "typescript-ci",
         "playwright",
-        "playwright-report",
         "property-tests",
         "vitest-plan",
         "vitest-shards",

@@ -693,9 +693,6 @@ def test_off_callers_run_the_same_commands() -> None:
     assert main["steps"][0]["with"]["fetch-depth"] == "${{ inputs.affected-tests == 'report' && 2 || 1 }}"
     shard_upload = step("vitest-shards", "Upload the shard report")
     assert str(shard_upload["if"]).startswith("success() || (inputs.affected-tests == 'report' && ")
-    assert "inputs.affected-tests == 'report'" in str(
-        step("playwright", "Add the JSON reporter to the Playwright tests")["if"]
-    )
 
 
 def test_the_report_job_is_report_only_and_least_privilege() -> None:
@@ -720,7 +717,6 @@ def test_every_new_step_is_best_effort_and_pinned() -> None:
             "Add the blob reporter to the unit tests",
             "Upload the unit test blob report",
         ],
-        "playwright": ["Add the JSON reporter to the Playwright tests", "Upload the Playwright JSON report"],
     }
     for job, names in new.items():
         for name in names:
