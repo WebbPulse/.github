@@ -2763,7 +2763,10 @@ with the input off keep the per-commit gate.
 - **A failed deploy fails the head.** If the latest run of any listed deploy on the branch did
   not conclude `success`, `neutral` or `skipped`, the environment does not hold a green build,
   and `e2e (staging)` is published as a failure on the head, naming that run. A later green
-  run of the same deploy replaces it, because only each deploy's latest run counts.
+  run of the same deploy replaces it, because only each deploy's latest run counts. A deploy
+  dispatched to fail on purpose, such as a canary fault injection, counts too: dispatch a clean
+  deploy afterwards, because a re-run repeats the same inputs. Since 3.189.0 (PLAT-855) the
+  check says so.
 - **The head always gets a check.** The last event on the branch, a push or a deploy
   completion, always finds nothing in flight and so owns the suite for the head. Re-running
   that e2e run owns again.
