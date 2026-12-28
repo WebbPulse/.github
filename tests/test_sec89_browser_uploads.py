@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TypedDict, cast
 
 import pytest
 import yaml
@@ -10,21 +11,31 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 
 
-def raw_upload_paths(name: str) -> list[str]:
-    """Return the path input of every direct actions/upload-artifact step in a workflow.
+class UploadInputs(TypedDict):
+    """The inputs of an upload step that these tests read."""
+
+    path: str
+
+
+UploadStep = TypedDict("UploadStep", {"name": str, "uses": str, "with": UploadInputs})
+
+
+def upload_steps(name: str) -> list[UploadStep]:
+    """Return every upload step in a workflow, raw or scanned.
 
     Args:
         name: The workflow file name.
 
     Returns:
-        One path input per direct upload step.
+        The steps that use actions/upload-artifact or actions/scanned-upload.
     """
     document = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
     return [
-        str(step["with"]["path"])
+        cast("UploadStep", step)
         for job in document["jobs"].values()
         for step in job.get("steps", [])
         if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        or str(step.get("uses", "")).endswith("/actions/scanned-upload")
     ]
 
 
@@ -38,24 +49,8 @@ def raw_upload_paths(name: str) -> list[str]:
         ("typescript-ci.yml", "affected-playwright"),
     ],
 )
-def test_browser_output_is_not_uploaded_directly(name: str, directory: str) -> None:
-    """No direct upload step names a directory that holds Playwright traces or reports."""
-    paths = raw_upload_paths(name)
-    assert paths
-    assert [path for path in paths if directory in path] == []
-
-
-def test_playwright_job_uploads_nothing() -> None:
-    """With one shard or several, the Playwright job has no upload step."""
-    document = yaml.safe_load((WORKFLOWS / "typescript-ci.yml").read_text(encoding="utf-8"))
-    uploads = [step["name"] for step in document["jobs"]["playwright"]["steps"] if "upload" in str(step.get("uses", ""))]
-    assert uploads == []
-
-
-def test_sharded_playwright_has_no_merge_job() -> None:
-    """Without shard blobs nothing merges them, and the gate does not wait for a job that is gone."""
-    jobs = yaml.safe_load((WORKFLOWS / "typescript-ci.yml").read_text(encoding="utf-8"))["jobs"]
-    assert "playwright-report" not in jobs
-    assert "playwright" in jobs["all-checks-passed"]["needs"]
-    assert set(jobs["all-checks-passed"]["needs"]) <= set(jobs)
-    assert "playwright-merge" not in (WORKFLOWS / "typescript-ci.yml").read_text(encoding="utf-8")
+def test_browser_output_is_uploaded_only_through_the_scan(name: str, directory: str) -> None:
+    """Each directory that holds Playwright traces or reports is uploaded, and only by scanned-upload."""
+    uploads = [step for step in upload_steps(name) if directory in step["with"]["path"]]
+    assert uploads
+    assert [step["name"] for step in uploads if not step["uses"].endswith("/actions/scanned-upload")] == []

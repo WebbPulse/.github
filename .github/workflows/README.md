@@ -443,11 +443,11 @@ a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merg
 | `enforce-bundle-budget` | boolean | `false` | Deprecated since 3.103.0 (PLAT-623): accepted, has no effect, and prints a notice. A bundle breach (CLI exit 1) is always a warning. Exit 2, a broken budget file or a missing manifest, and a missing CLI always fail. Since 3.98.0. |
 | `run-playwright` | boolean | `false` | Enables the end to end job. |
 | `playwright-command` | string | `npx playwright test` | |
-| `playwright-shards` | number | `1` | Parallel jobs for `playwright-command`, 1 to 8. 1 keeps the single `Playwright end to end tests` job. Above 1, `Playwright end to end tests (shard i of n)` jobs run `playwright-command` with `--shard=i/n --reporter=list,blob`. Since 3.186.0 (SEC-89) the shards upload no `test-results/` or blob report, and there is no `Playwright report` job to merge them; each shard's log shows its failures. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
+| `playwright-shards` | number | `1` | Parallel jobs for `playwright-command`, 1 to 8. 1 keeps the single `Playwright end to end tests` job. Above 1, `Playwright end to end tests (shard i of n)` jobs run `playwright-command` with `--shard=i/n --reporter=list,blob`, each uploading its own `test-results/` as `<report name>-shard-<i>`, and a `Playwright report` job runs `playwright merge-reports --reporter=html` and uploads the one report under the usual report name. See [Sharded tests](#sharded-tests). Since 3.121.0 (PLAT-707). |
 | `playwright-browsers` | string | `chromium` | Passed to `playwright install`. |
 | `playwright-uv-project` | string | `""` | Directory, from the repository root, of a Python project the end to end server runs from. When set, the `playwright` job installs the uv the shared Python CI pins (setup-uv at the same commit and version), runs `uv sync --locked` there before the browsers install, and leaves `uv` on `PATH` for the Playwright command or its `webServer`. Empty installs no Python. Since 3.72.0 (PLAT-464). |
 | `playwright-python-version` | string | `""` | Python version uv provisions for `playwright-uv-project`. Empty lets uv choose from the project's `.python-version` or `requires-python`. Since 3.72.0 (PLAT-464). |
-| `playwright-report-name` | string | `""` | Has no effect since 3.186.0 (SEC-89): the report and traces are not uploaded, because Playwright runs with the job's AWS credentials in its environment and nothing scanned them. Before, the artifact name for the `playwright` job's upload of `playwright-report/` and `test-results/` (traces from `trace: 'retain-on-failure'`) under `working-directory`. Empty derives `playwright-report-<working-directory>`, with every run of characters outside letters, digits, `.`, `-` and `_` turned into one `-` (`frontend/dashboard` uploads `playwright-report-frontend-dashboard`), so two calls from different directories in one run never collide. Set it when one caller runs the job more than once from the same directory, as in a matrix. Since 3.88.0 (PLAT-407); before, every call uploaded `playwright-report/` alone as `playwright-report`. |
+| `playwright-report-name` | string | `""` | Artifact name for the `playwright` job's upload of `playwright-report/` and `test-results/` (traces from `trace: 'retain-on-failure'`) under `working-directory`. Empty derives `playwright-report-<working-directory>`, with every run of characters outside letters, digits, `.`, `-` and `_` turned into one `-` (`frontend/dashboard` uploads `playwright-report-frontend-dashboard`), so two calls from different directories in one run never collide. Set it when one caller runs the job more than once from the same directory, as in a matrix. Since 3.88.0 (PLAT-407); before, every call uploaded `playwright-report/` alone as `playwright-report`. |
 | `build-env-json` | string | `{}` | JSON object of build variables, for example `VITE_` values. |
 | `runs-on` | string | `ubuntu-24.04` | Pinned because Playwright's `install --with-deps` cannot resolve its font packages on the ubuntu-26.04 image that `ubuntu-latest` serves. Since 3.46.0. |
 | `codeartifact-domain` / `codeartifact-repository` / `aws-region` | string | `""` | Same gating as `python-ci.yml`. |
@@ -474,7 +474,8 @@ CodeArtifact login and install, which costs 30 to 40 seconds, so sharding pays o
 once a suite runs for more than about two minutes; 3 is the recommended value.
 
 Shards never skip a test: Vitest and Playwright split the test files between them,
-and a failed shard fails `all-checks-passed`. A Vitest shard cannot pass a
+and a failed shard fails `all-checks-passed`. The Playwright report job runs even
+when a shard fails, so the merged report shows the failures. A Vitest shard cannot pass a
 whole-suite coverage threshold on its own, so shards zero the thresholds and the
 report job enforces them, and the `coverage_min_*` gate, on the merged coverage.
 
@@ -530,11 +531,10 @@ every unit test. The end to end tests are `e2e-smoke-tests` plus every spec
 spec. Pushes, schedules and dispatches report "full suite by policy".
 
 The full run's unit tests write a Vitest blob report (the single-job command gets
-`--reporter=default --reporter=blob`, and failed shards upload theirs too). These flags
-replace the reporters in the caller's config. Since 3.186.0 (SEC-89) the Playwright jobs
-upload no JSON report, because it can carry attachment paths and bodies, so the end to end
-verdict is *cannot tell* when the suite ran. The
-`Affected test report` job reads the unit reports and writes a table to the job summary and
+`--reporter=default --reporter=blob`, and failed shards upload theirs too), and the
+Playwright jobs write a JSON report (`--reporter=list,html,json`, or `list,blob,json` in
+a shard). These flags replace the reporters in the caller's configs. The
+`Affected test report` job reads them and writes a table to the job summary and
 `affected-tests-report-<dir>` as an artifact. Its verdicts: *caught every failure*
 when each failing file is in the selection or everything was selected; *MISSED a
 failure*, with a warning naming the files; *cannot tell* when a narrowed selection
@@ -3043,7 +3043,7 @@ The stack is three processes and no AWS runtime calls:
   SES. A wait step polls `/_floci/health` for up to 60 seconds. Without `floci-image` neither
   step runs and the stack is the three processes below.
 - **The backend**, started from source by `backend-start-command`, which defaults to
-  `uv run uvicorn app.composition.app:app --host 127.0.0.1 --port 8000`. That is the composed
+  `uv run --no-sync uvicorn app.composition.app:app --host 127.0.0.1 --port 8000`. That is the composed
   app carrying every domain on one port, which is contract equivalent to the deployed fan out
   for everything the suite asserts locally.
 - **The SPA**, built by `frontend-build-command` and served by `preview-command`, which
@@ -3082,10 +3082,8 @@ By default the local suite reports without blocking:
 A product that wants a red local suite to block its pull requests sets
 `fail-on-suite-failure: true` and adds the calling job to `all-checks-passed`'s `needs`. The
 last step then exits non-zero for any suite outcome other than success, after the check run,
-the junit report and the stack logs are published, so the job and the aggregator go red
-together with the check run. The browser artifacts (traces and screenshots) are not uploaded
-since 3.186.0 (SEC-89): the suite runs with credentials in its environment and nothing
-scanned them. Without the input, a calling job in the
+the junit report, the browser artifacts and the stack logs are published, so the job and the
+aggregator go red together with the check run. Without the input, a calling job in the
 aggregator's `needs` stays green on a red suite and the pull request looks mergeable.
 
 The check run is created through the API under `check-name`, so it is not one of the job's own
@@ -3115,7 +3113,7 @@ commit nobody is looking at.
 | `preview-command` | string | `npx vite preview --host 127.0.0.1 --port 4173` | Backgrounded in `frontend-directory`. |
 | `web-base-url` | string | `http://127.0.0.1:4173` | Must match `preview-command`. Becomes `E2E_WEB_BASE_URL`. |
 | `backend-env-json` | string | `{}` | The whole local stack configuration. See below. |
-| `backend-start-command` | string | `uv run uvicorn app.composition.app:app --host 127.0.0.1 --port 8000` | Backgrounded in `working-directory`. |
+| `backend-start-command` | string | `uv run --no-sync uvicorn app.composition.app:app --host 127.0.0.1 --port 8000` | Backgrounded in `working-directory`. |
 | `api-base-url` | string | `http://127.0.0.1:8000` | Must match `backend-start-command`. Becomes `E2E_API_BASE_URL`. |
 | `health-path` | string | `/health` | Polled until 200, capped at 60 seconds. |
 | `table-bootstrap-command` | string | `""` | For example `uv run python scripts/create_dynamo_tables.py`. Empty skips the step. |
@@ -3822,6 +3820,35 @@ copy and deletes it. On any hit, or on any file it cannot read or finish scannin
 nothing. The warning and the job summary name the file, the rule and the count, never the
 match, its length or a hash. Since 3.185.0 (PLAT-1014).
 
+Since 3.188.0 (PLAT-1023) every test-output upload in the shared workflows goes through it:
+the ZAP reports in `e2e.yml`, the affected report, browser artifacts, junit report and stack
+logs in `e2e-local.yml`, and the durations, coverage, shard plans, blob reports and HTML
+reports in `python-ci.yml` and `typescript-ci.yml`. The uploads a later job depends on (the
+pytest shard durations, the coverage data, the Vitest shard plan, and the Vitest and Playwright
+shard reports) set `enforce: "true"`, so a withheld artifact fails the uploading job and the
+coverage gate or merged report never passes on missing data. In `python-ci.yml` the pytest
+JUnit report is its own `junit-<label>` artifact and only warns: no gate reads it, and a
+parametrized test ID often quotes a fake credential. The Playwright step in
+`typescript-ci.yml` runs without `GITHUB_EVENT_PATH`, so Playwright does not copy the pull
+request's diff into its reports, where a test's fake credential would withhold them. With
+`playwright-shards` above 1, a withheld report of any kind is an error naming the file and the
+rule, a withheld blob fails its shard, and the merge job skips only when every shard passed
+and none wrote a report. The `e2e.yml` and `e2e-local.yml` uploads also name the job's CodeArtifact token and AWS access key, secret
+key and session token, so the scan finds each by value; `e2e-local.yml` also names its npm
+login token and deletes it from the npm config once the frontend install finishes. `typescript-ci.yml` and
+`mutation.yml` delete theirs before the tests run. `python-ci-setup`
+and `typescript-ci-setup` output the masked token (`codeartifact-token`) and the role's keys
+(`aws-access-key-id`, `aws-secret-access-key`, `aws-session-token`), and every upload in a
+`python-ci.yml` or `typescript-ci.yml` job that runs the setup names all four. The CodeArtifact
+token now reaches the dependency install step only: the
+`Authenticate the CodeArtifact index for uv` step writes the username to `$GITHUB_ENV` and
+the password's variable name as an output, and the install step fetches the token itself.
+In `e2e-local.yml`, `mutation.yml`, `python-ci-setup` and `typescript-ci-setup` the
+CodeArtifact role's AWS credentials go to the login and install steps only, not to the
+test steps. Those steps still see `AWS_REGION` and `AWS_DEFAULT_REGION`. `e2e.yml` keeps the environment role's credentials in the job, because seeding
+and the suite use them. `container-image.yml` passes its token to the build step through a
+step output instead of `$GITHUB_ENV`.
+
 ```yaml
 - name: Upload the test report
   if: always()
@@ -3851,6 +3878,13 @@ The output `clean` is `true` when the scan passed and empty when the artifact wa
 A token with no name beside it is found by its shape in a URL fragment (`/invites#<token>`)
 and after a route such as `/reset-password/` or `/invite/`. In any other path segment it looks
 the same as an id, so it is found only when its variable is in `known-secret-env`.
+
+Since 3.188.0 (PLAT-1023) the CloudFront signed gate cookies (`CloudFront-Policy`,
+`CloudFront-Signature`, `CloudFront-Key-Pair-Id`) are found by name wherever a value follows:
+in `Cookie` and `Set-Cookie` headers, storage state, traces, log lines and printed mappings.
+Archives inside archives are opened up to 8 levels deep, including the base64 zip inside
+Playwright's HTML report. Anything deeper, over 512 MiB in one file or over 2 GiB in all
+withholds the artifact.
 
 The scan cannot read text inside a screenshot or video. Mask a credential the job mints or
 fetches with `::add-mask::` immediately after capturing it; that covers the log, and naming its
@@ -4330,7 +4364,9 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
    instead of [`actions/scanned-upload`](#actionsscanned-upload), unless
    [`upload-allowlist.toml`](../../actions/workflow-lint/upload-allowlist.toml) names the
    step and the reason; a script that traces its commands (`set -x`) or prints a variable
-   that holds a secret; and a pytest flag that shows local variables or long tracebacks.
+   that holds a secret; a pytest flag that shows local variables or long tracebacks; and,
+   since 3.188.0 (PLAT-1023), a script that writes a `*PASSWORD*`, `*TOKEN*` or `*SECRET*`
+   variable to `$GITHUB_ENV`, which would hand it to every later step of the job.
    The action's `enforce-artifact-uploads` input turns these into errors.
 
 3. Optionally, when `zizmor-audits` names any audits, runs **zizmor 1.33.1** (PLAT-228),

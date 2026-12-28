@@ -328,6 +328,7 @@ jobs:
           fi
 
       - name: Mint a CodeArtifact token
+        id: codeartifact-token
         if: inputs.codeartifact-domain != '' && steps.existing.outputs.exists != 'true'
         env:
           CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
@@ -344,12 +345,14 @@ jobs:
             exit 1
           fi
           echo "::add-mask::$TOKEN"
-          echo "CODEARTIFACT_AUTH_TOKEN=$TOKEN" >> "$GITHUB_ENV"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
 
       - name: Build and push the image
         id: build
         if: steps.existing.outputs.exists != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          CODEARTIFACT_AUTH_TOKEN: ${{ steps.codeartifact-token.outputs.token }}
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}

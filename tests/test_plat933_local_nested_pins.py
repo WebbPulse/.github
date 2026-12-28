@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import cast
 
 import pytest
 import yaml
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
 WORKFLOW_NAMES = sorted(path.name for path in WORKFLOWS.glob("*.yml"))
 TOOLING_REF_OUTPUT = "${{ steps.tooling-ref.outputs.ref }}"
+TOOLING_REF_SOURCE = "inputs.tooling-ref || job.workflow_sha"
 REMOTE_SELF_REFERENCE = re.compile(r"""^\s*(?:-\s+)?uses:\s*["']?WebbPulse/\.github/""", re.MULTILINE)
 
 
@@ -82,11 +84,16 @@ def test_nested_reusable_workflows_are_called_by_local_path(name: str) -> None:
 def test_tooling_checkouts_follow_the_resolved_tooling_ref(name: str) -> None:
     """Every checkout of this repository's tooling reads the resolved commit, never a tag."""
     for job_id, job in load_jobs(name).items():
+        resolved = {TOOLING_REF_OUTPUT} | {
+            f"${{{{ steps.{step['id']}.outputs.ref }}}}"
+            for step in job_steps(job)
+            if "id" in step and TOOLING_REF_SOURCE in str(cast("dict[str, object]", step.get("env") or {}).get("TOOLING_REF", ""))
+        }
         for step in job_steps(job):
             options = step.get("with")
             if not isinstance(options, dict) or options.get("repository") != "WebbPulse/.github":
                 continue
-            assert options.get("ref") == TOOLING_REF_OUTPUT, f"{name}:{job_id} {step.get('name')}"
+            assert options.get("ref") in resolved, f"{name}:{job_id} {step.get('name')}"
 
 
 @pytest.mark.parametrize("name", WORKFLOW_NAMES)

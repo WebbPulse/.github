@@ -14,7 +14,7 @@ CASES = {
     "typescript-ci.yml": (
         "typescript-ci-setup",
         ".typescript-ci-tooling",
-        ["typescript-ci", "playwright", "property-tests", "vitest-shards", "vitest-report"],
+        ["typescript-ci", "playwright", "playwright-report", "property-tests", "vitest-shards", "vitest-report"],
     ),
     "python-ci.yml": (
         "python-ci-setup",
