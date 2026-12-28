@@ -24,10 +24,10 @@ only if its own run finished before that, so re-running a superseded commit's e2
 turn it into the candidate.
 
 A repository the planner cannot release, because no unreleased commit is known good or it
-could not be judged, is listed in one open issue in the repository named by
-`--report-repository`, which auto-release.yml sets to WebbPulse/.github. A live run opens
-or updates that issue and closes it once every repository is released or up to date; a
-dry run only prints what it would write.
+could not be judged, and a release a gate holds are listed in the log and job summary with
+`--report`, which auto-release.yml sets. The plan stage then writes `held` to
+`GITHUB_OUTPUT`, true when a live run finds a held release or cannot tell, and the workflow
+ends red so the release doorbell raises an alarm.
 
 The gate (`--stage gate`) picks those two runs. GitHub starts scheduled runs late and drops
 many, so auto-release.yml schedules a run every 20 minutes from 04:07 to 11:47 Pacific and lets
@@ -48,7 +48,8 @@ then puts its own pending `release-freeze` status on the staging head and judges
 release pull request's gates: `all-checks-passed` and, for a product with a staging
 workspace, `e2e (staging)` green on the head, the head still a last known good staging
 commit, a CLEAN merge state, a production plan that did not error and destroys or replaces
-nothing outside the repository's `plan_allowlist`, and no workflow changes. It
+only resource types in `REPLACEABLE_TYPES`, plain deletes of `DELETABLE_TYPES`, or
+addresses in the repository's `plan_allowlist`, and no workflow changes. It
 merges as a merge commit when every gate holds. After a merge it asserts that `main` gained
 nothing but the merge commit, and hands the rule suite check to the owning orchestrator,
 since the release App holds no Administration permission. A failing gate is commented on
@@ -108,9 +109,6 @@ FREEZE_CONTEXT = "release-freeze"
 FROZEN_STATES = frozenset({"failure", "error"})
 GATE_MARKER = "<!-- auto-release-gates -->"
 PLANE_NOTHING_TO_RUN = "No runs needed"
-REPORT_MARKER = "<!-- auto-release-not-released -->"
-REPORT_TITLE = "Auto release: repositories not released"
-REPORT_AUTHOR = "github-actions[bot]"
 NOT_RELEASED: frozenset[str] = frozenset({"no-green-commit", "error", "rate-limited"})
 PRODUCT_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "production"})
 DEFAULT_OWNER = "WebbPulse"
@@ -149,9 +147,58 @@ TERMINAL_E2E: frozenset[str] = frozenset({"success", "failure"})
 DESTROY_PATTERN = re.compile(r"\b([0-9]+) to destroy\b")
 NO_CHANGES_PATTERN = re.compile(r"\bTerraform plan: no changes\.")
 RESOURCE_REMOVAL_PATTERN = re.compile(
-    r"^\s*#\s+(\S+)\s+(?:will be destroyed|must be replaced)\b", re.MULTILINE
+    r"^\s*#\s+(?P<address>\S+)\s+(?P<action>will be destroyed|must be replaced)\b", re.MULTILINE
 )
-PLANE_REMOVAL_PATTERN = re.compile(r"^- (`+) ?(?:-/\+|-) (.+?) ?\1(?!`)", re.MULTILINE)
+PLANE_REMOVAL_PATTERN = re.compile(
+    r"^- (`+) ?(?P<action>-/\+|-) (?P<address>.+?) ?\1(?!`)", re.MULTILINE
+)
+DELETE_ACTIONS: frozenset[str] = frozenset({"will be destroyed", "-"})
+ADDRESS_TYPE_PATTERN = re.compile(
+    r"""(?:module\.[A-Za-z_][\w-]*(?:\[(?:[0-9]+|"(?:[^"\\]|\\.)*")\])?\.)*"""
+    r"""(?P<type>[a-z][a-z0-9]*_[a-z0-9_]+)\.[A-Za-z_][\w-]*"""
+    r"""(?:\[(?:[0-9]+|"(?:[^"\\]|\\.)*")\])?"""
+)
+REPLACEABLE_TYPES: frozenset[str] = frozenset(
+    {
+        "aws_acm_certificate_validation",
+        "aws_apigatewayv2_api_mapping",
+        "aws_apigatewayv2_authorizer",
+        "aws_apigatewayv2_integration",
+        "aws_apigatewayv2_route",
+        "aws_apigatewayv2_route_response",
+        "aws_budgets_budget",
+        "aws_ce_anomaly_subscription",
+        "aws_cloudfront_cache_policy",
+        "aws_cloudfront_function",
+        "aws_cloudfront_origin_access_control",
+        "aws_cloudfront_response_headers_policy",
+        "aws_cloudwatch_event_rule",
+        "aws_cloudwatch_event_target",
+        "aws_cloudwatch_log_metric_filter",
+        "aws_cloudwatch_log_resource_policy",
+        "aws_cloudwatch_log_subscription_filter",
+        "aws_cloudwatch_metric_alarm",
+        "aws_ecr_lifecycle_policy",
+        "aws_ecr_repository_policy",
+        "aws_ecs_task_definition",
+        "aws_iam_policy",
+        "aws_iam_role_policy",
+        "aws_iam_role_policy_attachment",
+        "aws_lambda_function_event_invoke_config",
+        "aws_lambda_permission",
+        "aws_s3_bucket_cors_configuration",
+        "aws_s3_bucket_notification",
+        "aws_scheduler_schedule",
+        "aws_servicequotas_service_quota",
+        "aws_sesv2_configuration_set_event_destination",
+        "aws_sns_topic_policy",
+        "aws_sqs_queue_policy",
+        "aws_sqs_queue_redrive_allow_policy",
+    }
+)
+DELETABLE_TYPES: frozenset[str] = frozenset(
+    {"aws_iam_role", "aws_kms_alias", "aws_route53_record"}
+)
 MAX_SEARCH_DEPTH = 100
 HTTP_FORBIDDEN = 403
 HTTP_NOT_FOUND = 404
@@ -629,11 +676,13 @@ class Gate:
         name: The gate.
         passed: Whether it holds.
         detail: A sentence explaining it.
+        waiting: Whether it fails only because something is still running.
     """
 
     name: str
     passed: bool
     detail: str
+    waiting: bool = False
 
 
 @dataclass(frozen=True)
@@ -1798,13 +1847,20 @@ def checks_gate(api: GitHub, target: Target, head_sha: str) -> Gate:
     states = {ALL_CHECKS: all_checks_state(api, repository, head_sha)}
     if target["staging_workspace"] is not None:
         states[E2E_CHECK] = check_state(api, repository, head_sha, E2E_CHECK)
-    failing = [f"`{name}` is {state}" for name, state in states.items() if state != "success"]
+    failing = {name: state for name, state in states.items() if state != "success"}
     if failing:
-        return Gate("checks", passed=False, detail=f"{'; '.join(failing)} on the head.")
+        named = "; ".join(f"`{name}` is {state}" for name, state in failing.items())
+        return Gate(
+            "checks",
+            passed=False,
+            detail=f"{named} on the head.",
+            waiting=set(failing.values()) <= RUNNING_STATES,
+        )
     names = " and ".join(f"`{name}`" for name in states)
     return Gate("checks", passed=True, detail=f"{names} passed.")
 
 
+RUNNING_STATES = frozenset({"queued", "in_progress", "pending", "requested", "waiting"})
 MERGE_STATE_HOLDS = {
     "blocked": "GitHub reports it BLOCKED: a ruleset requirement is not met.",
     "dirty": "It conflicts with main.",
@@ -2150,12 +2206,14 @@ def workflow_changes_gate(api: GitHub, repository: str, head_sha: str) -> Gate:
 def production_plan_gate(
     api: GitHub, target: Target, head_sha: str
 ) -> Gate:
-    """Require the PLAT-365 production plan to pass with no destroy or replace outside the allowlist.
+    """Require the PLAT-365 production plan to pass and remove nothing that may hold data.
 
     The plane's `webbpulse-terraform` check on the head must have passed. The production
     workspace must have planned on the head, unless that check says no workspace runs on
     it; a plan that never posted holds the release. The plan must not have errored, and
-    every resource it destroys or replaces must match the repository's `plan_allowlist`.
+    every resource it destroys or replaces must be of a type in `REPLACEABLE_TYPES`, be a
+    plain delete of a type in `DELETABLE_TYPES`, or match the repository's
+    `plan_allowlist`.
 
     Args:
         api: The GitHub client.
@@ -2213,11 +2271,13 @@ class PlanReading:
             summary states neither a count nor "no changes".
         addresses: The resource addresses the run's text names as destroyed or replaced.
         summary: The summary the reading came from, for hold messages.
+        deleted: The addresses the text only ever names as destroyed, never as replaced.
     """
 
     destroys: int | None
     addresses: tuple[str, ...]
     summary: str
+    deleted: frozenset[str] = frozenset()
 
 
 def read_plan(summary: str, text: str) -> PlanReading:
@@ -2242,19 +2302,44 @@ def read_plan(summary: str, text: str) -> PlanReading:
     else:
         destroys = None
     named = [
-        *RESOURCE_REMOVAL_PATTERN.findall(text),
-        *(match.group(2) for match in PLANE_REMOVAL_PATTERN.finditer(text)),
+        (removal.group("address"), removal.group("action") in DELETE_ACTIONS)
+        for pattern in (RESOURCE_REMOVAL_PATTERN, PLANE_REMOVAL_PATTERN)
+        for removal in pattern.finditer(text)
     ]
-    addresses = tuple(dict.fromkeys(named))
-    return PlanReading(destroys, addresses, summary)
+    addresses = tuple(dict.fromkeys(address for address, _ in named))
+    replaced = {address for address, deleted in named if not deleted}
+    return PlanReading(destroys, addresses, summary, frozenset(addresses) - replaced)
+
+
+def removable(address: str, *, deleted: bool) -> bool:
+    """Say whether a resource may be removed without anyone looking first.
+
+    `REPLACEABLE_TYPES` lists configuration Terraform puts back exactly as it was, so
+    destroying or replacing it is safe. `DELETABLE_TYPES` may be deleted but not replaced:
+    a new role has a new principal id, a replaced DNS record leaves a gap, and a replaced
+    key alias has a new name. Any other type, or an address whose type cannot be read,
+    is not removable, so a type nobody has classified holds the release.
+
+    Args:
+        address: The resource's full address, module path and instance key included.
+        deleted: Whether the plan deletes the resource without replacing it.
+
+    Returns:
+        True when the resource may go.
+    """
+    match = ADDRESS_TYPE_PATTERN.fullmatch(address)
+    if match is None:
+        return False
+    kind = match.group("type")
+    return kind in REPLACEABLE_TYPES or (deleted and kind in DELETABLE_TYPES)
 
 
 def plan_reading_gate(reading: PlanReading, workspace: str, allowlist: tuple[str, ...]) -> Gate:
-    """Judge a read plan against the repository's allowlist.
+    """Judge what a read plan removes by resource type and the repository's allowlist.
 
-    A destroy passes only when the run names every removed address and each one matches
-    an allowlist pattern; a count the text does not account for is held, so nothing is
-    merged on a plan that was not read in full.
+    A destroy passes only when the run names every removed address and each one is
+    `removable` or matches an allowlist pattern; a count the text does not account for
+    is held, so nothing is merged on a plan that was not read in full.
 
     Args:
         reading: The plan reading.
@@ -2285,19 +2370,20 @@ def plan_reading_gate(reading: PlanReading, workspace: str, allowlist: tuple[str
     outside = [
         address
         for address in reading.addresses
-        if not any(fnmatch.fnmatchcase(address, pattern) for pattern in allowlist)
+        if not removable(address, deleted=address in reading.deleted)
+        and not any(fnmatch.fnmatchcase(address, pattern) for pattern in allowlist)
     ]
     if outside:
         return Gate(
             name,
             passed=False,
             detail=f"The `{workspace}` plan destroys or replaces {', '.join(outside)}, "
-            "outside the plan_allowlist.",
+            "which may hold data or not come back the same, outside the plan_allowlist.",
         )
     return Gate(
         name,
         passed=True,
-        detail=f"The `{workspace}` plan destroys or replaces only allowlisted "
+        detail=f"The `{workspace}` plan removes only replaceable, deletable or allowlisted "
         f"{', '.join(reading.addresses)}.",
     )
 
@@ -3254,9 +3340,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--mode", choices=["dry-run", "live"], default="dry-run")
     parser.add_argument("--owner", default=DEFAULT_OWNER, help="The organization enroll reads.")
     parser.add_argument(
-        "--report-repository",
-        default="",
-        help="Where the plan stage keeps its issue of repositories not released; empty skips.",
+        "--report",
+        action="store_true",
+        help="List the repositories not released and write the plan stage's `held` output.",
     )
     return parser.parse_args(argv)
 
@@ -3463,6 +3549,23 @@ def github_outputs(values: dict[str, str]) -> str:
     return "".join(lines)
 
 
+def needs_attention(promotion: Promotion) -> bool:
+    """Say whether a held release needs someone, rather than its checks needing time.
+
+    Args:
+        promotion: The promotion.
+
+    Returns:
+        True when a gate holds the open release and its checks are not still running.
+    """
+    report = promotion.merge
+    return (
+        report is not None
+        and report.outcome == "held"
+        and not any(gate.waiting for gate in report.gates)
+    )
+
+
 def promote_outputs(promotion: Promotion) -> dict[str, str]:
     """Build the step outputs of one promotion.
 
@@ -3471,8 +3574,8 @@ def promote_outputs(promotion: Promotion) -> dict[str, str]:
 
     Returns:
         `result`, `mode`, `merged-sha`, the merge commit on main when this pass merged a
-        release and empty otherwise, and `open`, whether a release pull request should be
-        opened. When `open` is true, also `sha`, `title`, `supersede`, `notes` and
+        release and empty otherwise, `attention`, whether a held release needs someone,
+        and `open`, whether a release pull request should be opened. When `open` is true, also `sha`, `title`, `supersede`, `notes` and
         `release`, the matrix entry the plan stage writes, as JSON.
     """
     merged = promotion.merge.merge_sha if promotion.merge is not None else None
@@ -3481,6 +3584,7 @@ def promote_outputs(promotion: Promotion) -> dict[str, str]:
         "result": promotion.outcome,
         "mode": promotion.mode,
         "merged-sha": merged or "",
+        "attention": json.dumps(needs_attention(promotion)),
         "open": json.dumps(opens and promotion.decision is not None),
     }
     if not opens or promotion.decision is None:
@@ -3628,7 +3732,7 @@ def held_releases(api: GitHub, decisions: list[Decision]) -> list[HeldRelease]:
 def not_released_report(
     decisions: list[Decision], run_url: str, held_pulls: list[HeldRelease] | None = None
 ) -> str | None:
-    """Render the issue body that lists every repository the planner could not release.
+    """Render the report that lists every repository the planner could not release.
 
     Args:
         decisions: Every decision.
@@ -3644,11 +3748,9 @@ def not_released_report(
     if not held and not pulls:
         return None
     lines = [
-        REPORT_MARKER,
         (
             "Auto release could not release these repositories. Fix what each row names; "
-            "the next pass tries again and closes this issue once every repository is "
-            "released or up to date."
+            "the next pass tries again."
         ),
         "",
         "| Repository | Outcome | Detail |",
@@ -3669,71 +3771,6 @@ def not_released_report(
     if run_url:
         lines.extend(["", f"Judged by [this run]({run_url})."])
     return "\n".join(lines) + "\n"
-
-
-def _report_issue(api: GitHub, repository: str) -> dict[str, object] | None:
-    """Find the open not-released issue an earlier run opened.
-
-    Only an issue the workflow's own token opened counts, since anyone can open an issue
-    on a public repository and quote the marker.
-
-    Args:
-        api: The GitHub client.
-        repository: The repository that holds the issue, as owner/name.
-
-    Returns:
-        The issue, or None when none is open.
-    """
-    issues = _as_list(api.get(f"repos/{repository}/issues?state=open&per_page=100"), "issues")
-    for issue in issues:
-        body = issue.get("body")
-        author = _nested(issue, "user", "login")
-        if (
-            "pull_request" not in issue
-            and author == REPORT_AUTHOR
-            and isinstance(body, str)
-            and REPORT_MARKER in body
-        ):
-            return issue
-    return None
-
-
-def report_not_released(
-    api: GitHubWriter, repository: str, decisions: list[Decision], run_url: str
-) -> str:
-    """Open, update or close the issue that lists the repositories not released.
-
-    Args:
-        api: The GitHub client, able to write issues in `repository`.
-        repository: The repository that holds the issue, as owner/name.
-        decisions: Every decision.
-        run_url: This run's URL, or empty outside Actions.
-
-    Returns:
-        A sentence naming what was done, for the log.
-    """
-    body = not_released_report(decisions, run_url, held_releases(api, decisions))
-    issue = _report_issue(api, repository)
-    if body is None:
-        if issue is None:
-            return "Every repository was released or is up to date; no issue is open."
-        number = _int(issue.get("number"))
-        api.post(
-            f"repos/{repository}/issues/{number}/comments",
-            {"body": "Every repository is released or up to date again."},
-        )
-        api.patch(f"repos/{repository}/issues/{number}", {"state": "closed"})
-        return f"Closed issue #{number}: every repository is released or up to date."
-    if issue is None:
-        created = _as_dict(
-            api.post(f"repos/{repository}/issues", {"title": REPORT_TITLE, "body": body}),
-            "issue",
-        )
-        return f"Opened issue #{created.get('number')} listing the repositories not released."
-    number = _int(issue.get("number"))
-    if issue.get("body") != body:
-        api.patch(f"repos/{repository}/issues/{number}", {"body": body})
-    return f"Updated issue #{number} listing the repositories not released."
 
 
 def _plan(args: argparse.Namespace, api: GitHubWriter | None, applies: ApplyLookup | None) -> int:
@@ -3770,29 +3807,27 @@ def _plan(args: argparse.Namespace, api: GitHubWriter | None, applies: ApplyLook
         for verdict in decision.left_behind:
             sys.stdout.write(f"  left behind {verdict.sha[:7]}: {'; '.join(verdict.reasons)}\n")
     sys.stdout.write(f"Mode: {mode}. {len(releases)} release pull requests due.\n")
-    if args.report_repository:
-        if mode == "live":
-            try:
-                note = report_not_released(client, args.report_repository, decisions, _run_url())
-            except ApiError as error:
-                note = f"::error::Could not report the repositories not released: {error}"
-        else:
-            try:
-                body = not_released_report(decisions, _run_url(), held_releases(client, decisions))
-                note = (
-                    "Dry run: no repository would be reported as not released."
-                    if body is None
-                    else f"Dry run: would report these in {args.report_repository}:\n{body}"
-                )
-            except ApiError as error:
-                note = f"::error::Could not read the held releases: {error}"
+    held = False
+    report: str | None = None
+    if args.report:
+        try:
+            held_pulls = held_releases(client, decisions)
+            held = mode == "live" and bool(held_pulls)
+            report = not_released_report(decisions, _run_url(), held_pulls)
+            note = report or "Every repository is released, up to date or on its way."
+        except ApiError as error:
+            held = mode == "live"
+            note = f"::error::Could not read the held releases: {error}"
         sys.stdout.write(f"{note}\n")
 
     _append(
         os.environ.get("GITHUB_OUTPUT"),
-        f"mode={mode}\nmatrix={json.dumps(releases, separators=(',', ':'))}\n",
+        f"mode={mode}\nmatrix={json.dumps(releases, separators=(',', ':'))}\n"
+        f"held={json.dumps(held)}\n",
     )
     _append(os.environ.get("GITHUB_STEP_SUMMARY"), summary(decisions, mode))
+    if report is not None:
+        _append(os.environ.get("GITHUB_STEP_SUMMARY"), report)
     return 1 if any(d.outcome in {"error", "rate-limited"} for d in decisions) else 0
 
 
