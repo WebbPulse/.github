@@ -274,7 +274,7 @@ def test_jobs_hold_little_and_are_bounded_and_pinned() -> None:
     jobs = document["jobs"]
     assert isinstance(jobs, dict)
     for name, entry in jobs.items():
-        assert set(entry["permissions"].values()) == {"read"}, name
+        assert set(entry["permissions"].values()) <= {"read"}, name
         if "uses" in entry:
             continue
         assert entry["timeout-minutes"] <= 60
@@ -409,3 +409,24 @@ def test_a_failed_read_is_not_a_quiet_poll(tmp_path: Path) -> None:
     )
     assert process.returncode == 0
     assert calls.count(RUNS) == 4
+
+
+def test_a_hold_or_a_failed_job_fails_the_run() -> None:
+    """The last job needs every other one and fails, so the doorbell can raise an alarm."""
+    jobs = workflow()["jobs"]
+    assert isinstance(jobs, dict)
+    attention = job("attention")
+    assert attention["name"] == "Release needs attention"
+    assert attention["permissions"] == {}
+    needs = attention["needs"]
+    assert isinstance(needs, list)
+    assert set(needs) == set(jobs) - {"attention"}
+    condition = str(attention["if"])
+    assert "contains(needs.*.result, 'failure')" in condition
+    assert "needs.finish.outputs.result == 'held'" in condition
+    assert "needs.promote.outputs.attention == 'true'" in condition
+    outputs = job("promote")["outputs"]
+    assert isinstance(outputs, dict)
+    assert outputs["attention"] == "${{ steps.stage.outputs.attention }}"
+    assert "${{" not in script("attention")
+    assert script("attention").rstrip().endswith("exit 1")

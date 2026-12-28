@@ -71,6 +71,7 @@ jobs:
       result: ${{ steps.stage.outputs.result }}
       mode: ${{ steps.stage.outputs.mode }}
       open: ${{ steps.stage.outputs.open }}
+      attention: ${{ steps.stage.outputs.attention }}
       sha: ${{ steps.stage.outputs.sha }}
       title: ${{ steps.stage.outputs.title }}
       supersede: ${{ steps.stage.outputs.supersede }}
@@ -223,3 +224,21 @@ jobs:
             --stage promote \
             --mode live \
             --repository "$REPOSITORY"
+
+  attention:
+    name: Release needs attention
+    needs: [validate, promote, release, settle, finish]
+    if: >-
+      ${{ !cancelled() && (contains(needs.*.result, 'failure')
+      || needs.finish.outputs.result == 'held'
+      || (needs.finish.result == 'skipped' && needs.promote.outputs.attention == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail so the release doorbell raises an alarm
+        env:
+          REPOSITORY: ${{ needs.validate.outputs.repository }}
+        run: |
+          echo "::error::${REPOSITORY:-The requested repository} has a held release or a failed job. The gate comment on its release pull request says why."
+          exit 1

@@ -28,7 +28,9 @@ Three rules, on top of what actionlint already checks:
   the reason: `actions/scanned-upload` uploads the same files after scanning them for
   credentials. No script traces its commands (`set -x`) or prints a variable that
   holds a secret, and no pytest call shows local variables or long tracebacks,
-  because each of those puts credentials in a log or a report (PLAT-1014).
+  because each of those puts credentials in a log or a report (PLAT-1014). No script
+  writes a password, token or secret to `$GITHUB_ENV`, because every later step of
+  the job, test and browser runs included, would hold it (PLAT-1023).
 
 Findings print as `path:line: message`, and as GitHub annotations when the script
 runs inside GitHub Actions. Warnings come from the report-only gates (the SHA
@@ -93,6 +95,8 @@ VARIABLE = re.compile(r"\$(?:\{(?P<braced>\w+)(?!\w|:?\+)|(?P<bare>\w+))")
 VERBOSE_PYTEST = re.compile(
     r"(?:^|\s)(?:--showlocals|--tb(?:=|\s+)(?!(?:short|line|no)\b)\w+)(?=\s|$)"
 )
+ENVIRONMENT_FILE = re.compile(r"(?<!\\)\$\{?GITHUB_ENV\b")
+CREDENTIAL_ASSIGNMENT = re.compile(r"(?i)(?:password|token|secret)[a-z0-9_]*\}?=")
 SHOW_LOCALS_FLAG = re.compile(r"(?:^|\s)-l(?=\s|$)")
 
 Level = Literal["error", "warning"]
@@ -1081,6 +1085,14 @@ def log_problems(step: Node, scopes: tuple[Node, ...]) -> Iterator[tuple[Node, s
                 run,
                 "the script prints a variable that holds a secret; mask it with `::add-mask::` and do not print it",
             )
+    if run is not None and any(
+        ENVIRONMENT_FILE.search(line) and CREDENTIAL_ASSIGNMENT.search(line)
+        for line in lines
+    ):
+        yield (
+            run,
+            "the script writes a password, token or secret to `$GITHUB_ENV`, which hands it to every later step of the job; pass it through the step's `env` or a step output instead (PLAT-1023)",
+        )
     message = "pytest shows local variables or long tracebacks, which puts credentials in the log and the junit report; use `--tb=short`"
     if run is not None and any(
         "pytest" in line

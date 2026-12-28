@@ -574,7 +574,7 @@ def test_id_token_write_is_granted_only_to_jobs_that_assume_a_role(name: str) ->
 def test_every_resolve_step_runs_the_same_script() -> None:
     """The fallback behaves identically in every job that reads CodeArtifact."""
     scripts = resolve_role_scripts()
-    assert len(scripts) == 12
+    assert len(scripts) == 13
     assert len(set(scripts)) == 1
 
 
@@ -1240,9 +1240,11 @@ def test_tooling_ref_defaults_to_the_called_workflow_commit(name: str) -> None:
         options = checkout["with"]
         assert isinstance(options, dict)
         assert options["ref"] == "${{ steps.tooling-ref.outputs.ref }}"
-        resolve = steps[index - 1]
-        assert resolve.get("id") == "tooling-ref"
-        assert resolve.get("if") == checkout.get("if")
+        resolves = [earlier for earlier in steps[:index] if earlier.get("id") == "tooling-ref"]
+        assert len(resolves) == 1
+        resolve = resolves[0]
+        if steps[index - 1] is resolve:
+            assert resolve.get("if") == checkout.get("if")
         environment = resolve["env"]
         assert isinstance(environment, dict)
         assert environment["TOOLING_REF"] == TOOLING_REF_EXPRESSION
@@ -1296,15 +1298,17 @@ def test_resolve_tooling_ref_fails_instead_of_checking_out_the_default_branch(
     assert output == ""
 
 
-def playwright_report_naming_step() -> dict[str, object]:
-    """Return typescript-ci.yml's Playwright report naming step.
+def playwright_report_steps() -> tuple[dict[str, object], dict[str, object]]:
+    """Return typescript-ci.yml's Playwright report naming and upload steps.
 
     Returns:
-        The naming step.
+        The naming step and the upload step.
     """
     steps = load_steps(workflow_jobs("typescript-ci.yml")["playwright"])
     names = [step.get("name") for step in steps]
-    return steps[names.index("Name the Playwright report")]
+    naming = steps[names.index("Name the Playwright report")]
+    upload = steps[names.index("Upload the Playwright report")]
+    return naming, upload
 
 
 def report_name(tmp_path: Path, report: str, working_directory: str) -> str:
@@ -1318,7 +1322,7 @@ def report_name(tmp_path: Path, report: str, working_directory: str) -> str:
     Returns:
         The name the step writes to GITHUB_OUTPUT.
     """
-    naming = playwright_report_naming_step()
+    naming, _ = playwright_report_steps()
     output = tmp_path / "github_output"
     output.write_text("", encoding="utf-8")
     environment = {
@@ -1377,12 +1381,31 @@ def test_playwright_report_names_differ_for_two_callers_in_one_run(
 
 
 def test_playwright_report_is_named_before_anything_can_fail() -> None:
-    """The name is set first and ungated, so a failed checkout still leaves a name."""
+    """The name is set first and ungated, so a failed checkout still uploads."""
     steps = load_steps(workflow_jobs("typescript-ci.yml")["playwright"])
-    naming = playwright_report_naming_step()
+    naming, _ = playwright_report_steps()
     assert steps[0] == naming
     assert "if" not in naming
     assert naming["working-directory"] == "."
+
+
+def test_playwright_upload_uses_the_derived_name_and_keeps_traces() -> None:
+    """The upload takes the step's name and carries test-results/ for retained traces."""
+    naming, upload = playwright_report_steps()
+    inputs = upload["with"]
+    assert isinstance(inputs, dict)
+    name = f"steps.{naming['id']}.outputs.name"
+    assert inputs["name"] == (
+        f"${{{{ inputs.playwright-shards == 1 && {name} || "
+        f"format('{{0}}-shard-{{1}}', {name}, matrix.shard) }}}}"
+    )
+    paths = str(inputs["path"]).splitlines()
+    assert paths == [
+        "${{ inputs.working-directory }}/playwright-report/",
+        "${{ inputs.working-directory }}/test-results/",
+    ]
+    assert inputs["if-no-files-found"] == "ignore"
+    assert upload["if"] == "always() && steps.scanned-upload-tooling.outcome == 'success'"
 
 
 def run_scripts(document: dict[str, object]) -> list[tuple[str, str]]:

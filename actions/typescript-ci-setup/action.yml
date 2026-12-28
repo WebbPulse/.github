@@ -61,6 +61,20 @@ inputs:
     required: false
     default: ""
 
+outputs:
+  codeartifact-token:
+    description: "The masked CodeArtifact token, for a later scanned upload to look for by value. Empty when CodeArtifact is not used."
+    value: ${{ steps.codeartifact-npm.outputs.codeartifact-token }}
+  aws-access-key-id:
+    description: "The CodeArtifact role's access key id, for a later scanned upload to look for by value. Empty when no role was assumed."
+    value: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+  aws-secret-access-key:
+    description: "The CodeArtifact role's secret key, for a later scanned upload to look for by value. Empty when no role was assumed."
+    value: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+  aws-session-token:
+    description: "The CodeArtifact role's session token, for a later scanned upload to look for by value. Empty when no role was assumed."
+    value: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
+
 runs:
   using: composite
   steps:
@@ -140,13 +154,28 @@ runs:
         echo "CODEARTIFACT_DOMAIN_OWNER=$OWNER" >> "$GITHUB_ENV"
 
     - name: Configure AWS credentials for CodeArtifact
+      id: codeartifact-aws
       if: inputs.codeartifact-domain != ''
       uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
       with:
         role-to-assume: ${{ env.CODEARTIFACT_ROLE_ARN }}
         aws-region: ${{ inputs.aws-region || 'us-west-2' }}
+        output-credentials: true
+        output-env-credentials: false
+
+    - name: Keep the region for the later steps
+      if: inputs.codeartifact-domain != ''
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        REGION: ${{ inputs.aws-region || 'us-west-2' }}
+      run: |
+        set -euo pipefail
+        echo "AWS_REGION=$REGION" >> "$GITHUB_ENV"
+        echo "AWS_DEFAULT_REGION=$REGION" >> "$GITHUB_ENV"
 
     - name: Log in to CodeArtifact for npm
+      id: codeartifact-npm
       if: inputs.codeartifact-domain != ''
       shell: bash
       working-directory: ${{ inputs.working-directory }}
@@ -154,6 +183,10 @@ runs:
         CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
         CODEARTIFACT_REPOSITORY: ${{ inputs.codeartifact-repository }}
         CODEARTIFACT_NAMESPACE: ${{ inputs.codeartifact-namespace }}
+        AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+        AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
+        AWS_REGION: ${{ inputs.aws-region || 'us-west-2' }}
       run: |
         set -euo pipefail
         aws codeartifact login \
@@ -162,6 +195,14 @@ runs:
           --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
           --repository "$CODEARTIFACT_REPOSITORY" \
           --namespace "$CODEARTIFACT_NAMESPACE"
+        USERCONFIG=$(npm config get userconfig)
+        TOKEN=$(sed -n 's#^//[^[:space:]]*\.codeartifact\.[^[:space:]]*:_authToken=##p' "$USERCONFIG" | tail -n 1)
+        if [ -z "$TOKEN" ]; then
+          echo "::error::CodeArtifact login wrote no npm token."
+          exit 1
+        fi
+        echo "::add-mask::$TOKEN"
+        echo "codeartifact-token=$TOKEN" >> "$GITHUB_OUTPUT"
 
     - name: Install dependencies
       shell: bash

@@ -1582,11 +1582,22 @@ def test_zap_job_is_least_privilege_and_only_gates_when_asked() -> None:
 
 
 def test_zap_reports_upload_with_short_retention() -> None:
-    """The HTML, JSON and Markdown reports upload as an artifact kept for a week."""
+    """The HTML, JSON and Markdown reports upload as an artifact kept for a week, after the credential scan."""
     upload = zap_step("Upload the ZAP reports")
-    assert upload["if"] == "always()"
+    assert upload["if"] == "always() && steps.tooling.outcome == 'success'"
+    assert upload["uses"] == "./.zap-tooling/actions/scanned-upload"
+    checkout = zap_step("Check out the scanned upload action")
+    assert checkout["with"] == {
+        "repository": "WebbPulse/.github",
+        "ref": "${{ steps.tooling-ref.outputs.ref }}",
+        "path": ".zap-tooling",
+        "sparse-checkout": "actions/scanned-upload",
+        "persist-credentials": False,
+    }
     settings = upload["with"]
     assert isinstance(settings, dict)
+    for name in ("AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        assert f"'{name}'" in str(settings["known-secret-env"])
     assert settings["retention-days"] == 7
     for extension in ("html", "json", "md"):
         assert f"report-*.{extension}" in str(settings["path"])

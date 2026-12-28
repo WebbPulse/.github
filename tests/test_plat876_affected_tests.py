@@ -19,6 +19,7 @@ import affected_tests  # noqa: E402
 
 CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 UPLOAD_PIN = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+SCANNED_UPLOAD = "./.scanned-upload-tooling/actions/scanned-upload"
 DOWNLOAD_PIN = "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333"
 FAKE_VITEST = """#!/usr/bin/env python3
 import json, pathlib, sys
@@ -693,6 +694,9 @@ def test_off_callers_run_the_same_commands() -> None:
     assert main["steps"][0]["with"]["fetch-depth"] == "${{ inputs.affected-tests == 'report' && 2 || 1 }}"
     shard_upload = step("vitest-shards", "Upload the shard report")
     assert str(shard_upload["if"]).startswith("success() || (inputs.affected-tests == 'report' && ")
+    assert "inputs.affected-tests == 'report'" in str(
+        step("playwright", "Add the JSON reporter to the Playwright tests")["if"]
+    )
 
 
 def test_the_report_job_is_report_only_and_least_privilege() -> None:
@@ -708,7 +712,7 @@ def test_the_report_job_is_report_only_and_least_privilege() -> None:
 
 def test_every_new_step_is_best_effort_and_pinned() -> None:
     """New steps in the gating jobs cannot fail them, and every action keeps the file's pins."""
-    pins = {CHECKOUT_PIN, UPLOAD_PIN, DOWNLOAD_PIN}
+    pins = {CHECKOUT_PIN, SCANNED_UPLOAD, DOWNLOAD_PIN}
     new = {
         "typescript-ci": [
             "Name the affected test artifacts",
@@ -717,6 +721,7 @@ def test_every_new_step_is_best_effort_and_pinned() -> None:
             "Add the blob reporter to the unit tests",
             "Upload the unit test blob report",
         ],
+        "playwright": ["Add the JSON reporter to the Playwright tests", "Upload the Playwright JSON report"],
     }
     for job, names in new.items():
         for name in names:
@@ -1066,7 +1071,7 @@ def test_e2e_local_report_steps_are_best_effort_pinned_and_gated_on_report() -> 
         assert entry.get("continue-on-error") is True, name
         assert entry.get("if"), name
         uses = entry.get("uses")
-        assert uses is None or str(uses) in {CHECKOUT_PIN, UPLOAD_PIN}, name
+        assert uses is None or str(uses) in {CHECKOUT_PIN, SCANNED_UPLOAD}, name
         assert "${{" not in str(entry.get("run", "")), name
         assert "cache" not in str(uses or ""), name
     tooling = e2e_local_step("Check out the affected test tooling")["with"]

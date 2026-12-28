@@ -1744,31 +1744,49 @@ jobs:
             "${RECONCILE_FLAG[@]}"
 
       - name: Authenticate the CodeArtifact index for uv
+        id: codeartifact-index
         if: steps.deploy-recheck.outputs.yield != 'true' && inputs.codeartifact-domain != ''
         env:
-          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
-          CODEARTIFACT_DOMAIN_OWNER: ${{ secrets.codeartifact-domain-owner != '' && secrets.codeartifact-domain-owner || vars.CODEARTIFACT_DOMAIN_OWNER }}
           CODEARTIFACT_INDEX: ${{ inputs.codeartifact-index }}
         run: |
           set -euo pipefail
           INDEX=$(echo "$CODEARTIFACT_INDEX" | tr '[:lower:]' '[:upper:]' | tr -c '[:alnum:]' '_')
           INDEX=${INDEX%_}
-          TOKEN=$(aws codeartifact get-authorization-token \
-            --domain "$CODEARTIFACT_DOMAIN" \
-            --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
-            --query authorizationToken \
-            --output text)
-          echo "::add-mask::$TOKEN"
           echo "UV_INDEX_${INDEX}_USERNAME=aws" >> "$GITHUB_ENV"
-          echo "UV_INDEX_${INDEX}_PASSWORD=$TOKEN" >> "$GITHUB_ENV"
-          echo "Authenticated the $CODEARTIFACT_INDEX index."
+          echo "password-env=UV_INDEX_${INDEX}_PASSWORD" >> "$GITHUB_OUTPUT"
+          echo "The install step fetches the $CODEARTIFACT_INDEX index token for itself and keeps it to that step."
 
       - name: Install the e2e dependency group
+        id: e2e-install
         if: steps.deploy-recheck.outputs.yield != 'true'
         working-directory: ${{ inputs.working-directory }}
         env:
           INSTALL_COMMAND: ${{ inputs.install-command }}
-        run: eval "$INSTALL_COMMAND"
+          CODEARTIFACT_DOMAIN: ${{ inputs.codeartifact-domain }}
+          CODEARTIFACT_DOMAIN_OWNER: ${{ secrets.codeartifact-domain-owner != '' && secrets.codeartifact-domain-owner || vars.CODEARTIFACT_DOMAIN_OWNER }}
+          CODEARTIFACT_PASSWORD_ENV: ${{ steps.codeartifact-index.outputs.password-env }}
+        run: |
+          set -eo pipefail
+          if [ -n "$CODEARTIFACT_PASSWORD_ENV" ]; then
+            if ! [[ "$CODEARTIFACT_PASSWORD_ENV" =~ ^UV_INDEX_[A-Z0-9_]+_PASSWORD$ ]]; then
+              echo "::error::The CodeArtifact index resolved to an unexpected variable name, $CODEARTIFACT_PASSWORD_ENV."
+              exit 1
+            fi
+            TOKEN=$(aws codeartifact get-authorization-token \
+              --domain "$CODEARTIFACT_DOMAIN" \
+              --domain-owner "$CODEARTIFACT_DOMAIN_OWNER" \
+              --query authorizationToken \
+              --output text)
+            if [ -z "$TOKEN" ] || [ "$TOKEN" = "None" ]; then
+              echo "::error::CodeArtifact returned no authorization token."
+              exit 1
+            fi
+            echo "::add-mask::$TOKEN"
+            echo "codeartifact-token=$TOKEN" >> "$GITHUB_OUTPUT"
+            export "${CODEARTIFACT_PASSWORD_ENV}=${TOKEN}"
+            unset TOKEN
+          fi
+          eval "$INSTALL_COMMAND"
 
       - name: Activate the project environment
         if: steps.deploy-recheck.outputs.yield != 'true'
@@ -2591,8 +2609,10 @@ jobs:
       - name: Upload the browser artifacts
         if: always() && steps.tooling.outcome == 'success' && steps.scrub.outcome == 'success' && steps.deploy-recheck.outputs.yield != 'true' && !(needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true')
         uses: ./.live-alias-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.e2e-install.outputs.codeartifact-token }}
         with:
-          known-secret-env: ${{ env.E2E_USER_PASSWORD != '' && 'E2E_USER_PASSWORD' || '' }} ${{ env.AWS_SECRET_ACCESS_KEY != '' && 'AWS_SECRET_ACCESS_KEY' || '' }} ${{ env.AWS_SESSION_TOKEN != '' && 'AWS_SESSION_TOKEN' || '' }}
+          known-secret-env: ${{ env.E2E_USER_PASSWORD != '' && 'E2E_USER_PASSWORD' || '' }} ${{ env.AWS_ACCESS_KEY_ID != '' && 'AWS_ACCESS_KEY_ID' || '' }} ${{ env.AWS_SECRET_ACCESS_KEY != '' && 'AWS_SECRET_ACCESS_KEY' || '' }} ${{ env.AWS_SESSION_TOKEN != '' && 'AWS_SESSION_TOKEN' || '' }} ${{ steps.e2e-install.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }}
           name: e2e-browser-${{ needs.gate.outputs.environment }}
           path: ${{ inputs.working-directory }}/e2e-browser-artifacts
           retention-days: 7
@@ -2603,9 +2623,10 @@ jobs:
         if: always() && steps.tooling.outcome == 'success' && steps.scrub.outcome == 'success' && steps.deploy-recheck.outputs.yield != 'true'
         uses: ./.live-alias-tooling/actions/scanned-upload
         env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.e2e-install.outputs.codeartifact-token }}
           SCAN_READ_ONLY_PASSWORD: ${{ needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true' && (secrets.E2E_USER_PASSWORD != '' && secrets.E2E_USER_PASSWORD || secrets.e2e-user-password) || '' }}
         with:
-          known-secret-env: ${{ needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true' && 'SCAN_READ_ONLY_PASSWORD' || '' }} ${{ env.E2E_USER_PASSWORD != '' && 'E2E_USER_PASSWORD' || '' }} ${{ env.AWS_SECRET_ACCESS_KEY != '' && 'AWS_SECRET_ACCESS_KEY' || '' }} ${{ env.AWS_SESSION_TOKEN != '' && 'AWS_SESSION_TOKEN' || '' }}
+          known-secret-env: ${{ needs.gate.outputs.read-only == 'true' && needs.gate.outputs.read-only-signed-in == 'true' && 'SCAN_READ_ONLY_PASSWORD' || '' }} ${{ env.E2E_USER_PASSWORD != '' && 'E2E_USER_PASSWORD' || '' }} ${{ env.AWS_ACCESS_KEY_ID != '' && 'AWS_ACCESS_KEY_ID' || '' }} ${{ env.AWS_SECRET_ACCESS_KEY != '' && 'AWS_SECRET_ACCESS_KEY' || '' }} ${{ env.AWS_SESSION_TOKEN != '' && 'AWS_SESSION_TOKEN' || '' }} ${{ steps.e2e-install.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }}
           name: e2e-junit-${{ needs.gate.outputs.environment }}
           path: ${{ inputs.working-directory }}/e2e-results.xml
           retention-days: 7
@@ -2908,6 +2929,28 @@ jobs:
       TARGET_SHA: ${{ needs.gate.outputs.sha }}
       ZAP_WORK_DIR: ${{ github.workspace }}/zap-baseline
     steps:
+      - name: Resolve the scanned upload tooling ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || inputs.tooling-ref || job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TOOLING_REF" ]; then
+            echo "::error::Could not resolve the WebbPulse/.github commit this workflow was called at. Pass tooling-ref set to the SHA pinned in uses:."
+            exit 1
+          fi
+          echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the scanned upload action
+        id: tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .zap-tooling
+          sparse-checkout: actions/scanned-upload
+          persist-credentials: false
+
       - name: Check out the caller's ZAP rules file
         if: inputs.zap-rules-file != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -3111,9 +3154,10 @@ jobs:
           fi
 
       - name: Upload the ZAP reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.tooling.outcome == 'success'
+        uses: ./.zap-tooling/actions/scanned-upload
         with:
+          known-secret-env: ${{ env.AWS_ACCESS_KEY_ID != '' && 'AWS_ACCESS_KEY_ID' || '' }} ${{ env.AWS_SECRET_ACCESS_KEY != '' && 'AWS_SECRET_ACCESS_KEY' || '' }} ${{ env.AWS_SESSION_TOKEN != '' && 'AWS_SESSION_TOKEN' || '' }}
           name: zap-baseline-${{ needs.gate.outputs.environment }}
           path: |
             ${{ env.ZAP_WORK_DIR }}/report-*.html

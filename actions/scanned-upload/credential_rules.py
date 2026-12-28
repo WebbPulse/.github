@@ -31,10 +31,12 @@ WORD: Final = re.compile(r"[A-Za-z]?[a-z]*\d*|[A-Z]+\d*")
 SHORT_TOKEN: Final = re.compile(r"(?=[A-Za-z]*\d)(?![A-Za-z]?\d+$)[A-Za-z0-9]{8,}")
 MIN_BARE_LENGTH: Final = 16
 TOKEN_ROUTES: Final = (
-    r"(?:accept-)?invite|invitation|share|reset|reset-password|password-reset"
+    r"(?:accept-)?invite|invitation|share|shared|reset|reset-password|password-reset"
     r"|verify|verify-email|confirm-email|magic|magic-link"
 )
 SIGNATURE_PARAMETERS: Final = ("signature", "sig")
+GATE_COOKIES: Final = ("CloudFront-Policy", "CloudFront-Signature", "CloudFront-Key-Pair-Id")
+GATE_COOKIE_NAMES: Final = frozenset(map(names.normalised, GATE_COOKIES))
 
 
 def names_credential(name: str) -> bool:
@@ -64,6 +66,18 @@ def names_credential_parameter(name: str) -> bool:
         or names.is_credential_query_param(name)
         or names.normalised(name).endswith(SIGNATURE_PARAMETERS)
     )
+
+
+def names_gate_cookie(name: str) -> bool:
+    """Whether this is one of the signed cookies that open a CloudFront access gate.
+
+    Args:
+        name: The cookie's name.
+
+    Returns:
+        True for the policy, the signature and the key pair ID.
+    """
+    return names.normalised(name) in GATE_COOKIE_NAMES
 
 
 def is_live(value: str) -> bool:
@@ -188,6 +202,16 @@ TEXT_RULES: Final[tuple[TextRule, ...]] = (
         ),
         _live,
     ),
+    TextRule(
+        "cloudfront-cookie",
+        re.compile(
+            rf"\b(?:{'|'.join(GATE_COOKIES)})"
+            r"(?:[\"']?\s*[:=]\s*|[\"']\s*,\s*(?:[\"']value[\"']\s*:\s*)?(?=b?[\"']))"
+            r"b?[\"']?(?!CloudFront-)(?P<value>[\w~+/=%-]{12,})",
+            re.I | re.ASCII,
+        ),
+        _live,
+    ),
     TextRule("aws-access-key-id", re.compile(r"(?<![A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}(?![A-Za-z0-9])")),
     TextRule("github-token", re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
     TextRule("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")),
@@ -302,6 +326,8 @@ class JsonWalk:
         name = node.get("name")
         if isinstance(name, str) and names.is_credential_header(name):
             self._count("credential-header", node.get("value"))
+        if isinstance(name, str) and names_gate_cookie(name):
+            self._count("cloudfront-cookie", node.get("value"))
         kind = node.get("type")
         if isinstance(kind, str) and kind.lower() == "password":
             for key in names.SNAPSHOT_VALUE_KEYS:
@@ -311,6 +337,8 @@ class JsonWalk:
     def _member(self, key: str, value: JsonValue) -> None:
         """Count what one member's key says about its value."""
         lowered = names.normalised(key)
+        if names_gate_cookie(key):
+            self._count("cloudfront-cookie", value)
         if isinstance(value, list) and (lowered == "cookies" or lowered in names.STORAGE_KEYS):
             rule = "cookie" if lowered == "cookies" else "web-storage"
             for item in value:

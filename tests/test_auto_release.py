@@ -619,6 +619,58 @@ def test_an_open_release_of_an_older_commit_is_superseded() -> None:
     assert planner.matrix([decision])[0]["supersede"] is True
 
 
+@pytest.mark.parametrize(
+    ("age", "statuses", "outcome"),
+    [
+        (timedelta(minutes=5), [], "release-open"),
+        (timedelta(minutes=9, seconds=59), ["completed"], "release-open"),
+        (timedelta(minutes=10), ["completed"], "due"),
+        (timedelta(minutes=60), ["completed", "in_progress"], "release-open"),
+        (timedelta(minutes=60), ["queued"], "release-open"),
+        (timedelta(minutes=60), ["completed"], "due"),
+        (timedelta(hours=1, minutes=59), ["in_progress"], "release-open"),
+        (timedelta(hours=2), ["in_progress"], "due"),
+    ],
+)
+def test_a_release_still_being_checked_is_not_superseded(
+    age: timedelta, statuses: list[str], outcome: str
+) -> None:
+    """A newer good commit waits for a release whose checks are running, up to two hours."""
+    opened = pull(7, "release/2026-12-08-aaaaaaa", OLD) | {"created_at": (NOW - age).isoformat()}
+    found = {"check_runs": [{"status": status} for status in statuses]}
+    api = FakeGitHub(
+        responses(pulls=[opened])
+        | green(NEW)
+        | {f"repos/{REPO}/commits/{OLD}/check-runs?per_page=100&page=1": found}
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == outcome
+    assert decision.supersede is (outcome == "due")
+
+
+def test_an_unfinished_check_on_a_later_page_protects_the_release() -> None:
+    """Every page of check runs is read before a release counts as finished."""
+    opened = pull(7, "release/2026-12-08-aaaaaaa", OLD) | {
+        "created_at": (NOW - timedelta(minutes=60)).isoformat()
+    }
+    path = f"repos/{REPO}/commits/{OLD}/check-runs?per_page=100&page="
+    api = FakeGitHub(
+        responses(pulls=[opened])
+        | green(NEW)
+        | {
+            f"{path}1": {"check_runs": [{"status": "completed"}] * 100},
+            f"{path}2": {"check_runs": [{"status": "queued"}]},
+        }
+    )
+
+    decision = decide(api)
+
+    assert decision.outcome == "release-open"
+    assert "#7 at aaaaaaa is still being checked" in decision.detail
+
+
 def test_an_open_release_newer_than_the_last_good_commit_is_not_rolled_back() -> None:
     """A release someone pinned to a newer commit is never replaced by an older one."""
     api = FakeGitHub(responses(pulls=[pull(7, "release/2026-12-09-ccccccc", NEW)]) | green(MIDDLE))
@@ -1220,7 +1272,7 @@ def test_a_production_destroy_outside_the_allowlist_holds_the_release() -> None:
     assert report.outcome == "held"
     (gate,) = [gate for gate in report.gates if not gate.passed]
     assert gate.name == "production-plan"
-    assert "aws_lambda_function.api, outside the plan_allowlist" in gate.detail
+    assert "aws_lambda_function.api, which may hold data" in gate.detail
 
 
 def test_a_production_destroy_inside_the_allowlist_merges() -> None:
@@ -1232,7 +1284,185 @@ def test_a_production_destroy_inside_the_allowlist_merges() -> None:
     )
 
     assert report.outcome == "merged", report.detail
-    assert "only allowlisted" in gate_named(report, "production-plan").detail
+    assert "or allowlisted" in gate_named(report, "production-plan").detail
+
+
+def removal_plan(*addresses: str) -> dict[str, Any]:
+    """Build the plan arguments for a plan that destroys these addresses.
+
+    Args:
+        addresses: Each destroyed resource's address.
+
+    Returns:
+        The summary and text as the plane's check run writes them.
+    """
+    items = "\n".join(f"- `- {address}`" for address in addresses)
+    return {
+        "plan_summary": f"Terraform plan: 1 to add, 3 to change, {len(addresses)} to destroy.",
+        "plan_text": f"### Destroy ({len(addresses)})\n\n{items}",
+    }
+
+
+CARMODPICKER_REMOVALS = (
+    "aws_cloudwatch_event_rule.ses_outcomes",
+    "aws_cloudwatch_event_target.ses_outcomes",
+    "module.ses.aws_sesv2_configuration_set_event_destination.notifications[0]",
+)
+WATCHLAMP_REMOVALS = (
+    'module.api.aws_apigatewayv2_route.this["GET /v1/email-confirmations/{token}"]',
+    'module.api.aws_apigatewayv2_route.this["POST /v1/email-confirmations/{token}"]',
+    "module.github_actions_ci_role.aws_iam_role_policy.this[0]",
+)
+SPANWAKE_REMOVALS = tuple(
+    f'module.api.aws_apigatewayv2_route.this["{route}"]'
+    for route in (
+        "GET /v1/query/{query_id}",
+        "GET /v1/query/{query_id}/results",
+        "POST /v1/analysis/traces/{trace_id}/explain",
+        "POST /v1/query/errors",
+        "POST /v1/query/histograms",
+        "POST /v1/query/latency",
+        "POST /v1/query/logs",
+        "POST /v1/query/trace-search",
+        "POST /v1/query/traces",
+    )
+)
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [CARMODPICKER_REMOVALS, WATCHLAMP_REMOVALS, SPANWAKE_REMOVALS],
+    ids=["CarModPicker", "Watchlamp", "Spanwake-117"],
+)
+def test_real_plans_that_remove_only_configuration_merge(addresses: tuple[str, ...]) -> None:
+    """Removals taken from product plans that hold no data need no allowlist."""
+    api = FakeGitHub(merge_bodies(**removal_plan(*addresses)))
+
+    report = merge(api, entry=target(plan_allowlist=[]))
+
+    assert report.outcome == "merged", report.detail
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "aws_dynamodb_table.items",
+        'module.data.aws_dynamodb_table.this["users"]',
+        "aws_s3_bucket.uploads",
+        "aws_s3_object.seed",
+        "aws_s3_bucket_versioning.uploads",
+        "aws_kms_key.data",
+        "aws_secretsmanager_secret.api",
+        "aws_ssm_parameter.token",
+        "aws_cognito_user_pool.users",
+        "aws_rds_cluster.main",
+        "aws_cloudwatch_log_group.api",
+        "aws_ecr_repository.api",
+        "aws_route53_zone.main",
+        "aws_route53domains_registered_domain.main",
+        "aws_ses_domain_identity.main",
+        "aws_sesv2_email_identity.domain",
+        "aws_sqs_queue.work",
+        "aws_lambda_function.api",
+        "aws_cloudfront_distribution.web",
+        "aws_something_nobody_listed.x",
+        'module.x["aws_iam_role.fake"].aws_dynamodb_table.items',
+        'aws_dynamodb_table.items["aws_iam_role.fake"]',
+        "aws_iam_role.app (deposed object 1a2b3c4d)",
+        "data.aws_iam_role.app",
+        "not an address",
+    ],
+)
+def test_one_removal_that_may_hold_data_holds_the_release(address: str) -> None:
+    """A data store, an unlisted type or an unreadable address holds, even beside safe ones."""
+    api = FakeGitHub(merge_bodies(**removal_plan(*CARMODPICKER_REMOVALS, address)))
+
+    report = merge(api, entry=target(plan_allowlist=[]))
+
+    assert report.outcome == "held"
+    detail = gate_named(report, "production-plan").detail
+    assert address in detail
+    assert "ses_outcomes" not in detail
+
+
+def test_a_replaced_table_holds_the_release() -> None:
+    """A replace destroys the old resource, so it is judged as a destroy."""
+    api = FakeGitHub(
+        merge_bodies(
+            plan_summary="Terraform plan: 1 to add, 0 to change, 1 to destroy.",
+            plan_text="### Replace (1)\n\n- `-/+ aws_dynamodb_table.items`",
+        )
+    )
+
+    assert merge(api, entry=target(plan_allowlist=[])).outcome == "held"
+
+
+DELETE_ONLY_ADDRESSES = (
+    "module.worker.aws_iam_role.this",
+    'aws_route53_record.this["old"]',
+    "aws_kms_alias.data",
+)
+
+
+@pytest.mark.parametrize("address", DELETE_ONLY_ADDRESSES)
+def test_deleting_a_role_record_or_alias_merges(address: str) -> None:
+    """A reviewed plain delete of one of these already ran on staging, so it passes."""
+    api = FakeGitHub(merge_bodies(**removal_plan(address)))
+
+    report = merge(api, entry=target(plan_allowlist=[]))
+
+    assert report.outcome == "merged", report.detail
+
+
+@pytest.mark.parametrize("address", DELETE_ONLY_ADDRESSES)
+@pytest.mark.parametrize("line", ["- `-/+ {}`", "  # {} must be replaced"])
+def test_replacing_a_role_record_or_alias_holds_the_release(address: str, line: str) -> None:
+    """A new principal id, a DNS gap or a renamed alias needs someone to look."""
+    api = FakeGitHub(
+        merge_bodies(
+            plan_summary="Terraform plan: 1 to add, 0 to change, 1 to destroy.",
+            plan_text=line.format(address),
+        )
+    )
+
+    report = merge(api, entry=target(plan_allowlist=[]))
+
+    assert report.outcome == "held"
+    assert address in gate_named(report, "production-plan").detail
+
+
+def test_an_address_named_as_both_deleted_and_replaced_counts_as_replaced() -> None:
+    """Conflicting lines about one resource are read the careful way."""
+    reading = planner.read_plan(
+        "Terraform plan: 1 to add, 0 to change, 1 to destroy.",
+        "- `- aws_iam_role.app`\n- `-/+ aws_iam_role.app`",
+    )
+
+    assert reading.addresses == ("aws_iam_role.app",)
+    assert reading.deleted == frozenset()
+
+
+def test_no_type_that_stores_something_is_listed_as_removable() -> None:
+    """Nothing in the list is a store, a key, an identity or a zone."""
+    stores = (
+        "aws_dynamodb_",
+        "aws_kms_key",
+        "aws_secretsmanager_",
+        "aws_ssm_",
+        "aws_cognito_",
+        "aws_rds_",
+        "aws_db_",
+        "aws_route53_zone",
+        "aws_route53domains_",
+        "aws_sesv2_email_identity",
+        "aws_ses_domain_identity",
+    )
+    exact = {"aws_s3_bucket", "aws_s3_object", "aws_cloudwatch_log_group", "aws_ecr_repository"}
+
+    listed = planner.REPLACEABLE_TYPES | planner.DELETABLE_TYPES
+    assert not [name for name in listed if name.startswith(stores)]
+    assert not listed & exact
+    assert not planner.REPLACEABLE_TYPES & planner.DELETABLE_TYPES
 
 
 def test_a_destroy_the_check_run_does_not_name_is_held_even_with_an_allowlist() -> None:
@@ -1337,7 +1567,7 @@ def test_a_plane_replacement_outside_the_allowlist_holds_the_release() -> None:
 
     assert report.outcome == "held"
     detail = gate_named(report, "production-plan").detail
-    assert f"{PLANE_REPLACED}, outside the plan_allowlist" in detail
+    assert f"{PLANE_REPLACED}, which may hold data" in detail
 
 
 def test_a_plane_destroy_with_no_listed_address_holds_even_with_an_allowlist() -> None:
@@ -2458,18 +2688,27 @@ def test_the_gate_runs_first_and_a_no_go_skips_every_later_job() -> None:
     assert document["concurrency"] == {"group": "auto-release", "cancel-in-progress": False}
 
 
-def test_the_plan_job_reports_into_this_repository() -> None:
-    """The plan step names the workflow's own repository as where its issue lives."""
+def test_the_plan_job_reports_held_releases() -> None:
+    """The plan step turns the report on."""
     (step,) = [s for s in workflow()["jobs"]["plan"]["steps"] if s.get("id") == "plan"]
-    assert step["env"]["REPOSITORY"] == "${{ github.repository }}"
-    assert '--report-repository "$REPOSITORY"' in step["run"]
+    assert "--report" in step["run"].split()
+
+
+def test_a_hold_or_a_failed_job_fails_the_run() -> None:
+    """The last job needs every other one and fails, so the doorbell can raise an alarm."""
+    jobs = workflow()["jobs"]
+    attention = jobs["attention"]
+    assert set(attention["needs"]) == set(jobs) - {"attention"}
+    assert attention["name"] == "Release needs attention"
+    assert attention["permissions"] == {}
+    assert "contains(needs.*.result, 'failure')" in attention["if"]
+    assert "needs.plan.outputs.held == 'true'" in attention["if"]
+    assert jobs["plan"]["outputs"]["held"] == "${{ steps.plan.outputs.held }}"
+    assert attention["steps"][-1]["run"].rstrip().endswith("exit 1")
 
 
 def test_every_job_is_read_only_bounded_and_pinned() -> None:
     """Jobs read with least privilege, have timeouts, and pin every action to a commit.
-
-    The plan job alone may also write issues, in this repository only, for its report of
-    the repositories not released.
     """
     document = workflow()
     assert document["permissions"] == {"contents": "read"}
@@ -2477,7 +2716,7 @@ def test_every_job_is_read_only_bounded_and_pinned() -> None:
     expected = {
         "prepare": {"contents": "read"},
         "merge": {"contents": "read"},
-        "plan": {"contents": "read", "issues": "write"},
+        "plan": {"contents": "read"},
     }
     for name, permissions in expected.items():
         job = document["jobs"][name]
@@ -2552,11 +2791,6 @@ def test_the_readme_documents_the_workflow() -> None:
     assert "Since 3.167.0 (PLAT-894)" in text
 
 
-REPORT_REPO = "WebbPulse/.github"
-REPORT_ISSUES = f"repos/{REPORT_REPO}/issues?state=open&per_page=100"
-BOT = {"login": "github-actions[bot]"}
-
-
 def run_reporting_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: FakeGitHub, *, live: bool
 ) -> int:
@@ -2573,7 +2807,7 @@ def run_reporting_plan(
     """
     config = write_config(tmp_path, [target(REPO), target(OTHER, "CAR-1")])
     monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
-    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "summary"))
     mode = (
         ["--event", "schedule"]
         if live
@@ -2588,164 +2822,64 @@ def run_reporting_plan(
             "true",
             "--now",
             NOW.isoformat(),
-            "--report-repository",
-            REPORT_REPO,
+            "--report",
         ],
         api,
     )
 
 
-def test_a_live_plan_opens_an_issue_naming_a_repository_with_red_e2e(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("live", [True, False])
+def test_the_report_names_a_repository_with_red_e2e_and_writes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    live: bool,  # noqa: FBT001
 ) -> None:
-    """A repository whose only unreleased commit has red e2e is reported in a new issue."""
+    """A repository whose only unreleased commit has red e2e is in the log and summary."""
     api = FakeGitHub(
         responses(REPO, unreleased=[], ahead=0)
         | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
         | runs(NEW, "e2e (staging)", run_of("failure"), repo=OTHER)
-        | {REPORT_ISSUES: []}
     )
 
-    code = run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+    code = run_reporting_plan(tmp_path, monkeypatch, api, live=live)
 
     assert code == 0
-    ((method, path, body),) = api.writes
-    assert (method, path) == ("POST", f"repos/{REPORT_REPO}/issues")
-    assert body["title"] == planner.REPORT_TITLE
-    text = str(body["body"])
-    assert planner.REPORT_MARKER in text
-    assert f"| {OTHER} | no-green-commit |" in text
-    assert "`e2e (staging)` is failure" in text
-    assert REPO not in text.replace(OTHER, "")
-
-
-def test_a_live_plan_updates_the_open_issue_instead_of_opening_another(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An issue an earlier run opened is edited in place."""
-    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold", "user": BOT}
-    api = FakeGitHub(
-        responses(REPO, unreleased=[], ahead=0)
-        | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
-        | {REPORT_ISSUES: [{"number": 3, "body": "unrelated"}, existing]}
-    )
-
-    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
-
-    ((method, path, body),) = api.writes
-    assert (method, path) == ("PATCH", f"repos/{REPORT_REPO}/issues/7")
-    assert f"| {OTHER} | no-green-commit |" in str(body["body"])
-
-
-def test_a_live_plan_closes_the_issue_once_every_repository_is_released(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """With nothing held, the open issue gets a closing comment and is closed."""
-    existing = {"number": 7, "body": f"{planner.REPORT_MARKER}\nold", "user": BOT}
-    api = FakeGitHub(
-        responses(REPO, unreleased=[], ahead=0)
-        | responses(OTHER, unreleased=[], ahead=0)
-        | {REPORT_ISSUES: [existing]}
-    )
-
-    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
-
-    assert [(method, path) for method, path, _ in api.writes] == [
-        ("POST", f"repos/{REPORT_REPO}/issues/7/comments"),
-        ("PATCH", f"repos/{REPORT_REPO}/issues/7"),
-    ]
-    assert api.writes[1][2] == {"state": "closed"}
-
-
-def test_a_pull_request_carrying_the_marker_is_not_taken_for_the_issue(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The issues API also lists pull requests; one quoting the marker is skipped."""
-    pull = {"number": 9, "body": planner.REPORT_MARKER, "pull_request": {}, "user": BOT}
-    api = FakeGitHub(
-        responses(REPO, unreleased=[], ahead=0)
-        | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
-        | {REPORT_ISSUES: [pull]}
-    )
-
-    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
-
-    ((method, path, _),) = api.writes
-    assert (method, path) == ("POST", f"repos/{REPORT_REPO}/issues")
-
-
-def test_a_dry_run_prints_the_report_and_writes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A dry run never touches the issue, but logs what it would report."""
-    api = FakeGitHub(
-        responses(REPO, unreleased=[], ahead=0) | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]])
-    )
-
-    run_reporting_plan(tmp_path, monkeypatch, api, live=False)
-
     assert api.writes == []
-    assert REPORT_ISSUES not in api.calls
     out = capsys.readouterr().out
-    assert f"Dry run: would report these in {REPORT_REPO}" in out
     assert f"| {OTHER} | no-green-commit |" in out
+    assert "`e2e (staging)` is failure" in out
+    assert f"| {OTHER} | no-green-commit |" in (tmp_path / "summary").read_text()
+    assert step_outputs(tmp_path / "output")["held"] == "false"
 
 
-def test_a_failed_report_is_logged_as_an_error_without_failing_the_plan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(("live", "held"), [(True, "true"), (False, "false")])
+def test_a_held_release_is_reported_and_marks_a_live_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    live: bool,  # noqa: FBT001
+    held: str,
 ) -> None:
-    """The releases still go out when the issue cannot be read."""
-    api = FakeGitHub(
-        responses(REPO, unreleased=[], ahead=0) | responses(OTHER, unreleased=[DEFAULT_COMMITS[2]]),
-        failures={REPORT_ISSUES: planner.ApiError("HTTP 403", status=403, rate_limited=False)},
-    )
-
-    code = run_reporting_plan(tmp_path, monkeypatch, api, live=True)
-
-    assert code == 0
-    assert api.writes == []
-    assert "::error::Could not report the repositories not released" in capsys.readouterr().out
-
-
-def test_an_issue_someone_else_opened_with_the_marker_is_left_alone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Only the workflow's own issue is edited; an outsider quoting the marker is ignored."""
-    planted = {"number": 5, "body": planner.REPORT_MARKER, "user": {"login": "someone"}}
-    api = FakeGitHub(
-        responses(REPO, unreleased=[], ahead=0)
-        | responses(OTHER, unreleased=[], ahead=0)
-        | {REPORT_ISSUES: [planted]}
-    )
-
-    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
-
-    assert api.writes == []
-
-
-def test_a_held_release_is_listed_with_a_link_to_its_gate_comment(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An open release the merger held by its gates shows up in the report issue."""
-    held = pull(60, "release/2026-12-09-ccccccc", NEW, repo=OTHER)
+    """An open release held by its gates is named, and only a live run ends red for it."""
+    release = pull(60, "release/2026-12-09-ccccccc", NEW, repo=OTHER)
     gate = {"body": f"{planner.GATE_MARKER}\nheld", "html_url": "https://example.test/c/1"}
     api = FakeGitHub(
         responses(REPO, unreleased=[], ahead=0)
-        | responses(OTHER, pulls=[held])
+        | responses(OTHER, pulls=[release])
         | green(NEW, OTHER)
-        | {f"repos/{OTHER}/issues/60/comments?per_page=100": [gate], REPORT_ISSUES: []}
+        | {f"repos/{OTHER}/issues/60/comments?per_page=100": [gate]}
     )
 
-    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+    run_reporting_plan(tmp_path, monkeypatch, api, live=live)
 
-    ((_, _, body),) = api.writes
-    assert f"| {OTHER} | held | Release #60: see [its comment](https://example.test/c/1). |" in str(
-        body["body"]
-    )
+    row = f"| {OTHER} | held | Release #60: see [its comment](https://example.test/c/1). |"
+    assert row in capsys.readouterr().out
+    assert step_outputs(tmp_path / "output")["held"] == held
 
 
 def test_a_release_opened_without_a_gate_comment_is_not_reported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A release pull request no gate has held yet is still on its way, not held."""
     waiting = pull(60, "release/2026-12-09-ccccccc", NEW, repo=OTHER)
@@ -2753,12 +2887,33 @@ def test_a_release_opened_without_a_gate_comment_is_not_reported(
         responses(REPO, unreleased=[], ahead=0)
         | responses(OTHER, pulls=[waiting])
         | green(NEW, OTHER)
-        | {f"repos/{OTHER}/issues/60/comments?per_page=100": [], REPORT_ISSUES: []}
+        | {f"repos/{OTHER}/issues/60/comments?per_page=100": []}
     )
 
     run_reporting_plan(tmp_path, monkeypatch, api, live=True)
 
-    assert api.writes == []
+    assert "released, up to date or on its way" in capsys.readouterr().out
+    assert step_outputs(tmp_path / "output")["held"] == "false"
+
+
+def test_held_releases_that_cannot_be_read_count_as_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The releases still go out, but the run ends red rather than hiding a hold."""
+    waiting = pull(60, "release/2026-12-09-ccccccc", NEW, repo=OTHER)
+    comments_path = f"repos/{OTHER}/issues/60/comments?per_page=100"
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, pulls=[waiting])
+        | green(NEW, OTHER),
+        failures={comments_path: planner.ApiError("HTTP 403", status=403, rate_limited=False)},
+    )
+
+    code = run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert code == 0
+    assert "::error::Could not read the held releases" in capsys.readouterr().out
+    assert step_outputs(tmp_path / "output")["held"] == "true"
 
 
 NEWER = "d" * 40
@@ -2974,6 +3129,33 @@ def test_promote_reports_a_held_release_and_cuts_no_new_one(
     assert "sha" not in values
     assert "#50 held by merge-state." in text
     assert "| merge-state | FAIL |" in text
+
+
+@pytest.mark.parametrize(
+    ("check", "attention"),
+    [
+        ({"status": "in_progress", "conclusion": None}, "false"),
+        ({"status": "completed", "conclusion": "failure"}, "true"),
+    ],
+)
+def test_a_held_release_asks_for_attention_only_once_its_checks_finished(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    check: dict[str, object],
+    attention: str,
+) -> None:
+    """A release waiting for a running check is held without calling anyone."""
+    api = FakeGitHub(
+        merge_bodies()
+        | responses(pulls=[RELEASE_PULL])
+        | runs(NEW, "e2e (staging)", run_of("success") | check)
+    )
+
+    code, values, _ = promote(tmp_path, monkeypatch, api)
+
+    assert code == 0
+    assert values["result"] == "held"
+    assert values["attention"] == attention
 
 
 def test_promote_merges_a_green_release_that_changes_a_workflow(
