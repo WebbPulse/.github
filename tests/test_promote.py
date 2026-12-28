@@ -509,7 +509,14 @@ def summarise(tmp_path: Path, **env: str) -> Result:
 def test_every_non_release_states_its_reason(tmp_path: Path) -> None:
     """Each verdict that promotes nothing says why in the summary."""
     for index, result in enumerate(
-        ("held", "up-to-date", "release-open", "no-green-commit", "not-enrolled")
+        (
+            "held",
+            "up-to-date",
+            "release-open",
+            "no-green-commit",
+            "workflows-differ",
+            "not-enrolled",
+        )
     ):
         scratch = tmp_path / str(index)
         scratch.mkdir()

@@ -23,6 +23,12 @@ Once a newer commit's `e2e (staging)` reached success or failure, an older commi
 only if its own run finished before that, so re-running a superseded commit's e2e cannot
 turn it into the candidate.
 
+A release token cannot create a branch at a commit whose workflow files match no branch, and
+the release App has no `workflows` permission by design. The chosen commit's files under
+`.github/workflows` must therefore match the staging tip's. When they do not, the repository
+is held as `workflows-differ`, naming the files, until the tip or another commit whose files
+match it is known good.
+
 A repository the planner cannot release, because no unreleased commit is known good or it
 could not be judged, and a release a gate holds are listed in the log and job summary with
 `--report`, which auto-release.yml sets. The plan stage then writes `held` to
@@ -109,7 +115,9 @@ FREEZE_CONTEXT = "release-freeze"
 FROZEN_STATES = frozenset({"failure", "error"})
 GATE_MARKER = "<!-- auto-release-gates -->"
 PLANE_NOTHING_TO_RUN = "No runs needed"
-NOT_RELEASED: frozenset[str] = frozenset({"no-green-commit", "error", "rate-limited"})
+NOT_RELEASED: frozenset[str] = frozenset(
+    {"no-green-commit", "workflows-differ", "error", "rate-limited"}
+)
 PRODUCT_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "production"})
 DEFAULT_OWNER = "WebbPulse"
 WORKSPACE_LOOKBACK = 30
@@ -224,6 +232,7 @@ Outcome = Literal[
     "up-to-date",
     "release-open",
     "no-green-commit",
+    "workflows-differ",
     "rate-limited",
     "error",
 ]
@@ -239,6 +248,7 @@ PromoteOutcome = Literal[
     "up-to-date",
     "release-open",
     "no-green-commit",
+    "workflows-differ",
     "error",
 ]
 EnrollmentStatus = Literal[
@@ -1638,6 +1648,53 @@ def find_known_good(
     return None, left_behind
 
 
+def workflow_blobs(api: GitHub, repository: str, ref: str) -> dict[str, str]:
+    """Read the tree entries under `.github/workflows` at one commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        ref: The commit.
+
+    Returns:
+        Each entry's path mapped to its object id; empty when the directory is absent.
+
+    Raises:
+        ApiError: When the directory cannot be read for a reason other than 404.
+    """
+    try:
+        listing = _as_list(
+            api.get(f"repos/{repository}/contents/{WORKFLOWS_PATH}?ref={ref}"), "workflows"
+        )
+    except ApiError as error:
+        if error.status == HTTP_NOT_FOUND:
+            return {}
+        raise
+    return {str(entry.get("path")): str(entry.get("sha")) for entry in listing}
+
+
+def differing_workflows(api: GitHub, repository: str, sha: str, tip: str) -> list[str]:
+    """List the workflow files that are not the same at a commit and at the staging tip.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The commit to release.
+        tip: The newest staging commit.
+
+    Returns:
+        Every path changed, added or removed between the two, sorted; empty when they match.
+
+    Raises:
+        ApiError: When either directory cannot be read.
+    """
+    if sha == tip:
+        return []
+    cut = workflow_blobs(api, repository, sha)
+    newest = workflow_blobs(api, repository, tip)
+    return sorted(path for path in cut.keys() | newest.keys() if cut.get(path) != newest.get(path))
+
+
 def plan_repository(
     api: GitHub,
     target: Target,
@@ -1737,6 +1794,19 @@ def plan_repository(
                 left_behind=tuple(left_behind),
             )
         supersede = True
+
+    tip = str(listed[0].get("sha"))
+    differing = differing_workflows(api, repository, chosen.sha, tip)
+    if differing:
+        files = ", ".join(f"`{path}`" for path in differing)
+        return Decision(
+            repository,
+            "workflows-differ",
+            f"Held: {chosen.sha[:7]} is known good, but these workflow files differ from the "
+            f"{STAGING_BRANCH} tip {tip[:7]}: {files}. The release token cannot create a branch "
+            f"at it, so the release waits for `{E2E_CHECK}` on the tip.",
+            left_behind=tuple(left_behind),
+        )
 
     included = [_subject(candidate) for candidate in candidates[position:]]
     title = f"{target['tracking_issue']}: Release {now.strftime('%Y-%m-%d')}"
@@ -3530,6 +3600,8 @@ def promote_outcome(report: MergeReport, decision: Decision) -> PromoteOutcome:
         return "release-open"
     if decision.outcome == "no-green-commit":
         return "no-green-commit"
+    if decision.outcome == "workflows-differ":
+        return "workflows-differ"
     return "error"
 
 

@@ -394,6 +394,31 @@ jobs:
           print("Already resolved by the workflow, left alone: " + (", ".join(skipped) or "(none)"))
           PY
 
+      - name: Pull the floci image
+        if: inputs.floci-image != ''
+        env:
+          FLOCI_IMAGE: ${{ inputs.floci-image }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$FLOCI_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
+            echo "Not pulled: the image is not pinned by digest, which the next step refuses."
+            exit 0
+          fi
+          DELAYS=(5 15 30)
+          TRIES=$(( ${#DELAYS[@]} + 1 ))
+          for (( ATTEMPT = 1; ATTEMPT <= TRIES; ATTEMPT++ )); do
+            if timeout 180 docker pull --quiet "$FLOCI_IMAGE"; then
+              exit 0
+            fi
+            if [ "$ATTEMPT" -lt "$TRIES" ]; then
+              DELAY=${DELAYS[ATTEMPT - 1]}
+              echo "Pull ${ATTEMPT} of ${TRIES} failed; trying again in ${DELAY}s."
+              sleep "$DELAY"
+            fi
+          done
+          echo "::error::Stack setup failure: ${FLOCI_IMAGE} could not be pulled in ${TRIES} tries, so floci did not start."
+          exit 1
+
       - name: Start floci
         if: inputs.floci-image != ''
         env:
@@ -1643,6 +1668,7 @@ jobs:
         env:
           SUITE_OUTCOME: ${{ steps.page-budget.outcome == 'failure' && 'failure' || steps.suite.outcome }}
           FLOCI_IMAGE: ${{ inputs.floci-image }}
+          JOB_STATUS: ${{ job.status }}
         with:
           script: |
             const fs = require("fs");
@@ -1704,12 +1730,17 @@ jobs:
             const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
             const suiteOutcome = process.env.SUITE_OUTCOME || "skipped";
             const mode = "local";
+            const setupFailed = suiteOutcome === "skipped" && process.env.JOB_STATUS !== "cancelled";
             const conclusion = suiteOutcome === "success" ? "success" : suiteOutcome === "cancelled" ? "cancelled" : "failure";
 
             const lines = [];
             lines.push(`[View the workflow run](${runUrl})`);
             lines.push("");
-            lines.push(`Suite: ${suiteOutcome}. Mode: ${mode}.`);
+            lines.push(
+              setupFailed
+                ? `Stack setup failure: a step before the suite failed, so no test ran. The workflow run names the step. Mode: ${mode}.`
+                : `Suite: ${suiteOutcome}. Mode: ${mode}.`,
+            );
             lines.push("");
             const flociImage = process.env.FLOCI_IMAGE || "";
             const stack = flociImage
@@ -1743,7 +1774,7 @@ jobs:
               status: "completed",
               conclusion,
               output: {
-                title: `${process.env.CHECK_NAME}: ${conclusion} (${mode})`,
+                title: `${process.env.CHECK_NAME}: ${setupFailed ? "stack setup failure" : conclusion} (${mode})`,
                 summary: summary.slice(0, 65000),
               },
             });
@@ -1754,10 +1785,14 @@ jobs:
         env:
           SUITE_OUTCOME: ${{ steps.page-budget.outcome == 'failure' && 'failure' || steps.suite.outcome }}
           FAIL_ON_SUITE_FAILURE: ${{ inputs.fail-on-suite-failure }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           set -euo pipefail
           if [ "$SUITE_OUTCOME" = "success" ]; then
             echo "The suite passed. The check run reports success."
+          elif [ "$SUITE_OUTCOME" = "skipped" ] && [ "$JOB_STATUS" != "cancelled" ]; then
+            echo "::error::Stack setup failure: a step before the suite failed, so no test ran. The first failed step in this job says why."
+            exit 1
           elif [ "$FAIL_ON_SUITE_FAILURE" = "true" ]; then
             echo "::error::The suite concluded ${SUITE_OUTCOME}. The check run lists the failed tests; fail-on-suite-failure is set, so this job fails."
             exit 1

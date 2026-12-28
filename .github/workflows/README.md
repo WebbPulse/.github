@@ -3040,8 +3040,9 @@ The stack is three processes and no AWS runtime calls:
 - **DynamoDB Local** as a service container, published on `dynamodb-port` (8001 by default).
 - **floci**, only when `floci-image` is set, started with `docker run -d` on 127.0.0.1 at
   `floci-port` (4566 by default) for AWS services DynamoDB Local does not cover, such as S3 and
-  SES. A wait step polls `/_floci/health` for up to 60 seconds. Without `floci-image` neither
-  step runs and the stack is the three processes below.
+  SES. Since 3.193.0 (PLAT-1081) its own step pulls the image first, in up to 4 tries with 5,
+  15 and 30 second waits. A wait step polls `/_floci/health` for up to 60 seconds. Without
+  `floci-image` none of these steps run and the stack is the three processes below.
 - **The backend**, started from source by `backend-start-command`, which defaults to
   `uv run --no-sync uvicorn app.composition.app:app --host 127.0.0.1 --port 8000`. That is the composed
   app carrying every domain on one port, which is contract equivalent to the deployed fan out
@@ -3054,6 +3055,9 @@ dependency install, because the shared `webbpulse` package and the `@webbpulse/*
 have no public mirror. Everything else is local: no Secrets Manager, no KMS, no SES, no S3, no
 gateway, no SSM, no X-Ray. With floci on, S3, SES and the other services it emulates are
 served on the runner with dummy credentials, and still reach no AWS endpoint.
+
+When a step before the suite fails, the check run and the job's last step say "Stack setup
+failure" and that no test ran, instead of pointing at failed tests. Since 3.193.0 (PLAT-1081).
 
 **What runs locally, and what stays post deploy.** The local run carries **Reachability**,
 **Identity** minus minting, **Frontend** and **Browser**. **Route cut** is skipped, since
@@ -5593,6 +5597,7 @@ the night it is good.
 | --- | --- |
 | `up-to-date` | `main` already has every `staging` commit. |
 | `no-green-commit` | None of the newest 30 `staging` commits `main` lacks is known good. Nothing is opened or commented. |
+| `workflows-differ` | The newest known good commit's files under `.github/workflows/` differ from the `staging` tip's. The release token has no `workflows` permission, by design, so GitHub refuses a branch there. The release is held, the detail names the files, and it waits for `e2e (staging)` on the tip. Since 3.193.0 (PLAT-1078). |
 | `release-open` | A `staging` pull request into `main` is open, or an open `release/*` pull request already pins the chosen commit or a newer one. Since 3.189.0, also while an open `release/*` pull request of an older commit is still being checked: any check run on its head is unfinished, or it is under 10 minutes old. After 2 hours an unfinished check no longer protects it. |
 | `due` | The chosen commit is released under the title `<KEY-N>: Release <YYYY-MM-DD>`. When an open release pins an older commit and its checks have finished, it is superseded. |
 | `error`, `rate-limited` | A request failed. The run goes on with the other repositories and fails at the end. A rate limit refusal stops every later request at once, with no retry, so the run never spends the budget other workflows share. |
@@ -5703,7 +5708,7 @@ for the calling repository. Passes for one repository never overlap
 | Job | Runs when | What it does |
 |---|---|---|
 | `promote` | always | Merges an open green `release/*` pull request into `main` through the existing gates, as a merge commit and never a bypass, then plans the next release. Writes one summary line for every verdict; a pass that promotes nothing says why, and an `error` verdict fails the job. |
-| `release` | the stage's `open` output is `true` and its `mode` is `live` | Opens the release pull request with [`tools/release-branch/release_branch.sh`](../../tools/release-branch/release_branch.sh), the same script [`release-branch.yml`](#release-branchyml) runs: the same `release/<date>-<sha7>` branch, title, notes and superseding of an older open release. The branch is a ref created at the staging commit itself, with no new commit, so the pull request's head already carries that commit's push-suite `all-checks-passed`, `Standards / Standards` and `e2e (staging)`. The pass ends there; a later pass merges it once its gates are green. A release that changes `.github/workflows/` is opened and merged like any other: SEC reviews every workflow change before it reaches staging, and `GITHUB_TOKEN` can merge it even without the Workflows permission. If GitHub refuses to create the branch or open the pull request, the job fails with GitHub's error in its log. |
+| `release` | the stage's `open` output is `true` and its `mode` is `live` | Opens the release pull request with [`tools/release-branch/release_branch.sh`](../../tools/release-branch/release_branch.sh), the same script [`release-branch.yml`](#release-branchyml) runs: the same `release/<date>-<sha7>` branch, title, notes and superseding of an older open release. The branch is a ref created at the staging commit itself, with no new commit, so the pull request's head already carries that commit's push-suite `all-checks-passed`, `Standards / Standards` and `e2e (staging)`. The pass ends there; a later pass merges it once its gates are green. A release that changes `.github/workflows/` is opened and merged like any other: SEC reviews every workflow change before it reaches staging, and `GITHUB_TOKEN` can merge it even without the Workflows permission. If GitHub refuses to create the branch or open the pull request, the job fails with GitHub's error in its log; since 3.193.0 (PLAT-1078) a 403 on creating the branch also names the call and the workflow files that differ from the `staging` tip. |
 | `production` | `merged-sha` is set | Dispatches each `production-workflows` entry on `main` in order and waits for each run to succeed, then dispatches `e2e-workflow` with `sha` set to the merged commit and links its run. A merge by `GITHUB_TOKEN` starts no push workflow, so this is what deploys it. Each dispatch is tried three times with backoff; a dispatch that still fails, or a deploy that does not succeed, fails the job naming it, and e2e is not dispatched over an old build. It keys on `merged-sha`, not `result`, because a pass can merge and then find the next release due. Use **Re-run failed jobs**: it re-dispatches with the same `merged-sha`, while a full re-run finds nothing to merge. If `main` has moved past `merged-sha`, it dispatches nothing. |
 
 The product's `ci.yml` must run on `push` to `staging`, so the staging commit carries
