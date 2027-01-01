@@ -5,10 +5,16 @@ application repository instead of copying CI and deploy steps around.
 
 ## The rule this repository lives by
 
-**This repository is public and carries nothing estate specific.** No AWS account
-ids, no role ARNs, no bucket names, no ECR registry hostnames, no domain names, no
-CloudFront distribution ids, no workspace names. Every one of those values
-arrives from the caller as an `input` or a `secret`.
+**This repository is public, and the reusable workflows and actions hard-code no deploy
+target.** No credentials, role ARNs, bucket names or CloudFront distribution ids are
+committed here. Every one of those values arrives from the caller as an `input`, a
+`secret` or a variable on the caller's GitHub Environment.
+
+Some names that identify the estate are here, so treat them as public: the release tooling
+lists product repositories, Terraform workspaces and tracking issues in
+[`tools/auto-release/repos.json`](../../tools/auto-release/repos.json), and the
+install and Dependabot templates, with some examples below, name the CodeArtifact registry
+and its account id.
 
 Practical consequences for callers:
 
@@ -409,6 +415,7 @@ The default `uv sync --locked` installs exactly what `uv.lock` pins. Internal pa
 (`webbpulse`, `@webbpulse/*`) are bumped in a pull request that updates the lockfile, so CI,
 deploys and production all run the version that pull request tested. No shared workflow
 re-locks or floats a package at run time.
+
 ---
 
 ## `typescript-ci.yml`
@@ -1056,7 +1063,7 @@ change: one job block plus one `needs` entry.
 
 | Secret | Notes |
 | --- | --- |
-| `role-to-assume` | IAM role ARN assumed via OIDC, needing only read access to the base image repository. |
+| `role-to-assume` | Required. IAM role ARN assumed via OIDC, needing only read access to the base image repository. |
 
 | Output | Notes |
 | --- | --- |
@@ -1495,7 +1502,11 @@ permission its caller did not, and every job here assumes a role through OIDC.
 
 ### The callers
 
-Three products collapse to these. Each was between 554 and 596 lines.
+Three products collapsed to these; each was between 554 and 596 lines. Only Standupless
+still calls this workflow. CarModPicker and WebbPulse-Terraform now ship zips through
+[`python-lambda-zip.yml`](#python-lambda-zipyml) and
+[`lambda-api-deploy.yml`](#lambda-api-deployyml), and their blocks stay as examples of
+the inputs.
 
 **CarModPicker.** Stream consumers, a reachability test that makes `unattributed: none`
 safe, and a bootstrap note pointing at its split plan.
@@ -2235,6 +2246,11 @@ and the role is assumed after the build, exactly as before.
 | `codeartifact-namespace` | string | `"@webbpulse"` | npm scope to bind. Must start with `@`; the workflow fails when `codeartifact-domain` is set and this is empty or unscoped. See [Scope the npm login](#scope-the-npm-login). |
 | `skip-unchanged` | boolean | `false` | Skip the build and upload when the bucket already holds this fingerprint. See [Rebuilding when a build variable changes](#rebuilding-when-a-build-variable-changes). Since 3.109.0. |
 | `fingerprint-paths` | string | `""` | Newline separated paths from the repository root the fingerprint covers. Empty covers `working-directory` and `cache-dependency-path`. Since 3.109.0. |
+| `backend-workflows` | string | `""` | Names of the backend deploy workflows, one per line, that must succeed on this commit before the SPA deploys. Empty deploys at once. |
+| `backend-wait-minutes` | number | `90` | Minutes the backend wait may take before it fails and nothing is deployed. At most 110. |
+| `backend-poll-seconds` | number | `120` | Seconds between workflow run reads during the wait. At least 120. |
+| `backend-grace-seconds` | number | `60` | Seconds after this run was created during which a backend workflow with no run on the commit is still expected to appear. |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/spa-deploy` the backend wait runs. Empty uses `job.workflow_sha`, the commit the caller pinned. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -2437,6 +2453,12 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `terraform-workspaces` | string | `""` | Comma separated plane workspace names whose runs on the deployed commit must finish first. Empty skips the wait. `none` declares no workspace yet and skips it with a notice. See [Waiting on Terraform runs](#waiting-on-terraform-runs). |
 | `terraform-settle-seconds` | number | `60` | Seconds after the newest of those runs finished before the suite starts. |
 | `terraform-timeout-minutes` | number | `20` | Minutes the wait may take before it fails the job. |
+| `live-alias-targets` | string | `""` | JSON object of Lambda function name to alias list, the `lambda-api` module's `deploy_targets` output. Before the suite, every alias named here, in the environment variable `LAMBDA_DEPLOY_TARGETS`, or in an alias-qualified integration of the HTTP API is compared with `$LATEST`, and one that serves something else fails the check. Empty checks the variable and the API's integrations only. |
+| `live-alias-reconcile` | boolean | `true` | Before that check, publish `$LATEST` and move the alias when only configuration lags: the code is the same and no canary is shifting the alias. Code lag is never promoted. `false` only reports lag. |
+| `live-alias-canary` | string | `""` | The `lambda-api` module's `canary` output as JSON. Empty reads the environment variable `LAMBDA_CANARY`. See [Waiting out a canary before the live alias check](#waiting-out-a-canary-before-the-live-alias-check). |
+| `live-alias-canary-wait-minutes` | number | `15` | How long that check waits for a canary in flight before it compares anyway. Keep it under `timeout-minutes`. |
+| `staging-branch` | string | `staging` | Branch whose `e2e (staging)` check a hotfix pull request into `production-branch` is judged against. A pull request from this branch is a release, and the hotfix job does not run for it. |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/hotfix-e2e` the hotfix job runs. Empty uses `job.workflow_sha`, the commit the caller pinned. |
 
 | Secret | Required | Notes |
 | --- | --- | --- |
@@ -3286,6 +3308,7 @@ Configure what is mutated in the project: `[tool.mutmut]` in `pyproject.toml`, o
 | `linear-team-id` | `""` | Linear team id (UUID); required with `file-ticket` and `tracker: linear` |
 | `linear-state-id` | `""` | Linear workflow state to file into, such as the team's Triage state; empty uses the team's default |
 | `timeout-minutes` | `120` | Job timeout |
+| `runs-on` | `ubuntu-latest` | Runner label |
 | `codeartifact-*`, `aws-region` | as in the CI workflows | CodeArtifact login for private packages |
 | `tooling-ref` | `""` | Ref of this repository the tools install from; empty uses `job.workflow_sha`, the commit the caller pinned (PLAT-933) |
 
@@ -3420,6 +3443,9 @@ the five IDs into the list when adding to it.
 Call it from the product's `ci.yml` on pull requests and from a push to the default branch,
 so code scanning has a baseline to compare pull requests against. Grant
 `security-events: write` on the calling job only.
+
+This repository does the second half with `code-scanning-baseline.yml`, which is not
+reusable: on every push to `main` it calls `code-scanning.yml` by its local path.
 
 ```yaml
 on:
@@ -4348,16 +4374,30 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
    - a `uses:` whose ref is not a full 40 character commit SHA, in a job, a step or a
      composite action step. Local `./` paths pass, a `docker://` image must be pinned by
      `@sha256:` digest, and repositories owned by a `trusted-owners` entry (`WebbPulse`
-     by default) may use a tag such as `@v3`;
-   - a `uses:` of a `WebbPulse/.github` action or reusable workflow at any ref but `@v3`,
-     such as a commit SHA, an exact `v3.x.y` tag, an old major or a branch, so no caller
-     silently misses the shared checks added after its pin (PLAT-644). This applies
+     by default), other than `WebbPulse/.github`, may use a tag or a branch;
+   - a `uses:` of a `WebbPulse/.github` action or reusable workflow that is not a released
+     commit, written `@<40 character SHA> # vX.Y.Z` (since 3.176.0, PLAT-934). The SHA must
+     be on `WebbPulse/.github` `main` and the tag in the comment must name that exact
+     commit, so a short SHA, an exact `v3.x.y` tag, an old major, a branch, a missing
+     comment or an unreleased commit all fail. The action proves it against a fetch of
+     `main` and the `v*` tags. The moving `@v3` still passes, with a warning. This applies
      whatever `trusted-owners` is set to;
    - a workflow with no top-level `permissions`, unless every job declares its own, or
      `workflow_call` is its only trigger (a reusable workflow never gets more than its
      caller grants, and the caller is checked in its own repository);
    - a job with `steps:` that declares no `timeout-minutes`. A job that calls a reusable
      workflow cannot carry one and is not checked.
+
+   It warns, without failing the job, about a literal `tooling-ref` for a shared workflow
+   that is not a commit on `WebbPulse/.github` `main`; the action's `enforce-shared-sha`
+   input turns that warning and the one for `@v3` into errors.
+
+   Since 3.177.0 (PLAT-949) it also warns about a job that holds `checks: write` or
+   `statuses: write`, its own or inherited, without an entry in
+   [`check-grant-allowlist.toml`](../../actions/workflow-lint/check-grant-allowlist.toml),
+   and about a job or workflow named `all-checks-passed` or `e2e (staging)` outside its
+   canonical place, since either could forge a required check. The action's
+   `enforce-check-grants` input turns these into errors.
 
    It also warns, without failing the job, about what can put a credential in an artifact or
    a log (since 3.185.0, PLAT-1014): a step that calls `actions/upload-artifact` directly
@@ -4368,6 +4408,9 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
    since 3.188.0 (PLAT-1023), a script that writes a `*PASSWORD*`, `*TOKEN*` or `*SECRET*`
    variable to `$GITHUB_ENV`, which would hand it to every later step of the job.
    The action's `enforce-artifact-uploads` input turns these into errors.
+
+   `workflow-lint.yml` exposes none of the three `enforce-*` inputs, so through the
+   reusable workflow these findings are always warnings.
 
 3. Optionally, when `zizmor-audits` names any audits, runs **zizmor 1.33.1** (PLAT-228),
    installed with `pip --require-hashes` from
@@ -4396,8 +4439,8 @@ and runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml), whic
    message cannot inject a workflow command.
 
 The second and third checks run even when actionlint fails, so one run reports
-everything. Inside Actions each `workflow_lint.py` finding is an error annotation on its
-line.
+everything. Inside Actions each `workflow_lint.py` finding is an error or warning
+annotation on its line.
 
 The workflow itself has `permissions: contents: read`, a 10 minute timeout, and a
 `concurrency` group per caller workflow and ref that cancels superseded runs.
@@ -4406,7 +4449,7 @@ The workflow itself has `permissions: contents: read`, a 10 minute timeout, and 
 
 | Input | Default | Meaning |
 | --- | --- | --- |
-| `trusted-owners` | `WebbPulse` | Owners, comma or whitespace separated, whose actions and reusable workflows may be referenced by tag or branch. |
+| `trusted-owners` | `WebbPulse` | Owners, comma or whitespace separated, whose actions and reusable workflows may be referenced by tag or branch. `WebbPulse/.github` is always held to the rule above. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/workflow-lint` runs. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
 | `zizmor-audits` | `""` | zizmor audits to run, comma or whitespace separated, such as `template-injection`. Empty skips zizmor. Since 3.136.0 (PLAT-228) |
 | `zizmor-enforce` | `false` | Whether zizmor findings fail the job. False reports them as warnings and a step summary table and passes. Since 3.136.0 (PLAT-228) |
@@ -4437,8 +4480,14 @@ script locally from the repository root:
 
 ```bash
 python -m pip install pyyaml==6.0.3
-python path/to/.github/actions/workflow-lint/workflow_lint.py --repo-root .
+python path/to/.github/actions/workflow-lint/workflow_lint.py --repo-root . \
+  --repository WebbPulse/<repository> \
+  --shared-history path/to/.github/.git --shared-main-ref refs/remotes/origin/main
 ```
+
+`--shared-history` names a git directory holding `WebbPulse/.github` `main` and its `v*`
+tags, such as an up to date clone fetched with `--tags`. Without it every SHA pin of this
+repository is reported, because the script cannot prove the commit is on `main`.
 
 The workflow checks the action out of `WebbPulse/.github` at the commit it was called
 at, or at `tooling-ref` when one is passed, into `.workflow-lint-tooling/`, which is untracked in the caller and so never linted. A step
@@ -5355,8 +5404,8 @@ listing (SEC-80). A disabled monitor does not run, so it cannot report itself.
 
 A failure opens one issue in this repository, or comments on it when it says something the
 issue does not. The `alert` job does that with `issues: write`, the only write scope here. The
-issue is never closed automatically. It needs Issues enabled on this repository; without that
-the `alert` job fails too and the failure shows only in the Actions tab.
+issue is never closed automatically. It needs Issues enabled on this repository, and they
+are off, so today the `alert` job fails too and the failure shows only in the Actions tab.
 
 It is report-only. It is not a required check, nothing waits for it, and the check reads with
 the repository's own token (`contents: read`, `actions: read`). A mismatch is read three times a
@@ -5563,6 +5612,7 @@ started 4.9 to 9.0 hours late, and `23 10 * * *` and `23 16 * * *` UTC.
 | `merge` | One job per opted-in repository, one at a time: judges its open `release/*` pull request and merges it when every gate holds. Since 3.79.0 (PLAT-505). |
 | `plan` | Judges every repository and picks the commit to promote. Runs after `merge` even when a merge job failed, so a merged release is not cut again. |
 | `release` | Hands each due promotion to [`release-branch.yml`](#release-branchyml). |
+| `attention` | Named `Release needs attention`. Runs, and always fails, when a job failed or a release is held, so the release doorbell raises an alarm. Since 3.187.0. |
 
 ### What it promotes
 
@@ -5618,9 +5668,8 @@ Since 3.79.0 (PLAT-505). A repository opts in with `"auto_merge": true` in `repo
 the default is `false`. Since 3.97.0 (PLAT-505) `"auto_merge": "dry-run"` opts a
 repository in as a dry run: its `merge` job runs every night with no App token, judges
 every gate, reports what it would merge and writes nothing, whatever the run's mode.
-WebbPulse-Portfolio, the pilot (PLAT-506), is `"dry-run"` until the PLAT lead approves its
-first live merge; no repository is `true`. For an opted-in repository's open `release/*`
-pull request, the `merge` job:
+`repos.json` holds each repository's current setting. For an opted-in repository's open
+`release/*` pull request, the `merge` job:
 
 1. Honours a release freeze. A `release-freeze` commit status in `failure` or `error` on
    the `staging` head or the release head holds the release, and the job then writes no
@@ -5660,8 +5709,8 @@ night or a person.
 ### Tracking issues
 
 Every title starts with a standing release-tracking issue in the owning team, one per
-product (`STUP-960`, `CAR-102`, `PORT-75`, `WEB-35`, `TF-284`, `OMNI-265`, `FLAG-44`,
-`UPTM-51`, `AUDIT-37`, `OBS-61`), declared in `repos.json` next to the repository. The
+product (`STUP-960`, `CAR-102`, `PORT-75`, `WEB-35`, `TF-284`, `FLAG-44`, `UPTM-51`,
+`AUDIT-37`, `OBS-61`), declared in `repos.json` next to the repository. The
 workflow does not create issues: it has no Standupless credential, and a reused issue per
 team gives the same `KEY-N:` link without one. The planner refuses a config entry whose
 key is not in its own team.
@@ -5703,7 +5752,7 @@ for the calling repository. Passes for one repository never overlap
 | Job | Runs when | What it does |
 |---|---|---|
 | `promote` | always | Merges an open green `release/*` pull request into `main` through the existing gates, as a merge commit and never a bypass, then plans the next release. Writes one summary line for every verdict; a pass that promotes nothing says why, and an `error` verdict fails the job. |
-| `release` | the stage's `open` output is `true` and its `mode` is `live` | Opens the release pull request with [`tools/release-branch/release_branch.sh`](../../tools/release-branch/release_branch.sh), the same script [`release-branch.yml`](#release-branchyml) runs: the same `release/<date>-<sha7>` branch, title, notes and superseding of an older open release. The branch is a ref created at the staging commit itself, with no new commit, so the pull request's head already carries that commit's push-suite `all-checks-passed`, `Standards / Standards` and `e2e (staging)`. The pass ends there; a later pass merges it once its gates are green. A release that changes `.github/workflows/` is opened and merged like any other: SEC reviews every workflow change before it reaches staging, and `GITHUB_TOKEN` can merge it even without the Workflows permission. If GitHub refuses to create the branch or open the pull request, the job fails with GitHub's error in its log. |
+| `release` | the stage's `open` output is `true` and its `mode` is `live` | Opens the release pull request with [`tools/release-branch/release_branch.sh`](../../tools/release-branch/release_branch.sh), the same script [`release-branch.yml`](#release-branchyml) runs: the same `release/<date>-<sha7>` branch, title, notes and superseding of an older open release. The branch is a ref created at the staging commit itself, with no new commit, so the pull request's head already carries that commit's push-suite `all-checks-passed`, `Standards / Standards` and `e2e (staging)`. The pass ends there; a later pass merges it once its gates are green. A release that changes `.github/workflows/` is opened like any other, but the `promote` job merges it only when the `workflow-changes` gate in [Merging](#merging) holds: the Reviewer App approved each workflow change before it reached staging. `GITHUB_TOKEN` can merge it even without the Workflows permission. If GitHub refuses to create the branch or open the pull request, the job fails with GitHub's error in its log. |
 | `production` | `merged-sha` is set | Dispatches each `production-workflows` entry on `main` in order and waits for each run to succeed, then dispatches `e2e-workflow` with `sha` set to the merged commit and links its run. A merge by `GITHUB_TOKEN` starts no push workflow, so this is what deploys it. Each dispatch is tried three times with backoff; a dispatch that still fails, or a deploy that does not succeed, fails the job naming it, and e2e is not dispatched over an old build. It keys on `merged-sha`, not `result`, because a pass can merge and then find the next release due. Use **Re-run failed jobs**: it re-dispatches with the same `merged-sha`, while a full re-run finds nothing to merge. If `main` has moved past `merged-sha`, it dispatches nothing. |
 
 The product's `ci.yml` must run on `push` to `staging`, so the staging commit carries
@@ -5837,7 +5886,7 @@ job first.
 
 ## Merging: auto-merge on green
 
-Every repository in the organisation has `allow_auto_merge` turned on, and none turns on
+Every product and library repository has `allow_auto_merge` turned on, and none turns on
 `delete_branch_on_merge`, because it deletes `staging` on every release. The intended flow is
 to queue the merge when the pull request is opened and let CI decide. The merge method depends
 on the pull request:
@@ -5860,13 +5909,16 @@ leave `staging` and `main` diverged anyway.
 **Auto-merge is only as safe as the required checks.** With none required, "mergeable" means
 nothing more than the absence of a conflict, so auto-merge would merge a pull request whose
 tests had not finished, or had failed. That is why each repository's `main-protection` (and
-`staging-protection`, where it exists) ruleset requires exactly one status check:
+`staging-protection`, where it exists) ruleset requires this status check:
 
 ```
 all-checks-passed
 ```
 
-That name is reported by a final job in the reusable CI workflows, which `needs` every other
+Some products' `main` rulesets also require `e2e (staging)`, and infrastructure
+repositories also require the `webbpulse-terraform` plan check.
+
+`all-checks-passed` is reported by a final job in the reusable CI workflows, which `needs` every other
 job, runs with `if: always()`, and fails when any needed job's result is `failure` or
 `cancelled`.
 
@@ -5951,23 +6003,31 @@ squash commit, and every WebbPulse repository squashes with the pull request tit
 subject (PLAT-472), so the suffix belongs in the pull request title.
 
 `v3` is the moving major for every workflow in this repository and for the composite
-actions, so `@v3` is what a caller pins. `v2` and `v1` are frozen and no longer move.
-Since PLAT-644 a caller may not pin this repository to a SHA or any other tag:
-[`workflow-lint.yml`](#workflow-lintyml) fails on it, because a pinned caller silently
-misses every shared check added after its pin.
+actions. `v2` and `v1` are frozen and no longer move. A caller pins one of two refs:
+
+- `@<40 character SHA> # vX.Y.Z`, a released commit with its tag in the comment. Each
+  update is then a reviewed change, and the caller gets no new shared check until it bumps.
+- `@v3`, which follows every release. [`workflow-lint.yml`](#workflow-lintyml) accepts it
+  with a warning asking for the SHA form.
+
+`workflow-lint.yml` fails on any other ref, an exact `vX.Y.Z` tag included. Since 3.176.0
+(PLAT-934); before that only `@v3` passed (PLAT-644).
 
 ### Check tooling follows the pinned commit
 
-`workflow-lint.yml`, `dependency-pins.yml`, `standards.yml`, `terraform-lint.yml` and
-`typescript-ci.yml` each check a second copy of this repository out to run their checker
-code (`actions/*`, `templates/tflint.hcl`, `tools/madge`), because a step `uses:` cannot
+Every reusable workflow with a `tooling-ref` input checks a second copy of this
+repository out to run its own code (`actions/*`, `tools/*`, `policies/*`,
+`templates/tflint.hcl`), because a step `uses:` cannot
 be chosen at run time. Since 3.56.0 that checkout defaults to `job.workflow_sha`, the
 commit of this repository the caller's `uses:` resolved to, so a caller that pins a SHA
 runs the checker from that same SHA and a caller on `@v3` runs it from the commit `v3`
 points at. Before 3.56.0 the checkout defaulted to the moving `v3` tag, so a SHA-pinned
 caller silently picked up new rules the moment `v3` moved.
 
-Call the workflow at `@v3` and leave `tooling-ref` out:
+Since 3.175.0 (PLAT-933) these workflows call each other by local path, so a
+SHA-pinned caller runs that one commit at every level.
+
+Leave `tooling-ref` out, whether the call is at `@v3` or at a SHA:
 
 ```yaml
 jobs:
@@ -6110,17 +6170,8 @@ through `gh api repos/<owner>/<repo>/git/tags/<sha>`. The trailing comment recor
 the human readable version. When bumping an action, re-resolve the SHA the same way
 rather than trusting the comment.
 
-Current pins:
+Dependabot bumps the pins. To list the current ones:
 
-| Action | Version | SHA |
-| --- | --- | --- |
-| `actions/checkout` | v7.0.1 | `3d3c42e5aac5ba805825da76410c181273ba90b1` |
-| `actions/setup-python` | v7.0.0 | `5fda3b95a4ea91299a34e894583c3862153e4b97` |
-| `astral-sh/setup-uv` | v10.1.0 | `bec219d24cd3e171d82865faccec33120bb574f4` |
-| `actions/setup-node` | v7.0.0 | `820762786026740c76f36085b0efc47a31fe5020` |
-| `actions/upload-artifact` | v7.0.1 | `043fb46d1a93c77aae656e7c1c64a875d1fc6a0a` |
-| `aws-actions/configure-aws-credentials` | v6.2.4 | `cbe3b392738ccf3f987d68400dafcf4b0624a56c` |
-| `aws-actions/amazon-ecr-login` | v2.1.7 | `03f1aad4c6c7ffd436567f42f9384779290529bd` |
-| `docker/setup-buildx-action` | v4.3.0 | `37fe631027851001ddb9b187196cc803df7f5f0e` |
-| `docker/build-push-action` | v7.3.0 | `53b7df96c91f9c12dcc8a07bcb9ccacbed38856a` |
-| `hashicorp/setup-terraform` | v4.0.1 | `dfe3c3f87815947d99a8997f908cb6525fc44e9e` |
+```bash
+git grep -hoE 'uses: [^ ]+@[0-9a-f]{40} # v[0-9.]+' -- '.github/workflows/*.yml' actions | sort | uniq -c
+```

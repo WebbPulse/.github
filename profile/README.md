@@ -7,13 +7,13 @@ WebbPulse builds and runs software products. Everything is designed, built, depl
 | Product | What it is | Live |
 | --- | --- | --- |
 | [Standupless](https://github.com/WebbPulse/Standupless) | An issue tracker for small software teams. Teams, cycles, projects and a roadmap, with list and board views. A GitHub App links pull requests to issues and moves them as the work ships, and an API, webhooks, a CLI and an MCP server let scripts and coding agents work in it too. WebbPulse plans its own work in it. | [standupless.dev](https://standupless.dev) |
-| [CarModPicker](https://github.com/WebbPulse/CarModPicker) | Plan, track and share a car build. Keep cars and build lists, attach parts to phased builds and log progress in forum-style threads. A companion Chrome extension captures part details from retailer pages. | [carmodpicker.com](https://www.carmodpicker.com) |
+| [CarModPicker](https://github.com/WebbPulse/CarModPicker) | Plan, track and share a car build. Keep cars and build lists, attach parts to phased builds and log progress in forum-style threads. A companion Chrome extension captures part details from retailer pages. | [carmodpicker.com](https://carmodpicker.com) |
 | [WebbPulse-Portfolio](https://github.com/WebbPulse/WebbPulse-Portfolio) | Tyler's portfolio and blog. | [portfolio.webbpulse.com](https://portfolio.webbpulse.com) |
 | [WebbPulse-Site](https://github.com/WebbPulse/WebbPulse-Site) | The WebbPulse company site, a static React app. | [webbpulse.com](https://webbpulse.com) |
 
 ## In development
 
-These are being built in the open and are not yet available as services.
+These are being built in the open and have not launched. Some already have a console deployed.
 
 | Product | What it is |
 | --- | --- |
@@ -40,14 +40,14 @@ The AWS Organization, Terraform workspaces, GitHub repositories and DNS are mana
 
 ## How things are built
 
-- **Backend:** Python 3.13 and FastAPI, one Lambda container image per domain behind an HTTP API, DynamoDB for storage
-- **Frontend:** React, TypeScript, Vite and Tailwind CSS, served from S3 behind CloudFront
+- **Backend:** Python 3.13 and FastAPI, packaged as Lambda zips behind an HTTP API (Standupless also ships some per-domain container images), DynamoDB for storage
+- **Frontend:** React, TypeScript and Vite, with Tailwind CSS in most products, served from S3 behind CloudFront
 - **Infrastructure:** Terraform on the WebbPulse control plane, staging and production in separate AWS accounts, OIDC into AWS with no long-lived keys
-- **Delivery:** every change goes through a pull request into `staging`, end-to-end tests run against the staging deploy, and a promotion to `main` ships it to production
+- **Delivery:** every product change goes through a pull request into `staging`, end-to-end tests run against the staging deploy, and a promotion to `main` ships it to production. Shared libraries release from `main`
 
 ## Licensing
 
-The public repositories are source available under the [PolyForm Strict License 1.0.0](https://polyformproject.org/licenses/strict/1.0.0). They are not open source and do not accept outside contributions.
+Most public repositories are source available under the [PolyForm Strict License 1.0.0](https://polyformproject.org/licenses/strict/1.0.0). The exceptions are Flagvane's SDKs, which are Apache-2.0, and Omnissiah, which is view-only with all rights reserved. Each repository's `LICENSE` file has the terms. Apart from those SDKs they are not open source and do not accept outside contributions.
 
 ## Contact
 
