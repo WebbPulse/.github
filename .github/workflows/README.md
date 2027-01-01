@@ -5528,6 +5528,15 @@ default branch, so a pull request cannot change the check that judges it. The jo
 any other event. Never add a step that checks out or runs the pull request's code to that
 file. zizmor's `dangerous-triggers` audit flags the trigger and needs a one line ignore.
 
+GitHub [blocks `pull_request_target`](https://docs.github.com/en/actions/reference/security/securely-using-pull_request_target#default-policy-for-pull_request_target)
+in public repositories by default since 2026-12-02. Until an Actions policy allows it,
+every run ends in `startup_failure` with no job and no check run, and only the run page
+says why. Allow it for this one file: an active Actions policy (Settings, Actions,
+Policies) that targets the calling repositories and the workflow path
+`.github/workflows/main-review.yml`, with an event rule that allows only
+`pull_request_target`. Every other workflow keeps GitHub's default block. Never solve it by
+calling on `pull_request`, where the pull request supplies the workflow that judges it.
+
 ```yaml
 name: Main review
 
