@@ -222,8 +222,9 @@ on:
           Names of the backend deploy workflows, one per line, for example "Deploy Backend".
           Set, a job first waits until the newest run of each on this commit and branch has
           concluded success, so the SPA never goes live ahead of the API it calls; a run that
-          failed fails the deploy, and a workflow with no run for the commit had nothing to
-          deploy and is not waited on. A run that was cancelled, as concurrency does when a
+          failed fails the deploy, and one that was skipped or neutral counts as no run. With no
+          run for the commit, the newest run on an earlier commit it contains decides instead,
+          and the deploy fails when there is none. A run that was cancelled, as concurrency does when a
           newer push supersedes it, is judged by the newest finished later run of that workflow
           on the branch whose head contains this commit, whatever is queued behind it, and
           fails the deploy at the timeout when no such run appears. Empty, the default, deploys at once. The calling job must grant
@@ -247,7 +248,7 @@ on:
         description: >-
           Seconds after this run was created during which a backend workflow with no run on
           the commit is still expected to appear, since runs for one push are created a few
-          seconds apart. Past it, no run means the backend had nothing to deploy.
+          seconds apart. Past it, the newest run on an earlier commit it contains decides.
         type: number
         required: false
         default: 60

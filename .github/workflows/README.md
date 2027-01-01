@@ -2040,18 +2040,23 @@ workflow, so a passing re-run supersedes a failed run:
 
 | The newest backend run | What the SPA deploy does |
 |---|---|
-| Concluded `success` (also `skipped` or `neutral`) | Deploys. The run's own jobs, including its Terraform apply wait and its `/health` smoke, all passed. |
+| Concluded `success` | Deploys. The run's own jobs, including its Terraform apply wait and its `/health` smoke, all passed. |
 | Queued, waiting or in progress, for example held on a plane apply | Waits, reading again every `backend-poll-seconds`. |
-| Concluded `cancelled` | Follows the newest run of that workflow on the branch created after it whose head contains this commit (3.152.0, PLAT-878). That run's success deploys and its failure fails the deploy. While it is going, or until one appears, the job waits; with none by the timeout it fails. A cancelled run alone never deploys. |
+| Concluded `cancelled` | Follows the later runs of that workflow on the branch whose heads contain this commit (3.152.0, PLAT-878). The newest one to finish decides, whatever is queued behind it (3.195.0, PLAT-1128): its success deploys, and its failure fails the deploy unless a newer one is still going. Until one finishes the job waits; with none by the timeout it fails. A cancelled run alone never deploys. |
 | Concluded anything else (`failure`, `timed_out`, ...) | Fails with an error naming the run. Nothing is deployed. |
-| None on this commit and branch | Deploys: the backend's push path filter matched nothing, so it had nothing to deploy. A run is still expected for `backend-grace-seconds` (default 60) after this run was created, since runs for one push appear a few seconds apart. |
+| Concluded `skipped` or `neutral` | Counts as no run, since it deployed nothing (3.195.0, PLAT-1128). |
+| None on this commit and branch | Judges the newest backend run on an earlier commit this one contains, or a newer run that contains this commit (3.195.0, PLAT-1128). Its success deploys, its failure fails the deploy, and the job waits while it is going or was cancelled. With no such run the deploy fails, since nothing shows the API is live. A run on the commit is still expected for `backend-grace-seconds` (default 60) after this run was created, since runs for one push appear a few seconds apart. |
 
 The backend deploy workflows need no change: the run conclusion already carries the
 smoke result of `lambda-api-deploy.yml`, `lambda-domains-deploy.yml` and
-`lambda-image-deploy.yml`, and a commit with no backend change produces no run at all.
+`lambda-image-deploy.yml`. A commit with no backend change produces no run at all, but it still
+contains the backend changes before it, whose deploy may be queued, cancelled or failed. The job
+then reads that workflow's newest 100 runs on the branch (`GET /repos/{repo}/actions/workflows`
+for its id, then `.../workflows/{id}/runs?branch=...`) under the same repository and event checks.
+A `backend-workflows` name that no workflow or more than one has fails the deploy.
 Runs on another branch never count, so a staging run on the same sha cannot release a
-production SPA. A `workflow_dispatch` rollback deploys at once when the commit has no
-backend run, and still waits on one that is in progress.
+production SPA. A `workflow_dispatch` rollback deploys at once when the newest
+backend deploy passed, and still waits on one that is in progress.
 
 A newest run that was cancelled is usually one that concurrency superseded with a run for a
 newer push, and the newer push may touch no frontend path, so no later SPA deploy would
