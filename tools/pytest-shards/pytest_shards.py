@@ -3,12 +3,13 @@
 python-ci.yml runs one pytest job per test group: one per domain directory, plus `shared`
 for everything outside them. A caller that opts in through the `pytest-shards` input splits
 a slow group into several jobs by hand, and one that sets `pytest-shard-target-seconds`
-lets this tool size every group from its recorded durations instead. This tool decides how
-many shards each group gets and which test files each job runs, balancing the jobs by
+lets this tool size every group from its recorded durations instead. With `pytest-pool-domains`
+the selected domains are planned together as one pooled group, so a small domain shares a
+runner with others instead of starting its own. This tool decides how many shards each group gets and which test files each job runs, balancing the jobs by
 recorded per-file durations, and turns a run's JUnit reports back into those durations.
 
 Every shard of a group sees the same file list and the same durations, so the assignment is
-deterministic. Shard 1 runs the group root with every file of the other shards ignored, so a
+deterministic. Shard 1 runs the group's roots with every file of the other shards ignored, so a
 file the walk below does not recognise still runs exactly once, in shard 1.
 
 The tool uses only the standard library: discover runs it in a bare interpreter.
@@ -29,6 +30,8 @@ from pathlib import Path
 from typing import TypedDict
 
 SHARED = "shared"
+POOL_SEPARATOR = ","
+POOL_TITLE = "domains"
 MAX_SHARDS = 32
 DEFAULT_MAX_SHARDS = 8
 DEFAULT_SECONDS = 1.0
@@ -39,7 +42,8 @@ class ShardEntry(TypedDict):
     """One matrix entry of a pytest job.
 
     Attributes:
-        domain: The group the job runs, a domain name or `shared`.
+        domain: The group the job runs: a domain name, the comma-joined names of pooled
+            domains, or `shared`.
         shard: The 1-based shard index.
         shards: How many shards the group has.
         label: A file-name-safe name for the job's reports and artifacts.
@@ -75,12 +79,12 @@ class Group:
     """The files one test group would run unsharded.
 
     Attributes:
-        root: The path pytest is given for the group, relative to the project.
+        roots: The paths pytest is given for the group, relative to the project.
         ignore: A path pytest is told to ignore for the group, or None.
-        files: Every test file under root and outside ignore, sorted.
+        files: Every test file under the roots and outside ignore, sorted.
     """
 
-    root: str
+    roots: tuple[str, ...]
     ignore: str | None
     files: tuple[str, ...]
 
@@ -166,16 +170,49 @@ def resolve_group(project: Path, layout: Layout, name: str) -> Group:
     Args:
         project: The project directory.
         layout: The project's test roots.
-        name: A domain name, or `shared`.
+        name: A domain name, the comma-joined names of pooled domains, or `shared`.
 
     Returns:
-        The group's pytest root, ignore path and files.
+        The group's pytest roots, ignore path and files.
     """
     if name == SHARED:
         ignore = layout.domains_root if (project / layout.domains_root).is_dir() else None
-        return Group(root=layout.test_root, ignore=ignore, files=walk(project, layout.test_root, ignore))
-    root = f"{layout.domains_root}/{name}"
-    return Group(root=root, ignore=None, files=walk(project, root, None))
+        return Group(roots=(layout.test_root,), ignore=ignore, files=walk(project, layout.test_root, ignore))
+    roots = tuple(f"{layout.domains_root}/{domain}" for domain in name.split(POOL_SEPARATOR))
+    files = tuple(sorted(file for root in roots for file in walk(project, root, None)))
+    return Group(roots=roots, ignore=None, files=files)
+
+
+def display_name(name: str) -> str:
+    """Name a group in job titles, artifact labels and the summary.
+
+    Args:
+        name: A domain name, the comma-joined names of pooled domains, or `shared`.
+
+    Returns:
+        `domains` for pooled domains, and the name itself for every other group.
+    """
+    return POOL_TITLE if POOL_SEPARATOR in name else name
+
+
+def pool(project: Path, layout: Layout, domains: list[str], durations: dict[str, float]) -> list[str]:
+    """Join the selected domains into one pooled group when that can be planned.
+
+    Args:
+        project: The project directory.
+        layout: The project's test roots.
+        domains: The domains discover selected, in order.
+        durations: Recorded seconds by file.
+
+    Returns:
+        One comma-joined group name, or the domains unchanged when there are fewer than two,
+        a name holds a comma, or none of their files has a recorded duration to size by.
+    """
+    if len(domains) < 2 or any(POOL_SEPARATOR in name for name in domains):  # noqa: PLR2004
+        return domains
+    joined = POOL_SEPARATOR.join(domains)
+    recorded = any(file in durations for file in resolve_group(project, layout, joined).files)
+    return [joined] if recorded else domains
 
 
 def load_durations(path: Path) -> dict[str, float]:
@@ -318,11 +355,12 @@ def entries_for(name: str, shards: int) -> list[ShardEntry]:
         One entry per shard. An unsharded group keeps its plain name as label and title,
         so its job name and artifacts are what they were before sharding existed.
     """
+    shown = display_name(name)
     if shards == 1:
-        return [ShardEntry(domain=name, shard=1, shards=1, label=name, title=name)]
+        return [ShardEntry(domain=name, shard=1, shards=1, label=shown, title=shown)]
     return [
         ShardEntry(
-            domain=name, shard=index, shards=shards, label=f"{name}-shard-{index}", title=f"{name} {index}/{shards}"
+            domain=name, shard=index, shards=shards, label=f"{shown}-shard-{index}", title=f"{shown} {index}/{shards}"
         )
         for index in range(1, shards + 1)
     ]
@@ -422,6 +460,7 @@ def plan(  # noqa: PLR0913
     max_total: int = 0,
     *,
     run_shared: bool = True,
+    pool_domains: bool = False,
 ) -> tuple[list[ShardEntry], list[ShardEntry], list[str]]:
     """Plan the domain and shared pytest matrices.
 
@@ -438,6 +477,9 @@ def plan(  # noqa: PLR0913
         max_total: The most shards the running groups may have together when sized by the
             target; 0 means no limit.
         run_shared: Whether the shared group runs, so it counts towards max_total.
+        pool_domains: Whether a target sizes the selected domains together as one group. The
+            pool is capped by max_total and its file count, not by max_shards, which limits a
+            single group.
 
     Returns:
         The domain matrix entries, the shared matrix entries, and warnings to log: a group
@@ -446,19 +488,21 @@ def plan(  # noqa: PLR0913
         so it sets that shard's floor however many shards the group gets.
     """
     layout = read_layout(project)
-    names = [*domains, SHARED] if run_shared else list(domains)
+    domain_groups = pool(project, layout, domains, durations) if pool_domains and target > 0 else domains
+    names = [*domain_groups, SHARED] if run_shared else list(domain_groups)
     warnings = [
         f"pytest-shards names {name}, which is not a group in this run, so it is ignored."
         for name in sorted(set(counts) - {*domains, SHARED})
     ]
-    groups = {name: resolve_group(project, layout, name) for name in {*domains, SHARED}}
+    groups = {name: resolve_group(project, layout, name) for name in {*domain_groups, SHARED}}
     sized = {name for name in groups if target > 0 and any(file in durations for file in groups[name].files)}
     loads = {name: sum(weights(groups[name].files, durations).values()) for name in sized}
     chosen: dict[str, int] = {}
-    for name in [*domains, SHARED]:
+    for name in [*domain_groups, SHARED]:
         group = groups[name]
         if name in sized:
-            chosen[name] = auto_count(loads[name], workers, target, max(1, min(max_shards, len(group.files))))
+            most = MAX_SHARDS if POOL_SEPARATOR in name else max_shards
+            chosen[name] = auto_count(loads[name], workers, target, max(1, min(most, len(group.files))))
             continue
         requested = counts.get(name, 1)
         chosen[name] = requested if requested == 1 else max(1, min(requested, len(group.files)))
@@ -472,10 +516,10 @@ def plan(  # noqa: PLR0913
     chosen.update(budget)
     for name in names:
         warnings.extend(
-            floor_warnings(name, groups[name].files, durations, chosen[name], workers, target, name in sized)
+            floor_warnings(display_name(name), groups[name].files, durations, chosen[name], workers, target, name in sized)
         )
 
-    domain_entries = [entry for name in domains for entry in entries_for(name, chosen[name])]
+    domain_entries = [entry for name in domain_groups for entry in entries_for(name, chosen[name])]
     shared_entries = entries_for(SHARED, chosen[SHARED])
     return domain_entries, shared_entries, warnings
 
@@ -512,7 +556,7 @@ def summary(
         recorded = sum(1 for file in group.files if file in durations)
         load = sum(weights(group.files, durations).values()) if recorded else 0.0
         share = f"{load / (count * max(1, workers)):.0f}" if recorded else "n/a"
-        lines.append(f"| {name} | {len(group.files)} | {recorded} | {load:.0f} | {count} | {share} |")
+        lines.append(f"| {display_name(name)} | {len(group.files)} | {recorded} | {load:.0f} | {count} | {share} |")
     return "\n".join(lines) + "\n"
 
 
@@ -552,7 +596,7 @@ def select(project: Path, name: str, shard: int, shards: int, durations: dict[st
         durations: Recorded seconds by file.
 
     Returns:
-        For shard 1, the group root with its ignore path and every file of the other shards
+        For shard 1, the group's roots with its ignore path and every file of the other shards
         passed to --ignore, so anything the walk missed still runs once. For any other shard,
         its files.
 
@@ -569,7 +613,7 @@ def select(project: Path, name: str, shard: int, shards: int, durations: dict[st
             message = f"{name} shard {shard} of {shards} has no test files, so plan and select disagree."
             raise ShardError(message)
         return buckets[shard - 1]
-    arguments = [group.root]
+    arguments = list(group.roots)
     if group.ignore:
         arguments.append(f"--ignore={group.ignore}")
     arguments.extend(f"--ignore={file}" for bucket in buckets[1:] for file in bucket)
@@ -683,6 +727,9 @@ def build_parser() -> argparse.ArgumentParser:
     plan_parser.add_argument(
         "--max-total-shards", type=int, default=0, help="Most shards of all running groups; 0 is no limit."
     )
+    plan_parser.add_argument(
+        "--pool-domains", action="store_true", help="Size the selected domains together as one group."
+    )
     plan_parser.add_argument("--skip-shared", action="store_true", help="The shared group does not run.")
     plan_parser.add_argument("--summary", type=Path, help="Append a Markdown plan table to this file.")
     plan_parser.add_argument("--source", default="none recorded", help="Where the durations came from.")
@@ -730,6 +777,7 @@ def run_plan(arguments: argparse.Namespace, project: Path, durations_path: Path)
         arguments.max_shards,
         arguments.max_total_shards,
         run_shared=not arguments.skip_shared,
+        pool_domains=arguments.pool_domains,
     )
     for warning in warnings:
         print(f"::warning::{warning}", file=sys.stderr)

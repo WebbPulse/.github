@@ -21,6 +21,50 @@ on:
         type: string
         required: false
         default: ""
+      workflow-lint:
+        description: >-
+          Whether to also run actions/workflow-lint in this job, in place of a separate call
+          to workflow-lint.yml. It runs even when the standards check fails, and its failure
+          fails the job.
+        type: boolean
+        required: false
+        default: false
+      trusted-owners:
+        description: >-
+          For workflow-lint: repository owners, separated by commas or whitespace, whose
+          actions and reusable workflows may be referenced by tag or branch.
+        type: string
+        required: false
+        default: "WebbPulse"
+      zizmor-audits:
+        description: >-
+          For workflow-lint: zizmor audits to run, separated by commas or whitespace. Empty,
+          the default, skips zizmor.
+        type: string
+        required: false
+        default: ""
+      zizmor-enforce:
+        description: >-
+          For workflow-lint: whether zizmor findings fail the job instead of only being
+          reported.
+        type: boolean
+        required: false
+        default: false
+      dependency-pins:
+        description: >-
+          Whether to also run actions/dependency-pins in this job, in place of a separate
+          call to dependency-pins.yml. It runs even when an earlier check fails, and its
+          failure fails the job.
+        type: boolean
+        required: false
+        default: false
+      dependency-pins-allowlist:
+        description: >-
+          For dependency-pins: path, relative to the repository root, of the TOML allowlist
+          of exceptions. A missing file means no exceptions.
+        type: string
+        required: false
+        default: ".github/dependency-pins.toml"
 
 permissions:
   contents: read
@@ -55,6 +99,7 @@ jobs:
           echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
 
       - name: Check out the standards action
+        id: standards-tooling
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: WebbPulse/.github
@@ -66,6 +111,20 @@ jobs:
         uses: ./.standards-tooling/actions/standards
         with:
           allowlist: ${{ inputs.allowlist }}
+
+      - name: Lint workflows
+        if: ${{ !cancelled() && inputs.workflow-lint && steps.standards-tooling.outcome == 'success' }}
+        uses: ./.standards-tooling/actions/workflow-lint
+        with:
+          trusted-owners: ${{ inputs.trusted-owners }}
+          zizmor-audits: ${{ inputs.zizmor-audits }}
+          zizmor-enforce: ${{ inputs.zizmor-enforce }}
+
+      - name: Check dependency pins
+        if: ${{ !cancelled() && inputs.dependency-pins && steps.standards-tooling.outcome == 'success' }}
+        uses: ./.standards-tooling/actions/dependency-pins
+        with:
+          allowlist: ${{ inputs.dependency-pins-allowlist }}
 
       - name: Find tracked Terraform files
         id: terraform-files

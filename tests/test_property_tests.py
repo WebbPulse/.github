@@ -324,7 +324,10 @@ def test_off_input_changes_nothing_outside_the_property_job(name: str) -> None:
     jobs = jobs_of(name)
     job = jobs["property-tests"]
     assert job["name"] == "Property tests"
-    assert job["if"] == "inputs.property_tests"
+    condition = "inputs.property_tests"
+    if name == "python-ci.yml":
+        condition += " && inputs.run-tests"
+    assert job["if"] == condition
     assert job["permissions"] == {"contents": "read", "id-token": "write"}
     assert isinstance(job["timeout-minutes"], int)
     assert "property-tests" in jobs["all-checks-passed"]["needs"]
