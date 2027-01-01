@@ -33,7 +33,8 @@ from typing import Protocol
 E2E_CHECK = "e2e (staging)"
 CHECK_APP = "github-actions"
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
-ANCESTORS = 10
+ANCESTORS = 99
+MAX_CHECK_READS = 30
 SUITE_START_SECONDS = 6 * 60
 CLOCK_SLACK_SECONDS = 60
 E2E_WORKFLOW = "e2e.yml"
@@ -87,6 +88,21 @@ class SuiteCheck:
     status: str
     changed_at: float
     url: str
+
+
+@dataclass(frozen=True)
+class OwnDeploy:
+    """The deploy asking for its turn.
+
+    Attributes:
+        run_id: Its run id.
+        name: Its workflow name.
+        sha: The commit it deploys.
+    """
+
+    run_id: int
+    name: str
+    sha: str
 
 
 class Reader(Protocol):
@@ -151,12 +167,37 @@ def needs_own_deploy(deploys: Sequence[DeployRun], own_name: str, commits: Seque
     return False
 
 
-def find_hold(reader: Reader, own_run_id: int, now: float) -> str:
+def verifiable_commits(ancestors: Sequence[str], deploys: Sequence[DeployRun]) -> list[str]:
+    """Pick the older commits whose suite this deploy could still spoil.
+
+    That is the newest commit with a landed deploy, and the commits after it that deploy nothing.
+    A suite on anything older has already lost its environment, and a commit whose deploys all
+    missed is never verified.
+
+    Args:
+        ancestors: The commits before the deployed one, newest first.
+        deploys: The recent deploy runs.
+
+    Returns:
+        At most MAX_CHECK_READS commits, newest first, always with the newest landed one.
+    """
+    landed = {run.head_sha for run in deploys if run.conclusion == "success"}
+    deploying = {run.head_sha for run in deploys if run.conclusion not in IDLE_CONCLUSIONS}
+    found: list[str] = []
+    for sha in ancestors:
+        if sha in landed:
+            return [*found[: MAX_CHECK_READS - 1], sha]
+        if sha not in deploying:
+            found.append(sha)
+    return found[:MAX_CHECK_READS]
+
+
+def find_hold(reader: Reader, own: OwnDeploy, now: float) -> str:
     """Decide whether an older commit is still being deployed or verified on staging.
 
     Args:
         reader: Reads the commits, deploys and checks.
-        own_run_id: The deploy run asking for its turn.
+        own: The deploy asking for its turn.
         now: The current time, in seconds since the epoch.
 
     Returns:
@@ -165,17 +206,16 @@ def find_hold(reader: Reader, own_run_id: int, now: float) -> str:
     ancestors = reader.ancestors()
     older = set(ancestors)
     listed = reader.deploys()
-    own = next((run for run in listed if run.run_id == own_run_id), None)
-    if own is not None and any(run.head_sha == own.head_sha and run.conclusion == "success" for run in listed):
+    if any(run.head_sha == own.sha and run.conclusion == "success" for run in listed):
         return ""
-    deploys = [run for run in listed if run.run_id != own_run_id and run.head_sha in older]
+    deploys = [run for run in listed if run.run_id != own.run_id and run.head_sha in older]
     for run in deploys:
         if run.status != "completed":
-            if own is not None and needs_own_deploy(listed, own.name, ancestors[ancestors.index(run.head_sha) :]) and reader.waits_for_backend(run.run_id):
+            if needs_own_deploy(listed, own.name, ancestors[ancestors.index(run.head_sha) :]) and reader.waits_for_backend(run.run_id):
                 continue
             return f"{run.name} run {run.run_id} is still deploying older commit {run.head_sha[:7]}."
     newest_check = 0.0
-    for sha in ancestors:
+    for sha in verifiable_commits(ancestors, deploys):
         for check in reader.checks(sha):
             if check.status != "completed":
                 return f"`{E2E_CHECK}` is verifying older commit {sha[:7]} ({check.url})."
@@ -189,12 +229,12 @@ def find_hold(reader: Reader, own_run_id: int, now: float) -> str:
     return ""
 
 
-def judge(reader: Reader, own_run_id: int, now: float, *, last: bool) -> tuple[bool, str]:
+def judge(reader: Reader, own: OwnDeploy, now: float, *, last: bool) -> tuple[bool, str]:
     """Decide whether to hold the deploy, and say why.
 
     Args:
         reader: Reads the commits, deploys and checks.
-        own_run_id: The deploy run asking for its turn.
+        own: The deploy asking for its turn.
         now: The current time, in seconds since the epoch.
         last: Whether no later check follows, so the deploy goes ahead whatever this one finds.
 
@@ -202,7 +242,7 @@ def judge(reader: Reader, own_run_id: int, now: float, *, last: bool) -> tuple[b
         Whether to hold, and one line for the job log.
     """
     try:
-        reason = find_hold(reader, own_run_id, now)
+        reason = find_hold(reader, own, now)
     except RefusedError as error:
         return False, f"::warning::GitHub refused a read ({error}), so this deploy goes ahead without knowing whether a suite is running."
     except ReadError as error:
@@ -220,20 +260,18 @@ def judge(reader: Reader, own_run_id: int, now: float, *, last: bool) -> tuple[b
 class GitHubReader:
     """Reads the commits, deploys and checks through the REST API."""
 
-    def __init__(self, api_url: str, repository: str, sha: str, run_id: int, workflows: Sequence[str], token: str) -> None:  # noqa: PLR0913, PLR0917
+    def __init__(self, api_url: str, repository: str, sha: str, workflows: Sequence[str], token: str) -> None:  # noqa: PLR0913, PLR0917
         """Point the reader at one deploy.
 
         Args:
             api_url: The REST API root, for example https://api.github.com.
             repository: The repository as owner/name.
             sha: The commit being deployed.
-            run_id: The deploy run asking for its turn.
             workflows: The names of the deploy workflows the suite waits on.
             token: The job's GITHUB_TOKEN.
         """
         self.root = f"{api_url.rstrip('/')}/repos/{repository}"
         self.sha = sha
-        self.run_id = run_id
         self.workflows = frozenset(workflows)
         self.token = token
 
@@ -310,16 +348,35 @@ class GitHubReader:
     def deploys(self) -> list[DeployRun]:
         """List the recent runs of the listed deploy workflows on staging.
 
+        Each workflow is read on its own, so a busy branch's other runs never push a deploy off
+        the page.
+
         Returns:
-            The runs, or nothing when no workflow is listed.
+            Up to 100 runs of each workflow, or nothing when no workflow is listed.
         """
         if not self.workflows:
             return []
         runs: list[DeployRun] = []
-        for entry in self.entries("actions/runs", "workflow_runs", {"branch": "staging", "per_page": "100"}):
+        for workflow in self.entries("actions/workflows", "workflows", {"per_page": "100"}):
+            if workflow.get("name") in self.workflows:
+                runs.extend(self.runs_of(str(workflow.get("id")), str(workflow.get("name"))))
+        return runs
+
+    def runs_of(self, workflow_id: str, name: str) -> list[DeployRun]:
+        """List the newest runs of one workflow on staging.
+
+        Args:
+            workflow_id: The workflow's id.
+            name: The workflow's name.
+
+        Returns:
+            Its newest 100 runs, without those of pull requests.
+        """
+        runs: list[DeployRun] = []
+        query = {"branch": "staging", "per_page": "100"}
+        for entry in self.entries(f"actions/workflows/{workflow_id}/runs", "workflow_runs", query):
             run_id = entry.get("id")
-            name = entry.get("name")
-            if not isinstance(run_id, int) or not isinstance(name, str) or name not in self.workflows:
+            if not isinstance(run_id, int):
                 continue
             if entry.get("event") in PULL_REQUEST_EVENTS:
                 continue
@@ -423,6 +480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-id", required=True, type=int)
+    parser.add_argument("--workflow", default=os.environ.get("GITHUB_WORKFLOW", ""), help="The name of the workflow asking for its turn.")
     parser.add_argument("--workflows", required=True, help="JSON list of the deploy workflow names.")
     parser.add_argument("--last", action="store_true", help="No later check follows, so never hold.")
     arguments = parser.parse_args(argv)
@@ -436,11 +494,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         os.environ.get("GITHUB_API_URL", "https://api.github.com"),
         arguments.repository,
         arguments.sha,
-        arguments.run_id,
         workflows,
         os.environ.get("GH_TOKEN", ""),
     )
-    held, line = judge(reader, arguments.run_id, time.time(), last=arguments.last)
+    held, line = judge(reader, OwnDeploy(arguments.run_id, arguments.workflow, arguments.sha), time.time(), last=arguments.last)
     print(line)
     output = os.environ.get("GITHUB_OUTPUT")
     if output:

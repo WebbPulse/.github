@@ -3948,9 +3948,10 @@ when the copy differs from that commit and warns when webbpulse's `main` has mov
 A composite action that judges once whether a push deploy to `staging` must hold, and writes
 `held`. [`staging-turn.yml`](#staging-turnyml) runs it; call that workflow rather than the action.
 
-- **What holds a deploy:** an unfinished run, on one of the last 10 commits before the deployed
+- **What holds a deploy:** an unfinished run, on one of the last 99 commits before the deployed
   one, of a workflow named in the repository's `e2e.yml` `workflow_run` trigger; an unfinished
-  `e2e (staging)` check on one of those commits; and, after such a deploy lands, the check its
+  `e2e (staging)` check on the newest of those commits that is live, or on a later one that
+  deploys nothing (at most 30 commits are read); and, after such a deploy lands, the check its
   suite is about to open, for 6 minutes or for as long as an `e2e.yml` run started since then is
   still queued or running.
 - **What it lets past:** a deploy whose commit already has another listed deploy live, because the

@@ -30,6 +30,7 @@ OLDEST = "c" * 40
 NEWER = "d" * 40
 OWN_RUN = 900
 NOW = 1_800_000_000.0
+OWN = subject.OwnDeploy(OWN_RUN, "Deploy Backend", SHA)
 
 
 @dataclass
@@ -42,6 +43,8 @@ class FakeReader:
         error: The error the first read raises, if any.
         queued_suite: When the one unfinished e2e run was created, if there is one.
         backend_waiters: The SPA deploy runs holding for a backend deploy.
+        older: The commits before the deployed one, newest first.
+        checked: The commits whose suite checks were read.
     """
 
     runs: list[subject.DeployRun] = field(default_factory=list[subject.DeployRun])
@@ -49,16 +52,18 @@ class FakeReader:
     error: Exception | None = None
     queued_suite: float | None = None
     backend_waiters: frozenset[int] = frozenset()
+    older: list[str] = field(default_factory=lambda: [OLDER, OLDEST])
+    checked: list[str] = field(default_factory=list[str])
 
     def ancestors(self) -> list[str]:
         """List the commits before the deployed one.
 
         Returns:
-            Two older commits, newest first.
+            The configured commits, newest first.
         """
         if self.error is not None:
             raise self.error
-        return [OLDER, OLDEST]
+        return self.older
 
     def deploys(self) -> list[subject.DeployRun]:
         """List the deploy runs.
@@ -77,6 +82,7 @@ class FakeReader:
         Returns:
             The configured checks.
         """
+        self.checked.append(sha)
         return self.suites.get(sha, [])
 
     def suite_starting(self, since: float) -> bool:
@@ -141,7 +147,7 @@ def judge(reader: FakeReader, *, last: bool = False) -> tuple[bool, str]:
     Returns:
         Whether to hold, and the log line.
     """
-    return subject.judge(reader, OWN_RUN, NOW, last=last)
+    return subject.judge(reader, OWN, NOW, last=last)
 
 
 def test_a_quiet_staging_is_free_at_once() -> None:
@@ -161,19 +167,19 @@ def test_the_suite_on_an_older_commit_finishes_first(sha: str) -> None:
 @pytest.mark.parametrize("status", ["queued", "pending", "waiting", "in_progress"])
 def test_an_older_deploy_goes_first(status: str) -> None:
     """An unfinished deploy of an older commit is waited on."""
-    hold = subject.find_hold(FakeReader(runs=[deploy(OLDER, status=status)]), OWN_RUN, NOW)
+    hold = subject.find_hold(FakeReader(runs=[deploy(OLDER, status=status)]), OWN, NOW)
     assert "still deploying older commit" in hold
 
 
 @pytest.mark.parametrize("run", [deploy(NEWER, status="in_progress"), deploy(SHA, status="in_progress"), deploy(OLDER, status="in_progress", run_id=OWN_RUN)])
 def test_only_older_commits_are_waited_on(run: subject.DeployRun) -> None:
     """A newer commit's deploy, a sibling's and this very run never hold it, so waits cannot deadlock."""
-    assert subject.find_hold(FakeReader(runs=[run]), OWN_RUN, NOW) == ""
+    assert subject.find_hold(FakeReader(runs=[run]), OWN, NOW) == ""
 
 
 def test_a_suite_about_to_start_is_waited_on() -> None:
     """A deploy that just landed gets the time its suite needs to open its check."""
-    hold = subject.find_hold(FakeReader(runs=[deploy(OLDER, ago=30)]), OWN_RUN, NOW)
+    hold = subject.find_hold(FakeReader(runs=[deploy(OLDER, ago=30)]), OWN, NOW)
     assert "has not started yet" in hold
 
 
@@ -188,23 +194,23 @@ def test_a_suite_about_to_start_is_waited_on() -> None:
 )
 def test_no_suite_is_expected(run: subject.DeployRun, checks: list[subject.SuiteCheck]) -> None:
     """A deploy that landed long ago, did not land or already has its verdict holds nothing."""
-    assert subject.find_hold(FakeReader(runs=[run], suites={OLDER: checks}), OWN_RUN, NOW) == ""
+    assert subject.find_hold(FakeReader(runs=[run], suites={OLDER: checks}), OWN, NOW) == ""
 
 
 def test_a_suite_still_queued_for_a_runner_is_waited_on() -> None:
     """A landed deploy's suite run counts before it has a runner to open its check, however long that takes."""
     landed = subject.SUITE_START_SECONDS * 3
     waiting = FakeReader(runs=[deploy(OLDER, ago=landed)], queued_suite=NOW - landed + 5)
-    assert "has not started yet" in subject.find_hold(waiting, OWN_RUN, NOW)
+    assert "has not started yet" in subject.find_hold(waiting, OWN, NOW)
     unrelated = FakeReader(runs=[deploy(OLDER, ago=landed)], queued_suite=NOW - landed * 2)
-    assert subject.find_hold(unrelated, OWN_RUN, NOW) == ""
+    assert subject.find_hold(unrelated, OWN, NOW) == ""
 
 
 def test_a_commit_already_partly_live_is_not_held() -> None:
     """Once one deploy of this commit landed, the older commit is gone and the rest go straight on."""
     own = deploy(SHA, status="in_progress", run_id=OWN_RUN)
     reader = FakeReader(runs=[own, deploy(SHA, run_id=901), deploy(OLDER, ago=30)], suites={OLDER: [suite("in_progress")]})
-    assert subject.find_hold(reader, OWN_RUN, NOW) == ""
+    assert subject.find_hold(reader, OWN, NOW) == ""
 
 
 @pytest.mark.parametrize(
@@ -218,7 +224,7 @@ def test_an_older_spa_waiting_for_this_backend_does_not_hold_it(own_on_older: st
     if own_on_older is not None:
         runs.append(deploy(OLDER, conclusion=own_on_older, run_id=4))
     reader = FakeReader(runs=runs, backend_waiters=frozenset({5}) if waiting else frozenset())
-    assert bool(subject.find_hold(reader, OWN_RUN, NOW)) is held
+    assert bool(subject.find_hold(reader, OWN, NOW)) is held
 
 
 @pytest.mark.parametrize(("conclusion", "held"), [("cancelled", False), ("success", True)])
@@ -226,7 +232,31 @@ def test_a_frontend_only_commit_waits_for_the_backend_before_it(conclusion: str,
     """An SPA deploy with no backend run on its commit depends on the nearest one before it."""
     spa = replace(deploy(OLDER, status="in_progress", run_id=5), name="Frontend Deploy")
     runs = [deploy(SHA, status="in_progress", run_id=OWN_RUN), spa, deploy(OLDEST, conclusion=conclusion, run_id=4)]
-    assert bool(subject.find_hold(FakeReader(runs=runs, backend_waiters=frozenset({5})), OWN_RUN, NOW)) is held
+    assert bool(subject.find_hold(FakeReader(runs=runs, backend_waiters=frozenset({5})), OWN, NOW)) is held
+
+
+def test_a_burst_of_merges_does_not_hide_the_suite_it_would_spoil() -> None:
+    """The commit on staging is found however many held or cancelled deploys came after it."""
+    missed = [f"{number:040x}" for number in range(60)]
+    runs = [deploy(sha, conclusion="cancelled", run_id=100 + number) for number, sha in enumerate(missed)]
+    reader = FakeReader(runs=[*runs, deploy(OLDER)], suites={OLDER: [suite("in_progress")]}, older=[*missed, OLDER, OLDEST])
+    assert "verifying older commit bbbbbbb" in subject.find_hold(reader, OWN, NOW)
+    assert reader.checked == [OLDER]
+
+
+def test_the_check_reads_are_bounded_and_keep_the_live_commit() -> None:
+    """Commits that deploy nothing are read up to a limit, and the one on staging is always read."""
+    quiet = [f"{number:040x}" for number in range(60)]
+    reader = FakeReader(runs=[deploy(OLDER)], older=[*quiet, OLDER, OLDEST])
+    assert subject.find_hold(reader, OWN, NOW) == ""
+    assert reader.checked == [*quiet[: subject.MAX_CHECK_READS - 1], OLDER]
+
+
+def test_an_spa_waiting_for_this_backend_is_let_past_when_this_run_is_not_listed() -> None:
+    """The exception does not depend on GitHub listing the run that asks."""
+    spa = replace(deploy(OLDER, status="in_progress", run_id=5), name="Frontend Deploy")
+    reader = FakeReader(runs=[spa, deploy(OLDER, conclusion="cancelled", run_id=4)], backend_waiters=frozenset({5}))
+    assert subject.find_hold(reader, OWN, NOW) == ""
 
 
 def test_the_last_check_deploys_with_a_warning() -> None:
@@ -307,7 +337,7 @@ def github_reader(api: str) -> subject.GitHubReader:
     Returns:
         The reader.
     """
-    return subject.GitHubReader(api, "o/r", SHA, OWN_RUN, ["Deploy Backend"], "token")
+    return subject.GitHubReader(api, "o/r", SHA, ["Deploy Backend"], "token")
 
 
 def test_the_reader_parses_what_github_answers(api: str) -> None:
@@ -322,12 +352,15 @@ def test_the_reader_parses_what_github_answers(api: str) -> None:
     }
     ApiHandler.answers = {
         "/repos/o/r/commits?": (200, {}, [{"sha": SHA}, {"sha": OLDER}]),
-        "/repos/o/r/actions/runs?": (200, {}, {"workflow_runs": [run, {**run, "id": 2, "name": "CI"}, {**run, "id": 3, "event": "pull_request"}]}),
+        "/repos/o/r/actions/workflows?": (200, {}, {"workflows": [{"id": 7, "name": "Deploy Backend"}, {"id": 8, "name": "CI"}]}),
+        "/repos/o/r/actions/workflows/7/runs?": (200, {}, {"workflow_runs": [run, {**run, "id": 3, "event": "pull_request"}]}),
         f"/repos/o/r/commits/{OLDER}/check-runs": (200, {}, {"check_runs": [check, {**check, "app": {"slug": "other"}}]}),
     }
     reader = github_reader(api)
     assert reader.ancestors() == [OLDER]
     assert reader.deploys() == [subject.DeployRun(1, "Deploy Backend", OLDER, "completed", "success", NOW)]
+    assert "/repos/o/r/commits?sha=" + SHA + "&per_page=100" in ApiHandler.requested
+    assert not any(path.startswith("/repos/o/r/actions/runs?") for path in ApiHandler.requested)
     assert reader.checks(OLDER) == [subject.SuiteCheck("completed", NOW, "https://example.test/run")]
 
 
