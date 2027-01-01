@@ -2,15 +2,20 @@
 
 The SPA must never go live ahead of the API it calls. Each named backend workflow is looked up
 among the workflow runs for this commit on this branch. Its newest run must conclude success,
-which means its own jobs, the Terraform wait and the /health smoke among them, all passed. A
-workflow with no run for the commit had nothing to deploy, because its push path filter did not
-match, so it is not waited on once the grace period after this run's creation has passed.
+which means its own jobs, the Terraform wait and the /health smoke among them, all passed. A run
+that concluded skipped or neutral deployed nothing and is treated as if it did not exist.
+
+A workflow with no run for the commit had nothing of its own to deploy, because its push path
+filter did not match. The commit still contains the backend changes before it, so once the grace
+period after this run's creation has passed, the newest backend run on a commit it contains
+decides, or a newer one that contains this commit. With no such run to be found the deploy fails.
 
 A newest run that was cancelled is usually one that concurrency superseded with a run for a
-newer push. The wait then follows the newest run of that workflow on the same branch, created
-after the cancelled one, whose head contains this commit: its success lets the SPA deploy and
-its failure fails it. Until such a run appears the wait goes on, so a cancelled run with no
-successor fails at the timeout and never counts as a pass on its own.
+newer push. The wait then follows the later runs of that workflow on the same branch whose heads
+contain this commit. The newest one to finish decides: its success lets the SPA deploy, even with
+newer runs queued behind it, and its failure fails the deploy once nothing newer is still going.
+Until one finishes the wait goes on, so a cancelled run with no successor fails at the timeout and
+never counts as a pass on its own.
 """
 
 from __future__ import annotations
@@ -31,17 +36,21 @@ from typing import Literal
 
 MINIMUM_POLL_SECONDS = 120
 MAXIMUM_WAIT_MINUTES = 110
-PASSING_CONCLUSIONS = frozenset({"success", "skipped", "neutral"})
+PASSING_CONCLUSION = "success"
+IDLE_CONCLUSIONS = frozenset({"skipped", "neutral"})
 SUPERSEDED_CONCLUSION = "cancelled"
-CONTAINING_STATUSES = frozenset({"ahead", "identical"})
 STAND_IN_EVENTS = frozenset({"push", "workflow_dispatch"})
 USER_AGENT = "webbpulse-spa-deploy-backend-wait"
 
 State = Literal["ready", "waiting", "failed"]
+Relation = Literal["contains", "contained", "unrelated"]
+RELATIONS: Mapping[str, Relation] = {"ahead": "contains", "identical": "contains", "behind": "contained"}
 Payload = Mapping[str, object]
 Fetcher = Callable[[], Payload]
 BranchFetcher = Callable[[float], Payload]
+HistoryFetcher = Callable[[str], Payload]
 AncestryCheck = Callable[[str], bool]
+RelationCheck = Callable[[str], Relation]
 Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
 Logger = Callable[[str], None]
@@ -88,6 +97,11 @@ class Run:
     event: str = ""
     workflow_id: int = 0
     head_repository: str = ""
+
+    @property
+    def deployed_nothing(self) -> bool:
+        """Whether the run finished without deploying, which neither passes nor fails."""
+        return self.status == "completed" and self.conclusion in IDLE_CONCLUSIONS
 
     def may_stand_in_for(self, cancelled: Run) -> bool:
         """Tell whether this run is the same workflow, from the same repository, on a trusted event as a cancelled run.
@@ -293,11 +307,12 @@ def newest_runs(runs: Sequence[Run], workflows: Sequence[str], branch: str, own_
         own_run_id: This SPA deploy's own run, which never counts.
 
     Returns:
-        Each workflow name that has a run, mapped to its newest run.
+        Each workflow name that has a run, mapped to its newest run. A skipped or neutral run
+        deployed nothing and is left out.
     """
     newest: dict[str, Run] = {}
     for run in runs:
-        if run.run_id == own_run_id or run.name not in workflows or run.head_branch != branch:
+        if run.run_id == own_run_id or run.name not in workflows or run.head_branch != branch or run.deployed_nothing:
             continue
         current = newest.get(run.name)
         if current is None or run.is_newer_than(current):
@@ -355,8 +370,61 @@ def superseding_runs(
     return kept
 
 
+def newest_first(runs: Sequence[Run]) -> list[Run]:
+    """Order runs from the newest to the oldest.
+
+    Args:
+        runs: The runs.
+
+    Returns:
+        The runs, newest first, ties broken by run id.
+    """
+    return sorted(runs, key=lambda run: (run.created_at, run.run_id), reverse=True)
+
+
+def judge_chain(runs: Sequence[Run]) -> tuple[State, Run | None]:
+    """Judge runs that each deploy the backend code this commit needs, by the newest that finished.
+
+    Any of them that passed put that code live whatever is queued behind it. Waiting for the newest
+    run instead would let steady merges hold the SPA deploy for as long as they continue.
+
+    Args:
+        runs: The runs, in any order.
+
+    Returns:
+        The state and the run that decided it: ready when the newest finished run concluded
+        success, failed when it did not and nothing newer may still change that, waiting otherwise.
+        A run that was cancelled, skipped or neutral deployed nothing, so it decides nothing.
+    """
+    ordered = [run for run in newest_first(runs) if not run.deployed_nothing]
+    if not ordered:
+        return "waiting", None
+    finished = next((run for run in ordered if run.status == "completed" and run.conclusion != SUPERSEDED_CONCLUSION), None)
+    if finished is not None and finished.conclusion == PASSING_CONCLUSION:
+        return "ready", finished
+    going = next((run for run in ordered if run.status != "completed"), None)
+    if going is not None:
+        return "waiting", going
+    if finished is None or ordered[0].conclusion == SUPERSEDED_CONCLUSION:
+        return "waiting", ordered[0]
+    return "failed", finished
+
+
+def describe(run: Run) -> str:
+    """Describe a run and where it stands.
+
+    Args:
+        run: The run.
+
+    Returns:
+        Its id, short head, state and page.
+    """
+    state = f"is {run.status}" if run.status != "completed" else f"concluded {run.conclusion or 'without a conclusion'}"
+    return f"run {run.run_id} on {run.head_sha[:7]} {state} ({run.html_url})"
+
+
 def assess_superseded(cancelled: Run, successors: Sequence[Run], branch: str) -> tuple[State, str]:
-    """Judge a cancelled backend run by the newest run that superseded it.
+    """Judge a cancelled backend run by the newest finished run that superseded it.
 
     Args:
         cancelled: The cancelled newest run of the workflow on the commit.
@@ -364,29 +432,109 @@ def assess_superseded(cancelled: Run, successors: Sequence[Run], branch: str) ->
         branch: The branch this SPA deploy runs on.
 
     Returns:
-        The state and the log line: waiting while no successor has finished or none has
-        appeared, ready when the newest passed, failed when it did not pass.
+        The state, as judge_chain gives it, and the log line.
     """
-    newest: Run | None = None
-    for run in successors:
-        if run.name == cancelled.name and (newest is None or run.is_newer_than(newest)):
-            newest = run
     prefix = f"{cancelled.name}: run {cancelled.run_id} was cancelled"
-    if newest is None:
-        return "waiting", f"{prefix}; waiting for a newer run on {branch} whose head contains this commit."
-    if newest.status != "completed":
-        return "waiting", f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]} is {newest.status} ({newest.html_url})."
-    if newest.conclusion in PASSING_CONCLUSIONS:
-        return "ready", (
-            f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]}, which contains this commit, concluded "
-            f"{newest.conclusion}, so the backend is live and its smoke passed."
+    state, run = judge_chain([run for run in successors if run.name == cancelled.name])
+    if run is None:
+        return state, f"{prefix}; waiting for a newer run on {branch} whose head contains this commit."
+    if state == "ready":
+        return state, f"{prefix}; newer {describe(run)} and contains this commit, so the backend is live and its smoke passed."
+    if run.conclusion == SUPERSEDED_CONCLUSION:
+        return state, f"{prefix}; newer run {run.run_id} was cancelled too, waiting for the run that superseded it."
+    return state, f"{prefix}; newer {describe(run)}."
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """The backend deploys a commit with no backend run of its own depends on.
+
+    Attributes:
+        newest: The newest run on a commit this one contains. None when the history shows none.
+        successors: Newer runs of the same workflow whose heads contain this commit.
+    """
+
+    newest: Run | None
+    successors: tuple[Run, ...] = ()
+
+
+def find_baseline(history: Sequence[Run], own: Run, branch: str, relate: RelationCheck) -> Baseline:
+    """Find the newest backend run on a commit this one contains, and the runs that may stand in for it.
+
+    Args:
+        history: The recent runs of one backend workflow.
+        own: This SPA deploy's own run.
+        branch: The branch this SPA deploy runs on.
+        relate: Tells how a commit relates to this SPA deploy's commit.
+
+    Returns:
+        The baseline. Only runs on the branch, from this SPA deploy's own head repository, on a push
+        or workflow_dispatch count, so a pull request from a fork never does. A skipped or neutral
+        run deployed nothing, so the run before it is looked at instead.
+    """
+    newer: list[Run] = []
+    for run in newest_first(history):
+        trusted = run.event in STAND_IN_EVENTS and run.head_repository != "" and run.head_repository == own.head_repository
+        if not trusted or run.head_branch != branch or run.deployed_nothing or not run.head_sha:
+            continue
+        relation = relate(run.head_sha)
+        if relation == "contained":
+            return Baseline(run, tuple(other for other in newer if other.may_stand_in_for(run)))
+        if relation == "contains":
+            newer.append(run)
+    return Baseline(None)
+
+
+def assess_baseline(name: str, baseline: Baseline, branch: str) -> tuple[State, str]:
+    """Judge a commit with no backend run of its own by the backend it was built on.
+
+    Args:
+        name: The backend workflow name.
+        baseline: What find_baseline found.
+        branch: The branch this SPA deploy runs on.
+
+    Returns:
+        The state, as judge_chain gives it, and the log line. Failed when no run is known, since
+        nothing then shows that the backend this commit contains is live.
+    """
+    prefix = f"{name}: no deploy on {branch} for this commit"
+    if baseline.newest is None:
+        return "failed", (
+            f"{prefix}, and its recent runs show none on an earlier commit it contains, so nothing shows that the backend is "
+            f"live. Dispatch {name} on {branch}."
         )
-    if newest.conclusion == SUPERSEDED_CONCLUSION:
-        return "waiting", f"{prefix}; newer run {newest.run_id} was cancelled too, waiting for the run that superseded it."
-    return "failed", (
-        f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]} concluded "
-        f"{newest.conclusion or 'without a conclusion'} ({newest.html_url})."
-    )
+    state, run = judge_chain([baseline.newest, *baseline.successors])
+    decider = run or baseline.newest
+    if state == "ready":
+        return state, f"{prefix}; {describe(decider)}, so the backend it needs is live and its smoke passed."
+    return state, f"{prefix}; the backend it contains is not live yet: {describe(decider)}."
+
+
+def find_own(runs: Sequence[Run], own_run_id: int) -> Run | None:
+    """Find this SPA deploy's own run among the runs on the commit.
+
+    Args:
+        runs: Every run on the commit.
+        own_run_id: This SPA deploy's own run.
+
+    Returns:
+        The run, or None when the answer does not list it and so cannot be complete.
+    """
+    return next((run for run in runs if run.run_id == own_run_id), None)
+
+
+def in_grace(own: Run, settings: Settings, now: float) -> bool:
+    """Tell whether a missing backend run may still appear.
+
+    Args:
+        own: This SPA deploy's own run.
+        settings: The wait settings.
+        now: The current time, in seconds since the epoch.
+
+    Returns:
+        Whether the grace period after the own run's creation is still going.
+    """
+    return own.created_at > 0 and now - own.created_at < settings.grace_seconds
 
 
 @dataclass(frozen=True)
@@ -396,60 +544,100 @@ class Observation:
     Attributes:
         runs: Every run on the commit.
         successors: Runs on the branch that may stand in for a cancelled run, from superseding_runs.
+        baselines: What each backend workflow with no deploy on the commit depends on, by name.
     """
 
     runs: tuple[Run, ...]
     successors: tuple[Run, ...] = ()
+    baselines: Mapping[str, Baseline] = field(default_factory=dict[str, Baseline])
 
 
 @dataclass
 class RunReader:
-    """Reads the runs the wait judges, looking past the commit only while a backend run is cancelled.
+    """Reads the runs the wait judges, looking past the commit only while it has no backend deploy to judge.
 
     Attributes:
         commit: Reads the list-workflow-runs answer for the commit.
         branch: Reads the runs on the branch created since a time. None never looks past the commit.
-        contains: Tells whether a commit has this commit in its history.
-        known: The ancestry answers so far, kept for the rest of the wait.
+        relate: Tells how a commit relates to this commit.
+        history: Reads the recent runs of one workflow on the branch, by workflow name.
+        known: The relations read so far, kept for the rest of the wait.
     """
 
     commit: Fetcher
     branch: BranchFetcher | None = None
-    contains: AncestryCheck | None = None
-    known: dict[str, bool] = field(default_factory=dict[str, bool])
+    relate: RelationCheck | None = None
+    history: HistoryFetcher | None = None
+    known: dict[str, Relation] = field(default_factory=dict[str, Relation])
 
-    def contains_commit(self, sha: str) -> bool:
-        """Answer the ancestry check, asking the API once per commit.
+    def relation(self, sha: str) -> Relation:
+        """Tell how a commit relates to this one, asking the API once per commit.
 
         Args:
             sha: The head commit to check.
 
         Returns:
-            Whether it contains this commit; False when no ancestry check was given.
+            The relation; unrelated when no check was given.
         """
-        if sha not in self.known and self.contains is not None:
-            self.known[sha] = self.contains(sha)
-        return self.known.get(sha, False)
+        if sha not in self.known and self.relate is not None:
+            self.known[sha] = self.relate(sha)
+        return self.known.get(sha, "unrelated")
 
-    def observe(self, settings: Settings, branch: str, own_run_id: int) -> Observation:
-        """Read the runs on the commit, and the successors of any cancelled backend run.
+    def contains_commit(self, sha: str) -> bool:
+        """Tell whether a commit has this one in its history.
+
+        Args:
+            sha: The head commit to check.
+
+        Returns:
+            Whether it does.
+        """
+        return self.relation(sha) == "contains"
+
+    def baselines(self, runs: Sequence[Run], settings: Settings, branch: str, own_run_id: int, now: float) -> dict[str, Baseline]:
+        """Find what each backend workflow with no deploy on the commit depends on.
+
+        Args:
+            runs: Every run on the commit.
+            settings: The wait settings.
+            branch: The branch this SPA deploy runs on.
+            own_run_id: This SPA deploy's own run.
+            now: The current time, in seconds since the epoch.
+
+        Returns:
+            The baselines by workflow name; empty while a run on the commit may still appear.
+        """
+        own = find_own(runs, own_run_id)
+        if own is None or in_grace(own, settings, now) or self.history is None:
+            return {}
+        present = newest_runs(runs, settings.workflows, branch, own_run_id)
+        return {
+            name: find_baseline(parse_runs(self.history(name)), own, branch, self.relation)
+            for name in settings.workflows
+            if name not in present
+        }
+
+    def observe(self, settings: Settings, branch: str, own_run_id: int, now: float) -> Observation:
+        """Read the runs on the commit, and those beyond it that decide for it.
 
         Args:
             settings: The wait settings.
             branch: The branch this SPA deploy runs on.
             own_run_id: This SPA deploy's own run.
+            now: The current time, in seconds since the epoch.
 
         Returns:
             What the read found.
         """
         runs = parse_runs(self.commit())
+        baselines = self.baselines(runs, settings, branch, own_run_id, now)
         cancelled = cancelled_runs(runs, settings.workflows, branch, own_run_id)
         if not cancelled or self.branch is None:
-            return Observation(tuple(runs))
+            return Observation(tuple(runs), baselines=baselines)
         since = min(run.created_at for run in cancelled)
         branch_runs = parse_runs(self.branch(since))
         successors = superseding_runs(branch_runs, cancelled, branch, own_run_id, self.contains_commit)
-        return Observation(tuple(runs), tuple(successors))
+        return Observation(tuple(runs), tuple(successors), baselines)
 
 
 def assess(observed: Observation, settings: Settings, branch: str, own_run_id: int, now: float) -> Assessment:
@@ -464,25 +652,29 @@ def assess(observed: Observation, settings: Settings, branch: str, own_run_id: i
 
     Returns:
         The assessment, failed when any backend run did not pass, else waiting when any is still
-        going or may yet appear, else ready. A cancelled run is judged by its newest successor.
+        going or may yet appear, else ready. A cancelled run is judged by its newest finished
+        successor, and a workflow with no deploy on the commit by the backend the commit contains.
     """
-    own = next((run for run in observed.runs if run.run_id == own_run_id), None)
-    in_grace = own is not None and own.created_at > 0 and now - own.created_at < settings.grace_seconds
+    own = find_own(observed.runs, own_run_id)
     newest = newest_runs(observed.runs, settings.workflows, branch, own_run_id)
     states: list[State] = []
     lines: list[str] = []
     for name in settings.workflows:
         run = newest.get(name)
-        if run is None and in_grace:
+        if run is None and own is None:
+            states.append("waiting")
+            lines.append(f"{name}: the answer does not list this deploy's own run {own_run_id}, so it is not complete; reading again.")
+        elif run is None and own is not None and in_grace(own, settings, now):
             states.append("waiting")
             lines.append(f"{name}: no run on {branch} for this commit yet; waiting out the grace period for it to appear.")
         elif run is None:
-            states.append("ready")
-            lines.append(f"{name}: no run on {branch} for this commit, so the backend had nothing to deploy.")
+            state, line = assess_baseline(name, observed.baselines.get(name, Baseline(None)), branch)
+            states.append(state)
+            lines.append(line)
         elif run.status != "completed":
             states.append("waiting")
             lines.append(f"{name}: run {run.run_id} is {run.status} ({run.html_url}).")
-        elif run.conclusion in PASSING_CONCLUSIONS:
+        elif run.conclusion == PASSING_CONCLUSION:
             states.append("ready")
             lines.append(f"{name}: run {run.run_id} concluded {run.conclusion}, so the backend is live and its smoke passed.")
         elif run.conclusion == SUPERSEDED_CONCLUSION:
@@ -512,7 +704,7 @@ def wait(
     """Poll the runs on the commit until the backend deploys are done, one failed, or the wait runs out.
 
     Args:
-        reader: Reads the runs on the commit and the successors of a cancelled one.
+        reader: Reads the runs on the commit and those beyond it that decide for it.
         settings: The wait settings.
         branch: The branch this SPA deploy runs on.
         own_run_id: This SPA deploy's own run.
@@ -529,7 +721,8 @@ def wait(
     last: tuple[str, ...] = ()
     while True:
         try:
-            assessment = assess(reader.observe(settings, branch, own_run_id), settings, branch, own_run_id, clock())
+            now = clock()
+            assessment = assess(reader.observe(settings, branch, own_run_id, now), settings, branch, own_run_id, now)
         except FetchError as error:
             log(f"::error::{error} The SPA is not deployed.")
             return 1
@@ -675,17 +868,72 @@ def github_branch_fetcher(api_url: str, repository: str, branch: str, token: str
     return fetch
 
 
-def github_ancestry(api_url: str, repository: str, sha: str, token: str) -> AncestryCheck:
-    """Build a check of whether a commit has the given commit in its history.
+def github_history_fetcher(api_url: str, repository: str, branch: str, token: str) -> HistoryFetcher:
+    """Build a fetcher for the recent runs of one workflow on a branch.
+
+    Reading by workflow keeps the runs of every other workflow from crowding an older backend run
+    off the page.
 
     Args:
         api_url: The REST API root, for example https://api.github.com.
         repository: owner/repo.
-        sha: The commit that must be contained.
+        branch: The branch.
+        token: The job's GITHUB_TOKEN, which needs actions: read.
+
+    Returns:
+        A callable that takes a workflow name and reads and decodes its newest 100 runs.
+    """
+    root = f"{api_url.rstrip('/')}/repos/{repository}/actions/workflows"
+    known: dict[str, int] = {}
+
+    def workflow_id(name: str) -> int:
+        """Look up a workflow's id, once per name.
+
+        Args:
+            name: The workflow name.
+
+        Returns:
+            The id.
+
+        Raises:
+            FetchError: Not exactly one workflow has the name.
+        """
+        if name not in known:
+            listed = read_json(f"{root}?per_page=100", token, runs_refusal(repository, branch)).get("workflows")
+            entries = listed if isinstance(listed, list) else []
+            found = [entry["id"] for entry in entries if isinstance(entry, dict) and entry.get("name") == name and isinstance(entry.get("id"), int)]
+            if len(found) != 1:
+                message = f"{len(found)} workflows of {repository} are named {name}, so its deploys cannot be read."
+                raise FetchError(message)
+            known[name] = found[0]
+        return known[name]
+
+    def fetch(name: str) -> Payload:
+        """Read the recent runs of one workflow once.
+
+        Args:
+            name: The workflow name.
+
+        Returns:
+            The decoded JSON answer.
+        """
+        query = urllib.parse.urlencode({"branch": branch, "per_page": "100"})
+        return read_json(f"{root}/{workflow_id(name)}/runs?{query}", token, runs_refusal(repository, branch))
+
+    return fetch
+
+
+def github_relation(api_url: str, repository: str, sha: str, token: str) -> RelationCheck:
+    """Build a check of how a commit relates to the given commit.
+
+    Args:
+        api_url: The REST API root, for example https://api.github.com.
+        repository: owner/repo.
+        sha: The commit to relate to.
         token: The job's GITHUB_TOKEN, which needs contents: read.
 
     Returns:
-        A callable that takes a head commit and tells whether it contains sha.
+        A callable that takes a head commit and tells how it relates to sha.
     """
     root = f"{api_url.rstrip('/')}/repos/{repository}/compare"
     refusal = (
@@ -693,23 +941,23 @@ def github_ancestry(api_url: str, repository: str, sha: str, token: str) -> Ance
         "backend-workflows must grant contents: read."
     )
 
-    def contains(head: str) -> bool:
+    def relate(head: str) -> Relation:
         """Compare sha with one head.
 
         Args:
             head: The head commit.
 
         Returns:
-            True when head is sha or a descendant of it; False when it is not, or the commits
-            share no history.
+            contains when head is sha or a descendant of it, contained when it is an ancestor, and
+            unrelated when the two diverged or share no history.
         """
         try:
             answer = read_json(f"{root}/{sha}...{head}?per_page=1", token, refusal)
         except MissingError:
-            return False
-        return answer.get("status") in CONTAINING_STATUSES
+            return "unrelated"
+        return RELATIONS.get(str(answer.get("status")), "unrelated")
 
-    return contains
+    return relate
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -744,7 +992,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     reader = RunReader(
         commit=github_fetcher(api_url, arguments.repository, arguments.sha, token),
         branch=github_branch_fetcher(api_url, arguments.repository, arguments.branch, token),
-        contains=github_ancestry(api_url, arguments.repository, arguments.sha, token),
+        relate=github_relation(api_url, arguments.repository, arguments.sha, token),
+        history=github_history_fetcher(api_url, arguments.repository, arguments.branch, token),
     )
     return wait(reader, settings, arguments.branch, arguments.run_id)
 
