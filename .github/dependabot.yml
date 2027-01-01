@@ -36,6 +36,12 @@ updates:
     cooldown:
       default-days: 7
       semver-major-days: 14
+    ignore:
+      - dependency-name: "mcp"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
     groups:
       minor-patch:
         applies-to: version-updates
