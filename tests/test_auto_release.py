@@ -1055,6 +1055,7 @@ def test_a_dry_run_makes_every_opted_in_repository_a_dry_run(
 def merge_bodies(
     *,
     state: str = "clean",
+    draft: bool = False,
     head_runs: dict[str, object] | None = None,
     plan_summary: str | None = "Terraform plan: 1 to add, 2 to change, 0 to destroy.",
     plan_text: str = "",
@@ -1065,6 +1066,7 @@ def merge_bodies(
 
     Args:
         state: The pull request's mergeable_state.
+        draft: Whether the pull request is a draft.
         head_runs: Check runs on the release head; default both checks and the plane green.
         plan_summary: The production workspace plan summary; None for no workspace run.
         plan_text: The production workspace plan check run's output text.
@@ -1082,6 +1084,7 @@ def merge_bodies(
         f"repos/{REPO}/pulls/50": {
             "number": 50,
             "mergeable_state": state,
+            "draft": draft,
             "merged": False,
             "head": {"sha": NEW, "ref": "release/2026-12-09-ccccccc"},
         },
@@ -1239,6 +1242,38 @@ def test_a_merge_state_github_would_refuse_holds_the_release(state: str) -> None
 
     assert report.outcome == "held"
     assert [gate.name for gate in report.gates if not gate.passed] == ["merge-state"]
+
+
+@pytest.mark.parametrize("state", ["clean", "blocked", "unknown", "draft"])
+def test_a_draft_is_held_as_a_draft_whatever_merge_state_github_reports(state: str) -> None:
+    """A draft GitHub calls CLEAN is never sent to the merger, and the draft is the reason."""
+    api = FakeGitHub(merge_bodies(state=state, draft=True))
+    merger = FakeMerger(api)
+
+    report = merge(api, merger=merger)
+
+    assert report.outcome == "held"
+    assert merger.merges == []
+    assert [gate.name for gate in report.gates if not gate.passed] == ["merge-state"]
+    assert gate_named(report, "merge-state").detail == "It is a draft."
+    assert report.draft_hold is True
+    ((_, _, body),) = comments(api)
+    assert planner.GATE_MARKER in body
+    assert planner.DRAFT_MARKER in body
+
+
+@pytest.mark.parametrize("state", ["dirty", "behind", "unstable"])
+def test_a_draft_with_another_merge_problem_is_a_real_hold(state: str) -> None:
+    """A draft that conflicts, is behind or has a failing check names both reasons."""
+    api = FakeGitHub(merge_bodies(state=state, draft=True))
+
+    report = merge(api)
+
+    detail = gate_named(report, "merge-state").detail
+    assert detail == f"It is a draft. {planner.MERGE_STATE_HOLDS[state]}"
+    assert report.draft_hold is False
+    ((_, _, body),) = comments(api)
+    assert planner.DRAFT_MARKER not in body
 
 
 def test_an_earlier_gate_comment_is_edited_not_repeated() -> None:
@@ -2878,6 +2913,26 @@ def test_a_held_release_is_reported_and_marks_a_live_run(
     assert step_outputs(tmp_path / "output")["held"] == held
 
 
+def test_a_release_held_only_for_being_a_draft_does_not_mark_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The comment the merger leaves on a draft does not turn the nightly run red."""
+    merging = FakeGitHub(merge_bodies(draft=True))
+    merge(merging)
+    ((_, _, body),) = comments(merging)
+    release = pull(60, "release/2026-12-09-ccccccc", NEW, repo=OTHER)
+    api = FakeGitHub(
+        responses(REPO, unreleased=[], ahead=0)
+        | responses(OTHER, pulls=[release])
+        | green(NEW, OTHER)
+        | {f"repos/{OTHER}/issues/60/comments?per_page=100": [{"body": body}]}
+    )
+
+    run_reporting_plan(tmp_path, monkeypatch, api, live=True)
+
+    assert step_outputs(tmp_path / "output")["held"] == "false"
+
+
 def test_a_release_opened_without_a_gate_comment_is_not_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -3155,6 +3210,41 @@ def test_a_held_release_asks_for_attention_only_once_its_checks_finished(
 
     assert code == 0
     assert values["result"] == "held"
+    assert values["attention"] == attention
+    assert values["draft-hold"] == "false"
+
+
+@pytest.mark.parametrize(
+    ("state", "e2e", "draft_hold", "attention"),
+    [
+        ("clean", "success", "true", "false"),
+        ("blocked", "success", "true", "false"),
+        ("clean", "failure", "false", "true"),
+        ("dirty", "success", "false", "true"),
+    ],
+)
+def test_a_draft_asks_for_attention_only_when_something_else_holds_it_too(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    state: str,
+    e2e: str,
+    draft_hold: str,
+    attention: str,
+) -> None:
+    """A draft alone is a chosen hold; a failing check or a conflict on it still calls someone."""
+    api = FakeGitHub(
+        merge_bodies(state=state, draft=True)
+        | responses(pulls=[RELEASE_PULL])
+        | runs(NEW, "e2e (staging)", run_of(e2e))
+    )
+    merger = FakeMerger(api)
+
+    code, values, _ = promote(tmp_path, monkeypatch, api, merger=merger)
+
+    assert code == 0
+    assert merger.merges == []
+    assert values["result"] == "held"
+    assert values["draft-hold"] == draft_hold
     assert values["attention"] == attention
 
 
