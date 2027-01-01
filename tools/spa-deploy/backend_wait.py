@@ -7,10 +7,11 @@ workflow with no run for the commit had nothing to deploy, because its push path
 match, so it is not waited on once the grace period after this run's creation has passed.
 
 A newest run that was cancelled is usually one that concurrency superseded with a run for a
-newer push. The wait then follows the newest run of that workflow on the same branch, created
-after the cancelled one, whose head contains this commit: its success lets the SPA deploy and
-its failure fails it. Until such a run appears the wait goes on, so a cancelled run with no
-successor fails at the timeout and never counts as a pass on its own.
+newer push. The wait then follows the later runs of that workflow on the same branch whose heads
+contain this commit. The newest one to finish decides: its success lets the SPA deploy, even with
+newer runs queued behind it, and its failure fails the deploy once nothing newer is still going.
+Until one finishes the wait goes on, so a cancelled run with no successor fails at the timeout and
+never counts as a pass on its own.
 """
 
 from __future__ import annotations
@@ -356,7 +357,11 @@ def superseding_runs(
 
 
 def assess_superseded(cancelled: Run, successors: Sequence[Run], branch: str) -> tuple[State, str]:
-    """Judge a cancelled backend run by the newest run that superseded it.
+    """Judge a cancelled backend run by the newest finished run that superseded it.
+
+    Every successor's head contains this commit, so one that passed put this commit's backend live
+    whatever is queued behind it. Waiting for the newest run instead would let steady merges hold
+    the SPA deploy for as long as they continue.
 
     Args:
         cancelled: The cancelled newest run of the workflow on the commit.
@@ -364,28 +369,33 @@ def assess_superseded(cancelled: Run, successors: Sequence[Run], branch: str) ->
         branch: The branch this SPA deploy runs on.
 
     Returns:
-        The state and the log line: waiting while no successor has finished or none has
-        appeared, ready when the newest passed, failed when it did not pass.
+        The state and the log line: ready when the newest finished successor passed, failed when
+        it did not pass and nothing newer is still going, waiting otherwise. A successor that was
+        cancelled too decides nothing.
     """
-    newest: Run | None = None
+    ordered: list[Run] = []
     for run in successors:
-        if run.name == cancelled.name and (newest is None or run.is_newer_than(newest)):
-            newest = run
+        if run.name == cancelled.name:
+            position = next((index for index, other in enumerate(ordered) if run.is_newer_than(other)), len(ordered))
+            ordered.insert(position, run)
     prefix = f"{cancelled.name}: run {cancelled.run_id} was cancelled"
-    if newest is None:
+    if not ordered:
         return "waiting", f"{prefix}; waiting for a newer run on {branch} whose head contains this commit."
-    if newest.status != "completed":
-        return "waiting", f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]} is {newest.status} ({newest.html_url})."
-    if newest.conclusion in PASSING_CONCLUSIONS:
+    newest = ordered[0]
+    going = next((run for run in ordered if run.status != "completed"), None)
+    finished = next((run for run in ordered if run.status == "completed" and run.conclusion != SUPERSEDED_CONCLUSION), None)
+    if finished is not None and finished.conclusion in PASSING_CONCLUSIONS:
         return "ready", (
-            f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]}, which contains this commit, concluded "
-            f"{newest.conclusion}, so the backend is live and its smoke passed."
+            f"{prefix}; newer run {finished.run_id} on {finished.head_sha[:7]}, which contains this commit, concluded "
+            f"{finished.conclusion}, so the backend is live and its smoke passed."
         )
-    if newest.conclusion == SUPERSEDED_CONCLUSION:
+    if going is not None:
+        return "waiting", f"{prefix}; newer run {going.run_id} on {going.head_sha[:7]} is {going.status} ({going.html_url})."
+    if finished is None or newest.conclusion == SUPERSEDED_CONCLUSION:
         return "waiting", f"{prefix}; newer run {newest.run_id} was cancelled too, waiting for the run that superseded it."
     return "failed", (
-        f"{prefix}; newer run {newest.run_id} on {newest.head_sha[:7]} concluded "
-        f"{newest.conclusion or 'without a conclusion'} ({newest.html_url})."
+        f"{prefix}; newer run {finished.run_id} on {finished.head_sha[:7]} concluded "
+        f"{finished.conclusion or 'without a conclusion'} ({finished.html_url})."
     )
 
 
@@ -464,7 +474,8 @@ def assess(observed: Observation, settings: Settings, branch: str, own_run_id: i
 
     Returns:
         The assessment, failed when any backend run did not pass, else waiting when any is still
-        going or may yet appear, else ready. A cancelled run is judged by its newest successor.
+        going or may yet appear, else ready. A cancelled run is judged by its newest
+        finished successor.
     """
     own = next((run for run in observed.runs if run.run_id == own_run_id), None)
     in_grace = own is not None and own.created_at > 0 and now - own.created_at < settings.grace_seconds

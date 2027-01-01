@@ -390,6 +390,43 @@ def test_a_chain_of_cancelled_runs_is_followed_to_the_newest() -> None:
     assert status == 0
 
 
+@pytest.mark.parametrize("status", ["queued", "pending", "in_progress"])
+def test_a_passed_successor_is_enough_while_newer_runs_queue_behind_it(status: str) -> None:
+    """Steady merges keep a newer run going at all times, which must not hold an SPA whose backend is live."""
+    branch = FakeBranch([CANCELLED, successor(2), successor(3, status=status, conclusion=None)])
+    status_code, clock, lines = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status_code == 0
+    assert clock.sleeps == []
+    assert any("newer run 2" in line and "concluded success" in line for line in lines)
+
+
+def test_a_passed_successor_counts_when_the_run_after_it_was_cancelled() -> None:
+    """A cancelled run deployed nothing, so it does not undo the pass before it."""
+    branch = FakeBranch([CANCELLED, successor(2), successor(3, conclusion="cancelled")])
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 0
+    assert clock.sleeps == []
+
+
+def test_a_failed_successor_waits_for_the_newer_run_still_going() -> None:
+    """A failure is not final while a newer containing run may still put the backend live."""
+    branch = FakeBranch(
+        [CANCELLED, successor(2, conclusion="failure"), successor(3, status="in_progress", conclusion=None)],
+        [CANCELLED, successor(2, conclusion="failure"), successor(3)],
+    )
+    status, clock, _ = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 0
+    assert clock.sleeps == [120]
+
+
+def test_a_failure_after_a_pass_fails_the_spa_deploy() -> None:
+    """The newest finished run decides, so an older pass does not hide a later failure."""
+    branch = FakeBranch([CANCELLED, successor(2), successor(3, conclusion="failure")])
+    status, _, lines = run_wait(scripted([own_run(), CANCELLED]), settings(), LATE, branch)
+    assert status == 1
+    assert any("newer run 3" in line and "concluded failure" in line for line in lines)
+
+
 def test_a_cancelled_successor_with_nothing_newer_keeps_waiting() -> None:
     """A successor that was cancelled too is not a pass either."""
     branch = FakeBranch([CANCELLED, successor(2, conclusion="cancelled")])
