@@ -2666,7 +2666,7 @@ jobs:
             | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" \
               '[.workflow_runs[]
                 | select(.head_sha != $sha
-                    and .event != "pull_request" and .event != "pull_request_target"
+                    and ((.event // "") | startswith("pull_request") | not)
                     and (.name as $name | $names | index($name))
                     and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
                     and .conclusion != "skipped")]

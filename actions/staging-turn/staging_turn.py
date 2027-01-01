@@ -6,9 +6,10 @@ and no release was ever cut. This judges once and says whether to hold. staging-
 again after an Environment wait timer, so a held deploy keeps no runner. Deploys and suites then
 alternate, and each finished suite is a verdict on one commit.
 
-Only older commits hold a deploy, so two deploys never hold each other. The turn is a courtesy,
-never a gate: on the last check, or when GitHub refuses a read, the deploy goes ahead with a
-warning.
+Only older commits hold a deploy, so two turns never hold each other. An older SPA deploy can
+still be waiting for this very backend, when the backend run it needs was cancelled or failed, so
+that one is let past. The turn is a courtesy, never a gate: on the last check, or when GitHub
+refuses a read, the deploy goes ahead with a warning.
 """
 
 from __future__ import annotations
@@ -34,6 +35,11 @@ CHECK_APP = "github-actions"
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 ANCESTORS = 10
 SUITE_START_SECONDS = 6 * 60
+CLOCK_SLACK_SECONDS = 60
+E2E_WORKFLOW = "e2e.yml"
+SUITE_EVENTS = frozenset({"workflow_run", "workflow_dispatch"})
+IDLE_CONCLUSIONS = frozenset({"skipped", "neutral"})
+BACKEND_WAIT_JOB = "Wait for the backend deploy"
 PULL_REQUEST_EVENTS = frozenset({"pull_request", "pull_request_target"})
 REFUSALS = frozenset({HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND})
 USER_AGENT = "webbpulse-staging-turn"
@@ -98,6 +104,14 @@ class Reader(Protocol):
         """List the suite checks on one commit."""
         ...
 
+    def suite_starting(self, since: float) -> bool:
+        """Tell whether an e2e run started since a time has not finished."""
+        ...
+
+    def waits_for_backend(self, run_id: int) -> bool:
+        """Tell whether an SPA deploy run is holding for a backend deploy right now."""
+        ...
+
 
 def parse_timestamp(value: object) -> float:
     """Read a GitHub ISO 8601 timestamp.
@@ -117,6 +131,26 @@ def parse_timestamp(value: object) -> float:
     return (moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)).timestamp()
 
 
+def needs_own_deploy(deploys: Sequence[DeployRun], own_name: str, commits: Sequence[str]) -> bool:
+    """Tell whether an older commit's code of this deploy's own workflow never went live.
+
+    Args:
+        deploys: The recent deploy runs.
+        own_name: The name of the workflow asking for its turn.
+        commits: The older commit, then the commits before it, newest first.
+
+    Returns:
+        Whether the newest run of this workflow on the nearest of those commits that has one ended
+        without success, so only a later run, such as this one, puts that code live.
+    """
+    for sha in commits:
+        runs = [run for run in deploys if run.name == own_name and run.head_sha == sha and run.conclusion not in IDLE_CONCLUSIONS]
+        if runs:
+            last = max(runs, key=lambda run: run.run_id)
+            return last.status == "completed" and last.conclusion != "success"
+    return False
+
+
 def find_hold(reader: Reader, own_run_id: int, now: float) -> str:
     """Decide whether an older commit is still being deployed or verified on staging.
 
@@ -130,9 +164,15 @@ def find_hold(reader: Reader, own_run_id: int, now: float) -> str:
     """
     ancestors = reader.ancestors()
     older = set(ancestors)
-    deploys = [run for run in reader.deploys() if run.run_id != own_run_id and run.head_sha in older]
+    listed = reader.deploys()
+    own = next((run for run in listed if run.run_id == own_run_id), None)
+    if own is not None and any(run.head_sha == own.head_sha and run.conclusion == "success" for run in listed):
+        return ""
+    deploys = [run for run in listed if run.run_id != own_run_id and run.head_sha in older]
     for run in deploys:
         if run.status != "completed":
+            if own is not None and needs_own_deploy(listed, own.name, ancestors[ancestors.index(run.head_sha) :]) and reader.waits_for_backend(run.run_id):
+                continue
             return f"{run.name} run {run.run_id} is still deploying older commit {run.head_sha[:7]}."
     newest_check = 0.0
     for sha in ancestors:
@@ -143,7 +183,8 @@ def find_hold(reader: Reader, own_run_id: int, now: float) -> str:
     landed = [run for run in deploys if run.conclusion == "success"]
     if landed:
         last = max(landed, key=lambda run: run.updated_at)
-        if newest_check < last.updated_at and now - last.updated_at < SUITE_START_SECONDS:
+        starting = now - last.updated_at < SUITE_START_SECONDS
+        if newest_check < last.updated_at and (starting or reader.suite_starting(last.updated_at - CLOCK_SLACK_SECONDS)):
             return f"{last.name} just deployed older commit {last.head_sha[:7]}, and its suite has not started yet."
     return ""
 
@@ -317,6 +358,40 @@ class GitHubReader:
                 )
             )
         return found
+
+    def suite_starting(self, since: float) -> bool:
+        """Tell whether an e2e run started since a time has not finished.
+
+        A dispatched suite opens its check only once it has a runner, so while runners are scarce
+        the run is the first sign of it.
+
+        Args:
+            since: The earliest creation time that counts, in seconds since the epoch.
+
+        Returns:
+            Whether such a run is queued or running.
+        """
+        listed = self.entries(f"actions/workflows/{E2E_WORKFLOW}/runs", "workflow_runs", {"per_page": "50"})
+        return any(
+            entry.get("event") in SUITE_EVENTS
+            and entry.get("status") != "completed"
+            and parse_timestamp(entry.get("created_at")) >= since
+            for entry in listed
+        )
+
+    def waits_for_backend(self, run_id: int) -> bool:
+        """Tell whether an SPA deploy run is holding for a backend deploy right now.
+
+        Args:
+            run_id: The run.
+
+        Returns:
+            Whether its spa-deploy.yml backend wait job is running.
+        """
+        listed = self.entries(f"actions/runs/{run_id}/jobs", "jobs", {"per_page": "100"})
+        return any(
+            str(entry.get("name") or "").endswith(f" / {BACKEND_WAIT_JOB}") and entry.get("status") == "in_progress" for entry in listed
+        )
 
 
 def parse_workflows(text: str) -> tuple[str, ...]:

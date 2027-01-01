@@ -6,7 +6,7 @@ import http.server
 import json
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -40,11 +40,15 @@ class FakeReader:
         runs: The deploy runs on staging.
         suites: The suite checks by commit.
         error: The error the first read raises, if any.
+        queued_suite: When the one unfinished e2e run was created, if there is one.
+        backend_waiters: The SPA deploy runs holding for a backend deploy.
     """
 
     runs: list[subject.DeployRun] = field(default_factory=list[subject.DeployRun])
     suites: dict[str, list[subject.SuiteCheck]] = field(default_factory=dict[str, list[subject.SuiteCheck]])
     error: Exception | None = None
+    queued_suite: float | None = None
+    backend_waiters: frozenset[int] = frozenset()
 
     def ancestors(self) -> list[str]:
         """List the commits before the deployed one.
@@ -74,6 +78,28 @@ class FakeReader:
             The configured checks.
         """
         return self.suites.get(sha, [])
+
+    def suite_starting(self, since: float) -> bool:
+        """Tell whether the configured e2e run started since a time.
+
+        Args:
+            since: The earliest creation time.
+
+        Returns:
+            Whether it did.
+        """
+        return self.queued_suite is not None and self.queued_suite >= since
+
+    def waits_for_backend(self, run_id: int) -> bool:
+        """Tell whether a run is configured as holding for a backend deploy.
+
+        Args:
+            run_id: The run.
+
+        Returns:
+            Whether it is.
+        """
+        return run_id in self.backend_waiters
 
 
 def deploy(sha: str, *, status: str = "completed", conclusion: str = "success", ago: float = 3600, run_id: int = 1) -> subject.DeployRun:
@@ -163,6 +189,44 @@ def test_a_suite_about_to_start_is_waited_on() -> None:
 def test_no_suite_is_expected(run: subject.DeployRun, checks: list[subject.SuiteCheck]) -> None:
     """A deploy that landed long ago, did not land or already has its verdict holds nothing."""
     assert subject.find_hold(FakeReader(runs=[run], suites={OLDER: checks}), OWN_RUN, NOW) == ""
+
+
+def test_a_suite_still_queued_for_a_runner_is_waited_on() -> None:
+    """A landed deploy's suite run counts before it has a runner to open its check, however long that takes."""
+    landed = subject.SUITE_START_SECONDS * 3
+    waiting = FakeReader(runs=[deploy(OLDER, ago=landed)], queued_suite=NOW - landed + 5)
+    assert "has not started yet" in subject.find_hold(waiting, OWN_RUN, NOW)
+    unrelated = FakeReader(runs=[deploy(OLDER, ago=landed)], queued_suite=NOW - landed * 2)
+    assert subject.find_hold(unrelated, OWN_RUN, NOW) == ""
+
+
+def test_a_commit_already_partly_live_is_not_held() -> None:
+    """Once one deploy of this commit landed, the older commit is gone and the rest go straight on."""
+    own = deploy(SHA, status="in_progress", run_id=OWN_RUN)
+    reader = FakeReader(runs=[own, deploy(SHA, run_id=901), deploy(OLDER, ago=30)], suites={OLDER: [suite("in_progress")]})
+    assert subject.find_hold(reader, OWN_RUN, NOW) == ""
+
+
+@pytest.mark.parametrize(
+    ("own_on_older", "waiting", "held"),
+    [("cancelled", True, False), ("failure", True, False), ("cancelled", False, True), ("success", True, True), (None, True, True)],
+)
+def test_an_older_spa_waiting_for_this_backend_does_not_hold_it(own_on_older: str | None, waiting: bool, held: bool) -> None:  # noqa: FBT001
+    """Only an SPA deploy whose backend never went live is let past, or each would wait for the other."""
+    spa = replace(deploy(OLDER, status="in_progress", run_id=5), name="Frontend Deploy")
+    runs = [deploy(SHA, status="in_progress", run_id=OWN_RUN), spa]
+    if own_on_older is not None:
+        runs.append(deploy(OLDER, conclusion=own_on_older, run_id=4))
+    reader = FakeReader(runs=runs, backend_waiters=frozenset({5}) if waiting else frozenset())
+    assert bool(subject.find_hold(reader, OWN_RUN, NOW)) is held
+
+
+@pytest.mark.parametrize(("conclusion", "held"), [("cancelled", False), ("success", True)])
+def test_a_frontend_only_commit_waits_for_the_backend_before_it(conclusion: str, held: bool) -> None:  # noqa: FBT001
+    """An SPA deploy with no backend run on its commit depends on the nearest one before it."""
+    spa = replace(deploy(OLDER, status="in_progress", run_id=5), name="Frontend Deploy")
+    runs = [deploy(SHA, status="in_progress", run_id=OWN_RUN), spa, deploy(OLDEST, conclusion=conclusion, run_id=4)]
+    assert bool(subject.find_hold(FakeReader(runs=runs, backend_waiters=frozenset({5})), OWN_RUN, NOW)) is held
 
 
 def test_the_last_check_deploys_with_a_warning() -> None:
@@ -265,6 +329,43 @@ def test_the_reader_parses_what_github_answers(api: str) -> None:
     assert reader.ancestors() == [OLDER]
     assert reader.deploys() == [subject.DeployRun(1, "Deploy Backend", OLDER, "completed", "success", NOW)]
     assert reader.checks(OLDER) == [subject.SuiteCheck("completed", NOW, "https://example.test/run")]
+
+
+@pytest.mark.parametrize(
+    ("event", "status", "created", "starting"),
+    [
+        ("workflow_dispatch", "queued", "2027-01-15T08:00:00Z", True),
+        ("workflow_run", "in_progress", "2027-01-15T08:00:00Z", True),
+        ("push", "queued", "2027-01-15T08:00:00Z", False),
+        ("workflow_dispatch", "completed", "2027-01-15T08:00:00Z", False),
+        ("workflow_dispatch", "queued", "2027-01-15T07:00:00Z", False),
+    ],
+)
+def test_the_reader_finds_a_suite_that_is_starting(api: str, event: str, status: str, created: str, starting: bool) -> None:  # noqa: FBT001
+    """Only an unfinished dispatcher or dispatched suite created since the deploy landed counts."""
+    ApiHandler.answers = {
+        "/repos/o/r/actions/workflows/e2e.yml/runs?": (200, {}, {"workflow_runs": [{"event": event, "status": status, "created_at": created}]})
+    }
+    assert github_reader(api).suite_starting(NOW - 60) is starting
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "waits"),
+    [
+        ("deploy / Wait for the backend deploy", "in_progress", True),
+        ("deploy / Wait for the backend deploy", "completed", False),
+        ("deploy / Build", "in_progress", False),
+    ],
+)
+def test_the_reader_finds_an_spa_holding_for_its_backend(api: str, name: str, status: str, waits: bool) -> None:  # noqa: FBT001
+    """The wait is read from the job spa-deploy.yml runs it in."""
+    ApiHandler.answers = {"/repos/o/r/actions/runs/5/jobs?": (200, {}, {"jobs": [{"name": name, "status": status}]})}
+    assert github_reader(api).waits_for_backend(5) is waits
+
+
+def test_the_backend_wait_job_keeps_its_name() -> None:
+    """The judge recognises the wait by the job name in spa-deploy.yml."""
+    assert subject.BACKEND_WAIT_JOB in {job.get("name") for job in workflow_jobs("spa-deploy.yml").values()}
 
 
 @pytest.mark.parametrize(

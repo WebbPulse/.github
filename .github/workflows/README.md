@@ -2972,7 +2972,7 @@ the branch head always gets a real result. A cancelled suite stays `cancelled`. 
 leaves a warning and keeps the suite's result. This replaces a per-environment
 `cancel-in-progress` group, which would cancel the older suite only once the newer commit's
 e2e run started, after its deploys finished, and would reintroduce the displacement the
-per-commit group avoids. Since 3.93.0 (PLAT-581). Since 3.191.0 (PLAT-1076) a newer
+per-commit group avoids. Since 3.93.0 (PLAT-581). Since 3.196.0 (PLAT-1076) a newer
 run that did not succeed counts only once a job other than its
 [`staging-turn.yml`](#staging-turnyml) checks has started, so a deploy still held by its turn,
 or cancelled before it, leaves the suite's result alone. An unknown job, a failed read or a run
@@ -3950,8 +3950,12 @@ A composite action that judges once whether a push deploy to `staging` must hold
 
 - **What holds a deploy:** an unfinished run, on one of the last 10 commits before the deployed
   one, of a workflow named in the repository's `e2e.yml` `workflow_run` trigger; an unfinished
-  `e2e (staging)` check on one of those commits; and, for 6 minutes after such a deploy lands,
-  the check its suite is about to open.
+  `e2e (staging)` check on one of those commits; and, after such a deploy lands, the check its
+  suite is about to open, for 6 minutes or for as long as an `e2e.yml` run started since then is
+  still queued or running.
+- **What it lets past:** a deploy whose commit already has another listed deploy live, because the
+  older commit is gone from staging by then; and an older frontend deploy that is waiting for this
+  very backend, because the backend run it needs was cancelled or failed.
 - **What it ignores:** newer commits, deploys of the same commit and `pull_request` runs, so two
   deploys never hold each other.
 - **It never fails a deploy.** On the last check, or at once when GitHub refuses a read, it
@@ -3960,7 +3964,7 @@ A composite action that judges once whether a push deploy to `staging` must hold
 ## `staging-turn.yml`
 
 Holds a push deploy to `staging` until the suite verifying an older commit has finished. Since
-3.191.0 (PLAT-1076). Without it, steady merges replaced the environment under every suite, no
+3.196.0 (PLAT-1076). Without it, steady merges replaced the environment under every suite, no
 commit ever got a verdict and no release was cut.
 
 ```yaml
