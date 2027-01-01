@@ -108,6 +108,7 @@ PLANE_CHECK = "webbpulse-terraform"
 FREEZE_CONTEXT = "release-freeze"
 FROZEN_STATES = frozenset({"failure", "error"})
 GATE_MARKER = "<!-- auto-release-gates -->"
+DRAFT_MARKER = "<!-- auto-release-draft -->"
 PLANE_NOTHING_TO_RUN = "No runs needed"
 NOT_RELEASED: frozenset[str] = frozenset({"no-green-commit", "error", "rate-limited"})
 PRODUCT_ENVIRONMENTS: frozenset[str] = frozenset({"staging", "production"})
@@ -680,12 +681,14 @@ class Gate:
         passed: Whether it holds.
         detail: A sentence explaining it.
         waiting: Whether it fails only because something is still running.
+        draft: Whether it fails only because the pull request is a draft.
     """
 
     name: str
     passed: bool
     detail: str
     waiting: bool = False
+    draft: bool = False
 
 
 @dataclass(frozen=True)
@@ -707,6 +710,15 @@ class MergeReport:
     number: int | None = None
     gates: tuple[Gate, ...] = field(default_factory=tuple)
     merge_sha: str | None = None
+
+    @property
+    def draft_hold(self) -> bool:
+        """Whether the release is held only because someone left it a draft.
+
+        Returns:
+            True when it is held and no gate fails for any other reason.
+        """
+        return self.outcome == "held" and only_draft(self.gates)
 
 
 @dataclass(frozen=True)
@@ -1925,8 +1937,27 @@ MERGE_STATE_HOLDS = {
 }
 
 
+DRAFT_MERGE_STATES = frozenset({"clean", "draft", "blocked", "unknown"})
+
+
+def only_draft(gates: Iterable[Gate]) -> bool:
+    """Say whether being a draft is the only thing holding a release.
+
+    Args:
+        gates: Every gate judged.
+
+    Returns:
+        True when at least one gate fails and every failing gate fails for the draft alone.
+    """
+    failing = [gate for gate in gates if not gate.passed]
+    return bool(failing) and all(gate.draft for gate in failing)
+
+
 def merge_state_gate(pull: dict[str, object]) -> Gate:
-    """Require GitHub's merge state to be CLEAN, the only state merged without a person.
+    """Require a pull request that is not a draft and whose merge state is CLEAN.
+
+    The draft flag is read first, because GitHub reports some drafts as CLEAN and others as
+    BLOCKED. A draft that also conflicts, is behind or has a failing check names both.
 
     Args:
         pull: The pull request as the single pull request API returns it.
@@ -1935,6 +1966,13 @@ def merge_state_gate(pull: dict[str, object]) -> Gate:
         The gate.
     """
     state = str(pull.get("mergeable_state") or "unknown")
+    if pull.get("draft") is True or state == "draft":
+        detail = MERGE_STATE_HOLDS["draft"]
+        alone = state in DRAFT_MERGE_STATES
+        if not alone:
+            other = MERGE_STATE_HOLDS.get(state, f"The merge state is {state.upper()}, not CLEAN.")
+            detail = f"{detail} {other}"
+        return Gate("merge-state", passed=False, detail=detail, draft=alone)
     if state == "clean":
         return Gate("merge-state", passed=True, detail="The merge state is CLEAN.")
     detail = MERGE_STATE_HOLDS.get(state, f"The merge state is {state.upper()}, not CLEAN.")
@@ -2501,9 +2539,15 @@ def gate_comment(gates: list[Gate]) -> str:
     Returns:
         The comment body.
     """
+    opening = [GATE_MARKER, "Auto-release left this pull request open: a merge gate is not green."]
+    if only_draft(gates):
+        opening = [
+            GATE_MARKER,
+            DRAFT_MARKER,
+            "Auto-release held this draft pull request. Mark it ready for review to release it.",
+        ]
     lines = [
-        GATE_MARKER,
-        "Auto-release left this pull request open: a merge gate is not green.",
+        *opening,
         "",
         "| Gate | Result | Detail |",
         "| --- | --- | --- |",
@@ -3609,12 +3653,14 @@ def needs_attention(promotion: Promotion) -> bool:
         promotion: The promotion.
 
     Returns:
-        True when a gate holds the open release and its checks are not still running.
+        True when a gate holds the open release, its checks are not still running, and it
+        is not held only for being a draft.
     """
     report = promotion.merge
     return (
         report is not None
         and report.outcome == "held"
+        and not report.draft_hold
         and not any(gate.waiting for gate in report.gates)
     )
 
@@ -3628,7 +3674,7 @@ def promote_outputs(promotion: Promotion) -> dict[str, str]:
     Returns:
         `result`, `mode`, `merged-sha`, the merge commit on main when this pass merged a
         release and empty otherwise, `attention`, whether a held release needs someone,
-        and `open`, whether a release pull request should be opened. When `open` is true, also `sha`, `title`, `supersede`, `notes` and
+        `draft-hold`, whether the release is held only for being a draft, and `open`, whether a release pull request should be opened. When `open` is true, also `sha`, `title`, `supersede`, `notes` and
         `release`, the matrix entry the plan stage writes, as JSON.
     """
     merged = promotion.merge.merge_sha if promotion.merge is not None else None
@@ -3638,6 +3684,7 @@ def promote_outputs(promotion: Promotion) -> dict[str, str]:
         "mode": promotion.mode,
         "merged-sha": merged or "",
         "attention": json.dumps(needs_attention(promotion)),
+        "draft-hold": json.dumps(promotion.merge is not None and promotion.merge.draft_hold),
         "open": json.dumps(opens and promotion.decision is not None),
     }
     if not opens or promotion.decision is None:
@@ -3752,7 +3799,8 @@ def held_releases(api: GitHub, decisions: list[Decision]) -> list[HeldRelease]:
     """Find the open release pull requests that carry the merger's gate comment.
 
     The merger comments only when a gate holds a release, and a release that passes is
-    merged and closed, so an open `release/*` pull request with that comment is held.
+    merged and closed, so an open `release/*` pull request with that comment is held. One
+    held only for being a draft is left out, since someone chose to hold it.
 
     Args:
         api: The GitHub client.
@@ -3775,7 +3823,7 @@ def held_releases(api: GitHub, decisions: list[Decision]) -> list[HeldRelease]:
             )
             for comment in comments:
                 text = comment.get("body")
-                if isinstance(text, str) and GATE_MARKER in text:
+                if isinstance(text, str) and GATE_MARKER in text and DRAFT_MARKER not in text:
                     url = str(comment.get("html_url") or "")
                     found.append(HeldRelease(decision.repository, number, url))
                     break

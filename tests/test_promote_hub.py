@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from test_plat752_signed_in_read_only import evaluate
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "promote-hub.yml"
@@ -430,3 +431,32 @@ def test_a_hold_or_a_failed_job_fails_the_run() -> None:
     assert outputs["attention"] == "${{ steps.stage.outputs.attention }}"
     assert "${{" not in script("attention")
     assert script("attention").rstrip().endswith("exit 1")
+
+
+@pytest.mark.parametrize(
+    ("context", "alarms"),
+    [
+        ({"needs.finish.outputs.result": "held", "needs.finish.outputs.draft-hold": "true"}, False),
+        ({"needs.finish.outputs.result": "held", "needs.finish.outputs.draft-hold": "false"}, True),
+        ({"needs.finish.outputs.result": "held"}, True),
+        ({"needs.finish.outputs.result": "merged"}, False),
+        ({"needs.finish.result": "skipped", "needs.promote.outputs.attention": "true"}, True),
+        ({"needs.finish.result": "skipped", "needs.promote.outputs.attention": "false"}, False),
+        ({"needs.finish.outputs.draft-hold": "true", "job-failed": "true"}, True),
+    ],
+)
+def test_only_a_draft_hold_ends_the_run_without_an_alarm(
+    context: dict[str, str],
+    alarms: bool,  # noqa: FBT001
+) -> None:
+    """The alarm job skips a release held only for being a draft, and no other hold or failure."""
+    condition = (
+        str(job("attention")["if"])
+        .replace("!cancelled()", "always()")
+        .replace("contains(needs.*.result, 'failure')", "job-failed")
+    )
+    outputs = job("finish")["outputs"]
+    assert isinstance(outputs, dict)
+
+    assert bool(evaluate(condition, context)) is alarms
+    assert outputs["draft-hold"] == "${{ steps.stage.outputs.draft-hold }}"

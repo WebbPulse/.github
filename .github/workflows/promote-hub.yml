@@ -189,6 +189,7 @@ jobs:
       contents: read
     outputs:
       result: ${{ steps.stage.outputs.result }}
+      draft-hold: ${{ steps.stage.outputs.draft-hold }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -230,7 +231,7 @@ jobs:
     needs: [validate, promote, release, settle, finish]
     if: >-
       ${{ !cancelled() && (contains(needs.*.result, 'failure')
-      || needs.finish.outputs.result == 'held'
+      || (needs.finish.outputs.result == 'held' && needs.finish.outputs.draft-hold != 'true')
       || (needs.finish.result == 'skipped' && needs.promote.outputs.attention == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
