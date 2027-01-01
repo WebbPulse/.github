@@ -47,6 +47,20 @@ def test_small(value: int) -> None:
     """Fails for every integer above 10."""
     assert value <= 10
 '''
+RECORDING = '''
+from pathlib import Path
+
+import pytest
+from hypothesis import given, strategies as st
+
+
+@pytest.mark.property
+@given(st.integers())
+def test_recorded(value: int) -> None:
+    """Record every example drawn."""
+    with Path("drawn.txt").open("a", encoding="utf-8") as handle:
+        handle.write(f"{value}\\n")
+'''
 UNMARKED = '''
 def test_plain_example() -> None:
     """An example test only."""
@@ -267,6 +281,22 @@ def test_failing_property_prints_the_shrunk_counterexample_and_the_seed(
     assert "value=11,\n" in result.stdout
     assert "@reproduce_failure" in result.stdout
     assert "seed 1234" in result.stdout
+
+
+def test_the_seed_decides_the_examples_under_ci(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a CI runner one seed replays the same examples and another draws different ones."""
+    monkeypatch.setenv("CI", "true")
+    drawn: list[str] = []
+    for run, seed in enumerate(("1234", "1234", "5678")):
+        root = tmp_path / str(run)
+        result = run_property_step(root, RECORDING, seed)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "has no effect" not in result.stdout + result.stderr
+        drawn.append((root / "project" / "drawn.txt").read_text(encoding="utf-8"))
+    assert drawn[0] == drawn[1]
+    assert drawn[0] != drawn[2]
 
 
 def test_property_step_fails_when_nothing_is_marked(tmp_path: Path) -> None:

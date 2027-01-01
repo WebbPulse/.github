@@ -2,12 +2,14 @@
 
 Loaded with `-p webbpulse_hypothesis`, it registers the `property` marker and a
 `webbpulse` Hypothesis profile that the job selects with `--hypothesis-profile`. The
-profile takes its example count from WEBBPULSE_PROPERTY_EXAMPLES, turns the deadline
-off so a slow runner cannot fail a correct property, and prints the reproduction blob
-with every falsifying example. It keeps no example database: the job always passes
-`--hypothesis-seed`, under which Hypothesis neither reads nor writes one. The report header names the profile, the
-example count and WEBBPULSE_PROPERTY_SEED, the seed the job passes to
-`--hypothesis-seed`, so every log records how to replay the run.
+profile takes its example count from WEBBPULSE_PROPERTY_EXAMPLES, turns the deadline off
+so a slow runner cannot fail a correct property, and prints the reproduction blob with
+every falsifying example. It turns `derandomize` off, because the profile Hypothesis
+loads under CI turns it on and the seed would then have no effect. It keeps no example
+database: the job always passes `--hypothesis-seed`, under which Hypothesis neither
+reads nor writes one. The report header names the profile, the example count and
+WEBBPULSE_PROPERTY_SEED, the seed the job passes to `--hypothesis-seed`, so every log
+records how to replay the run.
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ settings.register_profile(
     PROFILE,
     max_examples=examples_from_environment(),
     deadline=None,
+    derandomize=False,
     print_blob=True,
     database=None,
 )
