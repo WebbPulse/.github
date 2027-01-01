@@ -420,3 +420,12 @@ def test_the_readme_documents_the_check_and_its_caller() -> None:
     section = text.split("## `main-review.yml`", 1)[1].split("\n## ", 1)[0]
     assert "pull_request_target" in section
     assert "enforce: true" in section
+
+
+def test_the_readme_names_the_policy_the_trigger_needs() -> None:
+    """The README says a public caller needs an Actions policy scoped to the caller's path."""
+    text = README.read_text(encoding="utf-8")
+    section = text.split("## `main-review.yml`", 1)[1].split("\n## ", 1)[0]
+    assert "startup_failure" in section
+    assert "Actions policy" in section
+    assert "`.github/workflows/main-review.yml`" in section
