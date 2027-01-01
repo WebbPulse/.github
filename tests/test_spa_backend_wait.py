@@ -612,6 +612,25 @@ def test_an_answer_without_this_deploys_own_run_is_read_again() -> None:
     assert branch.compared == []
 
 
+def test_a_grace_that_ends_during_a_read_does_not_fail_the_deploy() -> None:
+    """One poll uses one time, so a slow read cannot end the grace without reading the history."""
+    clock = FakeClock(subject.parse_timestamp("2027-01-15T08:00:59Z") + 0.6)
+    branch = FakeBranch([earlier(1)])
+
+    def slow_read() -> subject.Payload:
+        """Answer with this deploy's own run after 0.8 seconds.
+
+        Returns:
+            The payload.
+        """
+        clock.now += 0.8
+        return {"total_count": 1, "workflow_runs": [own_run()]}
+
+    reader = subject.RunReader(commit=slow_read, branch=branch.runs, relate=branch.relate, history=branch.history)
+    assert subject.wait(reader, settings(), "main", OWN_RUN, clock=clock.time, sleep=clock.sleep, log=lambda _: None) == 0
+    assert clock.sleeps == [120]
+
+
 def test_no_backend_run_inside_the_grace_is_read_again() -> None:
     """Runs for one push appear seconds apart, so a missing run is read again before it counts as absent."""
     start = subject.parse_timestamp("2027-01-15T08:00:10Z")

@@ -721,7 +721,8 @@ def wait(
     last: tuple[str, ...] = ()
     while True:
         try:
-            assessment = assess(reader.observe(settings, branch, own_run_id, clock()), settings, branch, own_run_id, clock())
+            now = clock()
+            assessment = assess(reader.observe(settings, branch, own_run_id, now), settings, branch, own_run_id, now)
         except FetchError as error:
             log(f"::error::{error} The SPA is not deployed.")
             return 1
