@@ -82,12 +82,12 @@ out at `tooling-ref`. Since 3.126.0 (PLAT-722).
 | --- | --- | --- |
 | `Discover domains` | always | Walks the test tree in a bare interpreter, no install. |
 | `Lint` | `ruff-target` or `lint-commands` non empty | `ruff check`, `ruff format --check`, then each extra command. |
-| `Type check` | `typecheck-command` non empty | |
-| `Security` | `security-commands` non empty | |
+| `Type check` | `typecheck-command` non empty | With `combine-static-checks`, a step of `Lint` instead. |
+| `Security` | `security-commands` non empty | With `combine-static-checks`, a step of `Lint` instead. |
 | `Tests (<domain>)` | one per discovered domain, after `domains-filter` | `fail-fast: false`, so a two-domain break needs one run, not two. |
 | `Tests (shared)` | `run-shared` is true | Everything outside the domain directories. Whole suite when there are none. |
 | `Tests (<group> <k>/<n>)` | a group listed in `pytest-shards`, or sized by `pytest-shard-target-seconds` | Replaces that group's single job with `n` duration-balanced shards. Since 3.118.0; sized from recorded durations since 3.151.0. |
-| `Test durations` | `pytest-shards` or `pytest-shard-target-seconds` is set | Merges each shard's recorded per-file durations over the ones the run planned from, saves them to the Actions cache on push, schedule and workflow_dispatch runs, and uploads them as the `pytest-durations-<scope>` artifact, with the slowest files in the job summary. Not a need of `all-checks-passed`. Since 3.118.0. |
+| `Test durations` | `pytest-shards` or `pytest-shard-target-seconds` is set, and the event is not `pull_request` | Merges each shard's recorded per-file durations over the ones the run planned from, saves them to the Actions cache on push, schedule and workflow_dispatch runs, and uploads them as the `pytest-durations-<scope>` artifact, with the slowest files in the job summary. Not a need of `all-checks-passed`. Since 3.118.0; not started on pull requests, which never save durations, since 3.197.0. |
 | `Coverage gate` | `coverage_min_lines` or `coverage_min_branches` non empty, and no shard failed | Combines every shard's coverage.py data, writes a job summary table of the line and branch totals, and fails below a threshold. Gated only when the whole suite ran: with `domains-filter` set or `run-shared` false it reports without failing. |
 | `Property tests` | `property_tests` is true | Runs the tests marked `property` with the `tools/property-tests` pytest plugin and `--hypothesis-seed` set to the seed in the log and job summary. Since 3.61.0. |
 | `all-checks-passed` | always | The context to require. Runs [`actions/all-needs-passed`](#actionsall-needs-passed) on every job above: a failed or cancelled job fails it, and a skipped one passes unless `required-when-changed` says its area changed. Since 3.68.0 (PLAT-392). See [Merging: auto-merge on green](#merging-auto-merge-on-green). |
@@ -297,6 +297,15 @@ its `pytest-shards` count, or one job, which is the behaviour without a target. 
 warns about any file slower than the target on its own, and writes the plan to its job
 summary.
 
+**Pooling small domains.** A target alone still starts one job per domain, and a domain with
+20 seconds of tests spends most of its job on setup. Add `pytest-pool-domains: true` and the
+selected domains are sized together and run as `Tests (domains <k>/<n>)`, with files of
+several domains in one job. Every test still runs exactly once. Files of different domains
+then share a pytest process, so a suite whose domains only pass in isolation has to be fixed
+first. The pool is capped by `pytest-max-total-shards` and its file count, not by
+`pytest-max-shards`. `shared` stays its own group. With one selected domain, or with no
+recorded durations to size by, the jobs are the same as without pooling.
+
 **Where the durations come from.** Each shard records per-file seconds from its JUnit
 report, and the `Test durations` job merges them over the ones the run planned from and drops
 files that no longer exist. Push, schedule and workflow_dispatch runs save the result to the
@@ -328,6 +337,9 @@ default branch.
 | `pytest-shard-target-seconds` | string | `""` | Seconds of test time per worker one shard should take, such as `180`. Sizes every group with recorded durations. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps the `pytest-shards` counts. Since 3.151.0 (PLAT-875). |
 | `pytest-max-shards` | string | `8` | Most shards the target gives one group, 1 to 32. Since 3.151.0 (PLAT-875). |
 | `pytest-max-total-shards` | string | `24` | Most shards the target gives all running groups together; `0` is no limit. Since 3.151.0 (PLAT-875). |
+| `pytest-pool-domains` | boolean | `false` | True sizes the selected domains together, so short domains share a job. Needs `pytest-shard-target-seconds`. See [Sharding a slow group](#sharding-a-slow-group). Since 3.197.0 (PLAT-1130). |
+| `combine-static-checks` | boolean | `false` | True runs `typecheck-command` and `security-commands` as steps of the `Lint` job. Each step runs even when an earlier one fails, and any failure fails the job. `required-when-changed` must then name `lint`, not `typecheck` or `security`. Since 3.197.0 (PLAT-1130). |
+| `run-tests` | boolean | `true` | False runs only the static checks, such as on a draft pull request. This workflow's own `all-checks-passed` then fails, so it never reports a pass; a caller with `summary-job: false` must make its own gate fail. Since 3.197.0 (PLAT-1130). |
 | `coverage-source` | string | `app` | Package measured by coverage. |
 | `coverage_min_lines` | string | `""` | Minimum combined line coverage, 0 to 100. At or above passes, below fails. Empty turns the gate off. Since 3.60.0. |
 | `coverage_min_branches` | string | `""` | Minimum combined branch coverage, 0 to 100. Setting it adds `--cov-branch` to every shard. Empty turns the gate off. Since 3.60.0. |
@@ -4927,6 +4939,12 @@ runs the same step scripts, and expects one `gcp-org-iam-authoritative` annotati
 | --- | --- | --- |
 | `allowlist` | `.github/standards.toml` | Path of the TOML standards file. A missing file means no exceptions and no Python presets. Since 3.69.0 (PLAT-416), an absolute path inside the repository, such as `--allowlist` in a local run, is reported by its repository path, so findings on the standards file and the `[[allow]]` entries that match them are the same as for the relative path. |
 | `tooling-ref` | `""` | Ref of `WebbPulse/.github` whose `actions/standards` runs. Empty uses the commit this workflow was called at (`job.workflow_sha`), so the checker always matches the ref the caller pins in `uses:`; see [Check tooling follows the pinned commit](#check-tooling-follows-the-pinned-commit). Set it only to override that commit. Ignored on `WebbPulse/.github`, which uses the commit under test. |
+| `workflow-lint` | `false` | True also runs [`actions/workflow-lint`](../../actions/workflow-lint/action.yml) as a step of this job, in place of a separate [`workflow-lint.yml`](#workflow-lintyml) job. Since 3.197.0 (PLAT-1130). |
+| `trusted-owners` / `zizmor-audits` / `zizmor-enforce` | `WebbPulse` / `""` / `false` | Passed to `actions/workflow-lint`, with the same meaning as in `workflow-lint.yml`. Since 3.197.0 (PLAT-1130). |
+| `dependency-pins` | `false` | True also runs [`actions/dependency-pins`](../../actions/dependency-pins/action.yml) as a step of this job, in place of a separate [`dependency-pins.yml`](#dependency-pinsyml) job. Since 3.197.0 (PLAT-1130). |
+| `dependency-pins-allowlist` | `.github/dependency-pins.toml` | Passed to `actions/dependency-pins` as its `allowlist`. Since 3.197.0 (PLAT-1130). |
+
+Each of these checks runs even when an earlier one fails, and any failure fails the job.
 
 ### The caller
 

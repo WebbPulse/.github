@@ -325,9 +325,13 @@ def test_discover_restores_and_shares_the_durations_it_plans_from() -> None:
     assert restore["with"]["path"] == save["with"]["path"]
     share = step(discover, "Share the planned durations with the shards")
     assert share["with"]["name"] == "pytest-shard-durations-${{ steps.scope.outputs.scope }}"
-    for job_id in ("domain-tests", "shared-tests"):
+    needed = {
+        "domain-tests": "matrix.shards > 1 || contains(matrix.domain, ',')",
+        "shared-tests": "matrix.shards > 1",
+    }
+    for job_id, condition in needed.items():
         download = step(jobs[job_id], "Download the planned durations")
-        assert download["if"] == "matrix.shards > 1"
+        assert download["if"] == condition
         name = "pytest-shard-durations-${{ needs.discover.outputs.scope }}"
         assert download["with"] == {"name": name, "path": PLANNED}
         runs = [str(item.get("run", "")) for item in jobs[job_id]["steps"]]

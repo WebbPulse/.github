@@ -2190,7 +2190,16 @@ def test_standards_keeps_its_inputs_and_least_privilege() -> None:
     assert isinstance(call, dict)
     inputs = call["inputs"]
     assert isinstance(inputs, dict)
-    assert set(inputs) == {"allowlist", "tooling-ref"}
+    assert set(inputs) == {
+        "allowlist",
+        "tooling-ref",
+        "workflow-lint",
+        "trusted-owners",
+        "zizmor-audits",
+        "zizmor-enforce",
+        "dependency-pins",
+        "dependency-pins-allowlist",
+    }
     assert workflow["permissions"] == {"contents": "read"}
     job = workflow_jobs("standards.yml")["standards"]
     assert "permissions" not in job
@@ -2203,10 +2212,13 @@ def test_standards_runs_the_org_semgrep_rules_report_only_after_the_check() -> N
     names = [str(step.get("name")) for step in steps]
     check = names.index("Check the code standards")
     semgrep_names = [ORG_SEMGREP_SETUP, ORG_SEMGREP_INSTALL, ORG_SEMGREP_SCAN, ORG_SEMGREP_REPORT]
-    assert names[check + 1 :] == [ORG_SEMGREP_DETECT, *semgrep_names]
+    blocking = ["Lint workflows", "Check dependency pins"]
+    assert names[check + 1 :] == [*blocking, ORG_SEMGREP_DETECT, *semgrep_names]
     for step in steps[check + 1 :]:
         assert str(step["if"]).startswith("${{ !cancelled()")
-    for step in steps[check + 2 :]:
+    for name in blocking:
+        assert "continue-on-error" not in standards_steps()[name]
+    for step in steps[names.index(ORG_SEMGREP_DETECT) + 1 :]:
         assert step["continue-on-error"] is True, step["name"]
         assert isinstance(step["timeout-minutes"], int), step["name"]
     by_name = standards_steps()

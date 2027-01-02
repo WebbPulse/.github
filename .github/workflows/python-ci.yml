@@ -83,8 +83,8 @@ on:
           its recorded seconds divided by the xdist workers under this target, capped by
           pytest-max-shards, pytest-max-total-shards and the group's file count. A group with
           no recorded durations falls back to its pytest-shards count, or one job. Durations
-          are recorded by every run and saved to the Actions cache only by push, schedule and
-          workflow_dispatch runs, so pull requests plan from their base or default branch's
+          are recorded by every run, and merged and saved to the Actions cache only outside
+          pull requests, by push, schedule and workflow_dispatch runs, so pull requests plan from their base or default branch's
           timings and never from their own. Empty, the default, keeps the pytest-shards counts.
         type: string
         required: false
@@ -103,6 +103,37 @@ on:
         type: string
         required: false
         default: "24"
+      pytest-pool-domains:
+        description: >-
+          Whether pytest-shard-target-seconds sizes the selected domains together instead of
+          one by one. True runs them as `Tests (domains <k>/<n>)` jobs that mix files from
+          several domains, so a short domain shares a runner instead of starting its own.
+          Files of several domains then run in one pytest process. The pool is capped by
+          pytest-max-total-shards and not by pytest-max-shards. It has no effect with fewer
+          than two selected domains, or while none of their files has a recorded duration.
+          False, the default, keeps a job per domain.
+        type: boolean
+        required: false
+        default: false
+      combine-static-checks:
+        description: >-
+          Whether typecheck-command and security-commands run as steps of the Lint job
+          instead of in jobs of their own, which saves two runner starts and installs. Every
+          step still runs when an earlier one fails, and any failure fails the job. The Type
+          check and Security jobs are then skipped, so a caller cannot also name them in
+          required-when-changed; name lint. False, the default, keeps three jobs.
+        type: boolean
+        required: false
+        default: false
+      run-tests:
+        description: >-
+          Whether the pytest jobs run. False runs only the static checks, for a draft pull
+          request, and this workflow's own all-checks-passed job then fails, so a run without
+          tests never reports a pass. A caller with its own gate must refuse such a run
+          itself.
+        type: boolean
+        required: false
+        default: true
       coverage-source:
         description: "Package or directory measured by coverage."
         type: string
@@ -274,6 +305,7 @@ permissions:
 jobs:
   discover:
     name: Discover domains
+    if: inputs.run-tests
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 10
     outputs:
@@ -295,8 +327,18 @@ jobs:
           PYTEST_SHARDS: ${{ inputs.pytest-shards }}
           SHARD_TARGET: ${{ inputs.pytest-shard-target-seconds }}
           RUN_SHARED: ${{ inputs.run-shared }}
+          COMBINE_STATIC_CHECKS: ${{ inputs.combine-static-checks }}
+          POOL_DOMAINS: ${{ inputs.pytest-pool-domains }}
         run: |
           set -euo pipefail
+          if [ "${POOL_DOMAINS:-false}" = "true" ] && [ -z "${SHARD_TARGET//[[:space:]]/}" ]; then
+            echo "::error::pytest-pool-domains sizes the pooled domains by time, so it needs pytest-shard-target-seconds."
+            exit 1
+          fi
+          if [ "${COMBINE_STATIC_CHECKS:-false}" = "true" ] && grep -Eq '^[[:space:]]*(typecheck|security)[[:space:]]*:' <<< "$REQUIRED_WHEN_CHANGED"; then
+            echo "::error::combine-static-checks runs the type check and security scans in the lint job, so name lint in required-when-changed instead of typecheck or security."
+            exit 1
+          fi
           case "$TEST_GROUPS" in
             domains) ;;
             single)
@@ -578,6 +620,7 @@ jobs:
           MAX_TOTAL_SHARDS: ${{ inputs.pytest-max-total-shards }}
           RUN_SHARED: ${{ inputs.run-shared && (inputs.affected-domains && steps.affected.outputs.shared || 'true') || 'false' }}
           SOURCE: ${{ steps.resolve.outputs.label }}
+          POOL_DOMAINS: ${{ inputs.pytest-pool-domains }}
         run: |
           set -euo pipefail
           case "${PYTEST_WORKERS:-}" in
@@ -593,15 +636,18 @@ jobs:
           if [ "$RUN_SHARED" != "true" ]; then
             flags+=(--skip-shared)
           fi
+          if [ "${POOL_DOMAINS:-false}" = "true" ]; then
+            flags+=(--pool-domains)
+          fi
           python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$RUNNER_TEMP/pytest-shard-durations/durations.json" plan \
             --shards "$PYTEST_SHARDS" --domains "$DOMAINS" "${flags[@]}" \
             --summary "$GITHUB_STEP_SUMMARY" --source "$SOURCE" | tee -a "$GITHUB_OUTPUT"
 
   lint:
     name: Lint
-    if: inputs.ruff-target != '' || inputs.lint-commands != ''
+    if: inputs.ruff-target != '' || inputs.lint-commands != '' || (inputs.combine-static-checks && (inputs.typecheck-command != '' || inputs.security-commands != ''))
     runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 15
+    timeout-minutes: ${{ inputs.combine-static-checks && 30 || 15 }}
     permissions:
       contents: read
       id-token: write
@@ -653,6 +699,7 @@ jobs:
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
       - name: Move the CI tooling out of the workspace
+        id: ready
         working-directory: ${{ github.workspace }}
         run: mv .python-ci-tooling "$RUNNER_TEMP/python-ci-tooling-action"
 
@@ -686,6 +733,25 @@ jobs:
             echo "::endgroup::"
           done <<< "$LINT_COMMANDS"
 
+      - name: Type check
+        if: ${{ !cancelled() && inputs.combine-static-checks && steps.ready.outcome == 'success' && inputs.typecheck-command != '' }}
+        env:
+          TYPECHECK_COMMAND: ${{ inputs.typecheck-command }}
+        run: eval "$TYPECHECK_COMMAND"
+
+      - name: Security scans
+        if: ${{ !cancelled() && inputs.combine-static-checks && steps.ready.outcome == 'success' && inputs.security-commands != '' }}
+        env:
+          SECURITY_COMMANDS: ${{ inputs.security-commands }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r command; do
+            [ -n "${command// /}" ] || continue
+            echo "::group::$command"
+            eval "$command"
+            echo "::endgroup::"
+          done <<< "$SECURITY_COMMANDS"
+
       - name: Put the CI tooling back for the post steps
         if: always()
         working-directory: ${{ github.workspace }}
@@ -698,7 +764,7 @@ jobs:
 
   typecheck:
     name: Type check
-    if: inputs.typecheck-command != ''
+    if: inputs.typecheck-command != '' && !inputs.combine-static-checks
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 20
     permissions:
@@ -773,7 +839,7 @@ jobs:
 
   security:
     name: Security
-    if: inputs.security-commands != ''
+    if: inputs.security-commands != '' && !inputs.combine-static-checks
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 15
     permissions:
@@ -927,7 +993,7 @@ jobs:
 
 
       - name: Download the planned durations
-        if: matrix.shards > 1
+        if: matrix.shards > 1 || contains(matrix.domain, ',')
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pytest-shard-durations-${{ needs.discover.outputs.scope }}
@@ -981,7 +1047,7 @@ jobs:
           print(shlex.quote(f"{domains_root}/{os.environ['DOMAIN']}"))
           PY
           )
-          if [ "$SHARDS" -gt 1 ]; then
+          if [ "$SHARDS" -gt 1 ] || [[ "$DOMAIN" == *,* ]]; then
             PATHS=$(python3 "$RUNNER_TEMP/pytest-shards/pytest_shards.py" --durations "$RUNNER_TEMP/pytest-shard-durations/durations.json" select \
               --group "$DOMAIN" --shard "$SHARD" --shards "$SHARDS")
             echo "Shard $SHARD of $SHARDS."
@@ -1352,7 +1418,7 @@ jobs:
   test-durations:
     name: Test durations
     needs: [discover, domain-tests, shared-tests]
-    if: always() && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '') && !cancelled()
+    if: ${{ !cancelled() && inputs.run-tests && github.event_name != 'pull_request' && (inputs.pytest-shards != '' || inputs.pytest-shard-target-seconds != '') }}
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 10
     permissions:
@@ -1481,6 +1547,7 @@ jobs:
     needs: [domain-tests, shared-tests]
     if: >-
       always()
+      && inputs.run-tests
       && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '')
       && !contains(needs.*.result, 'failure')
       && !contains(needs.*.result, 'cancelled')
@@ -1585,7 +1652,7 @@ jobs:
 
   property-tests:
     name: Property tests
-    if: inputs.property_tests
+    if: inputs.property_tests && inputs.run-tests
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 60
     permissions:
@@ -1727,6 +1794,12 @@ jobs:
     needs: [discover, lint, typecheck, security, domain-tests, shared-tests, coverage-gate, property-tests]
     if: always() && inputs.summary-job
     steps:
+      - name: Refuse a run without tests
+        if: ${{ !inputs.run-tests }}
+        run: |
+          echo "::error::run-tests is false, so the tests did not run and this is not a passing result. Run this workflow again with run-tests true."
+          exit 1
+
       - name: Add the caller's changed areas to the needs document
         id: needs
         shell: bash
