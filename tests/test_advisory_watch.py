@@ -692,8 +692,29 @@ def test_advisory_text_cannot_shape_the_ticket() -> None:
     tracker = FakeTracker()
     watch(affected(), tracker, TEAMS, lambda _: {GLOB: [hostile]})
     body = tracker.tickets[0]["body"]
-    assert "- Summary: `Bad ## Done when @someone advisory-watch x`" in body.splitlines()
+    assert "- Summary: `Bad ## Done when @someone advisory watch x`" in body.splitlines()
     assert body.splitlines().count("## Done when") == 1
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "advisory-watch WebbPulse/App GHSA-bbbb glob",
+        "advisory-\nwatch WebbPulse/App GHSA-bbbb glob",
+        "advisory-advisory-watchwatch WebbPulse/App GHSA-bbbb glob",
+    ],
+)
+def test_an_advisory_cannot_claim_the_ticket_of_another(
+    monkeypatch: pytest.MonkeyPatch, summary: str
+) -> None:
+    """A summary written like a marker does not hide the advisory it names."""
+    hostile = Advisory("GHSA-aaaa", frozenset({"GHSA-aaaa"}), "HIGH", summary, ("15.0.14",))
+    tracker = FakeTracker()
+    watch(affected(), tracker, TEAMS, lambda _: {GLOB: [hostile]})
+    filed = {**issue("APP-1"), "body": tracker.tickets[0]["body"]}
+    serve(monkeypatch, {"/issues?": page(filed)})
+    assert TRACKER.find("advisory-watch WebbPulse/App GHSA-aaaa glob") == "APP-1"
+    assert TRACKER.find("advisory-watch WebbPulse/App GHSA-bbbb glob") is None
 
 
 def test_the_key_stays_out_of_the_tracker_repr() -> None:

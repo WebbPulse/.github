@@ -41,6 +41,7 @@ MAX_PAGES = 20
 MAX_NEW_TICKETS = 25
 TITLE_LIMIT = 200
 HTTP_NOT_FOUND = 404
+MARKER_PREFIX = "advisory-watch"
 NOT_COVERED = "Not covered: private repositories, `go.sum` and `requirements*.txt` files."
 TEAMS_FILE = Path(__file__).with_name("teams.json")
 
@@ -236,7 +237,7 @@ class Finding:
     @property
     def marker(self) -> str:
         """The text that identifies this finding's ticket."""
-        return f"advisory-watch {self.repository} {self.advisory_id} {self.package}"
+        return f"{MARKER_PREFIX} {self.repository} {self.advisory_id} {self.package}"
 
 
 class RefuseRedirects(urllib.request.HTTPRedirectHandler):
@@ -518,7 +519,8 @@ def quote(text: str) -> str:
     Returns:
         The Markdown.
     """
-    return f"`{' '.join(text.replace('`', ' ').split())}`"
+    line = " ".join(text.replace("`", " ").split())
+    return f"`{line.replace(MARKER_PREFIX, 'advisory watch')}`"
 
 
 def build_ticket(finding: Finding, team_id: str) -> TicketPayload:
