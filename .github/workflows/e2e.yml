@@ -573,6 +573,7 @@ jobs:
           STAGING_TURNS: ${{ inputs.staging-turns }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          INPUT_CHECK_NAME: ${{ inputs.check-name }}
           THIS_RUN_ID: ${{ github.event.workflow_run.id }}
           THIS_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
@@ -632,9 +633,11 @@ jobs:
                 printf '### Dispatched e2e run\n\n%s\n' "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
               fi
             fi
-            echo "No sibling gating applies for a ${EVENT_NAME} event; this run owns the suite."
-            emit true "$SHA" "$ENVIRONMENT"
-            exit 0
+            if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ -z "$DEPLOY_WORKFLOWS" ]; then
+              echo "No sibling gating applies for a ${EVENT_NAME} event; this run owns the suite."
+              emit true "$SHA" "$ENVIRONMENT"
+              exit 0
+            fi
           fi
 
           mapfile -t NAMES < <(echo "$DEPLOY_WORKFLOWS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$')
@@ -676,6 +679,36 @@ jobs:
             jq -r --argjson green "$GREEN" \
               'group_by(.name) | map(sort_by(.created_at, .id) | last) | map(select(.conclusion as $conclusion | $green | index($conclusion) | not)) | first
                | if . == null then empty else "\(.name) run \(.id) attempt \(.run_attempt) on \(.head_sha[0:7]) concluded \(.conclusion)" end'
+          }
+
+          unsettled_runs() {
+            local LISTED HELD
+            LISTED=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&per_page=100") || return 1
+            if [ "$STAGING_TURNS" != "true" ]; then
+              printf '%s\n' "$LISTED"
+              return
+            fi
+            HELD=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&status=waiting&per_page=100") || return 1
+            printf '%s\n' "$LISTED" "$HELD" | jq -cs '{workflow_runs: (map(.workflow_runs[]) | unique_by(.id))}'
+          }
+
+          commit_history() {
+            gh api "repos/${REPOSITORY}/commits?sha=${SHA}&per_page=100" | jq -ce 'map(.sha)'
+          }
+
+          finished_within() {
+            jq -c --argjson history "$1" '[.[] | select(.status == "completed" and (.head_sha as $head | $history | index($head)))]'
+          }
+
+          unfinished_deploys() {
+            unsettled_runs "$FALLBACK_BRANCH" \
+              | jq -r --argjson names "$NAMES_JSON" --argjson history "${1:-null}" --arg sha "$SHA" \
+                '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and ($history == null or (.head_sha as $head | $history | index($head))) and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'
+          }
+
+          judged_since() {
+            gh api "repos/${REPOSITORY}/commits/${SHA}/check-runs?check_name=$(jq -rn --arg name "${INPUT_CHECK_NAME:-e2e (${ENVIRONMENT})}" '$name | @uri')&filter=all&per_page=100" \
+              | jq -er --arg since "$1" '[.check_runs[] | select(.app.slug == "github-actions" and .started_at >= $since)] | length > 0'
           }
 
           if [ "$EVENT_NAME" = "push" ]; then
@@ -845,27 +878,14 @@ jobs:
               exit 0
             fi
 
-            unsettled_runs() {
-              local LISTED HELD
-              LISTED=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&per_page=100") || return 1
-              if [ "$STAGING_TURNS" != "true" ]; then
-                printf '%s\n' "$LISTED"
-                return
-              fi
-              HELD=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&status=waiting&per_page=100") || return 1
-              printf '%s\n' "$LISTED" "$HELD" | jq -cs '{workflow_runs: (map(.workflow_runs[]) | unique_by(.id))}'
-            }
-
             ACTIVE=""
             HISTORY=""
             REFUSED="the runs list, which the GitHub API refused"
             for ATTEMPT in $(seq 1 "$SETTLE_ATTEMPTS"); do
               if [ "$STAGING_TURNS" = "true" ] && [ -z "$HISTORY" ]; then
-                HISTORY=$(gh api "repos/${REPOSITORY}/commits?sha=${SHA}&per_page=100" | jq -ce 'map(.sha)') || HISTORY=""
+                HISTORY=$(commit_history) || HISTORY=""
               fi
-              if ! ACTIVE=$(unsettled_runs "$FALLBACK_BRANCH" \
-                | jq -r --argjson names "$NAMES_JSON" --argjson history "${HISTORY:-null}" --arg sha "$SHA" \
-                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and ($history == null or (.head_sha as $head | $history | index($head))) and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
+              if ! ACTIVE=$(unfinished_deploys "$HISTORY"); then
                 ACTIVE="$REFUSED"
               fi
               if [ -z "$ACTIVE" ]; then
@@ -904,11 +924,13 @@ jobs:
             exit 0
           fi
 
-          SHA="${INPUT_SHA:-$HEAD_SHA}"
-          ENVIRONMENT=$(derive_environment "$HEAD_BRANCH")
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            SHA="${INPUT_SHA:-$HEAD_SHA}"
+            ENVIRONMENT=$(derive_environment "$HEAD_BRANCH")
+          fi
           echo "Verifying ${ENVIRONMENT} at ${SHA}."
 
-          if newest_mode "$ENVIRONMENT"; then
+          if [ "$EVENT_NAME" = "workflow_run" ] && newest_mode "$ENVIRONMENT"; then
             TARGET="$SHA"
             if ! NEWER=$(newer_head "$HEAD_BRANCH" "$SHA"); then
               echo "::warning::GitHub did not resolve the head of ${HEAD_BRANCH}, so this run treats ${SHA} as the newest commit."
@@ -944,6 +966,7 @@ jobs:
             echo "::warning::GitHub did not list the deploy runs on ${HEAD_BRANCH}, so this run waits on the deploys of ${SHA} as it would without newest-commit-only."
           fi
 
+          WAITED=false
           for ATTEMPT in $(seq 1 "$DEPLOY_ATTEMPTS"); do
             PENDING_NAME=""
             SEEN=""
@@ -993,13 +1016,52 @@ jobs:
             fi
 
             if [ -n "$PENDING_NAME" ]; then
+              WAITED=true
               echo "Waiting for ${PENDING_NAME} on ${SHA} (attempt ${ATTEMPT}/${DEPLOY_ATTEMPTS})."
               sleep "$DEPLOY_POLL_SECONDS"
               continue
             fi
 
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              if ! HISTORY=$(commit_history); then
+                echo "::error::GitHub refused the history of ${SHA}, so the deploys of older commits could not be checked. The suite did not run and no check run was published. Dispatch it again."
+                exit 1
+              fi
+              if [ "$STAGING_TURNS" = "true" ]; then
+                if ! ACTIVE=$(unfinished_deploys "$HISTORY"); then
+                  echo "::error::GitHub refused the runs list, so an older deploy may still be unfinished. The suite did not run and no check run was published. Dispatch it again."
+                  exit 1
+                fi
+                if [ -n "$ACTIVE" ]; then
+                  echo "::error::${ACTIVE} has not finished, so ${ENVIRONMENT} does not hold all of ${SHA} yet. The suite did not run and no check run was published. Dispatch it again once that deploy has finished."
+                  exit 1
+                fi
+              fi
+              if ! DEPLOYS=$(branch_deploys "$FALLBACK_BRANCH"); then
+                echo "::error::GitHub refused the runs list, so an older deploy may have failed. The suite did not run and no check run was published. Dispatch it again."
+                exit 1
+              fi
+              STALE=$(finished_within "$HISTORY" <<<"$DEPLOYS" | stale_deploy)
+              if [ -n "$STALE" ]; then
+                echo "::error::${STALE}, the latest finished run of that deploy up to ${SHA}, so ${ENVIRONMENT} does not hold all of ${SHA} and the suite does not run. This run publishes the failed check on ${SHA}."
+                emit false "$SHA" "$ENVIRONMENT" "$STALE"
+                exit 0
+              fi
+            fi
+
             if [ -z "$SEEN" ]; then
               echo "No listed deploy workflow has a run on ${SHA}; this run owns the suite."
+              emit true "$SHA" "$ENVIRONMENT"
+              exit 0
+            fi
+
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$WAITED" = "true" ] && [ "$(judged_since "$OWNER_FINISHED")" = "true" ]; then
+              echo "::notice::Another run opened ${INPUT_CHECK_NAME:-e2e (${ENVIRONMENT})} on ${SHA} after ${OWNER} run ${OWNER_ID} finished, so it owns the suite and this dispatched run yields."
+              emit false "$SHA" "$ENVIRONMENT"
+              exit 0
+            fi
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "Every deploy on ${SHA} finished green, so this dispatched run owns the suite."
               emit true "$SHA" "$ENVIRONMENT"
               exit 0
             fi
@@ -1014,6 +1076,11 @@ jobs:
             fi
             exit 0
           done
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "::error::${PENDING_NAME} on ${SHA} did not finish within $(( DEPLOY_ATTEMPTS * DEPLOY_POLL_SECONDS / 60 )) minutes, so ${ENVIRONMENT} may not hold this commit. The suite did not run and no check run was published. Dispatch it again once that deploy has finished."
+            exit 1
+          fi
 
           echo "::warning::The deploy workflows on ${SHA} did not all finish within $(( DEPLOY_ATTEMPTS * DEPLOY_POLL_SECONDS / 60 )) minutes. The e2e run that ${PENDING_NAME}'s completion triggers decides the check instead."
           emit false "$SHA" "$ENVIRONMENT"
