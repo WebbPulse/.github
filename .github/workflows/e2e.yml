@@ -835,10 +835,14 @@ jobs:
             fi
 
             ACTIVE=""
+            HISTORY=""
             for ATTEMPT in $(seq 1 "$SETTLE_ATTEMPTS"); do
+              if [ -z "$HISTORY" ]; then
+                HISTORY=$(gh api "repos/${REPOSITORY}/commits?sha=${SHA}&per_page=100" | jq -ce 'map(.sha)') || HISTORY=""
+              fi
               if ! ACTIVE=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${FALLBACK_BRANCH}&per_page=100" \
-                | jq -r --argjson names "$NAMES_JSON" --arg sha "$SHA" \
-                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
+                | jq -r --argjson names "$NAMES_JSON" --argjson history "${HISTORY:-null}" --arg sha "$SHA" \
+                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and ($history == null or (.head_sha as $head | $history | index($head))) and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
                 ACTIVE="the runs list, which the GitHub API refused"
               fi
               if [ -z "$ACTIVE" ]; then
@@ -1037,7 +1041,8 @@ jobs:
               "",
               `${process.env.FAILED}, so the environment does not hold this commit and the suite did not run.`,
               "",
-              "Re-run the deploy to green; the e2e run its completion triggers publishes a fresh check.",
+              "Get that deploy to green; the e2e run its completion triggers publishes a fresh check.",
+              "Re-run it, or, if it was dispatched with inputs that made it fail on purpose, such as a canary fault injection, dispatch a clean deploy instead: a re-run repeats the same inputs.",
             ].join("\n");
             await github.rest.checks.create({
               owner: context.repo.owner,
@@ -1532,12 +1537,13 @@ jobs:
           URL="${E2E_API_BASE_URL%/}${HEALTH_PATH}"
 
           backend_skipped_since() {
-            local deployed="$1" newest
+            local deployed="$1" newest history
             [ -n "$BACKEND_DEPLOY_WORKFLOW" ] || return 1
             [ "$(gh api "repos/${REPOSITORY}/compare/${deployed}...${TARGET_SHA}" --jq '.status' 2>/dev/null || true)" = "ahead" ] || return 1
+            history=$(gh api "repos/${REPOSITORY}/commits?sha=${TARGET_SHA}&per_page=100" 2>/dev/null | jq -ce 'map(.sha)') || return 1
             newest=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&per_page=100" 2>/dev/null \
-              | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" \
-                '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
+              | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" --argjson history "$history" \
+                '[.workflow_runs[] | select(.name == $name and (.head_sha as $sha | $history | index($sha)))] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
             [ "$newest" = "${deployed} completed success" ]
           }
 
@@ -2661,33 +2667,60 @@ jobs:
             | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" \
               '[.workflow_runs[]
                 | select(.head_sha != $sha
+                    and .event != "pull_request" and .event != "pull_request_target"
                     and (.name as $name | $names | index($name))
                     and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
                     and .conclusion != "skipped")]
                | sort_by(.created_at, .id)
-               | unique_by(.head_sha)
-               | sort_by(.created_at, .id)
                | .[]
-               | "\(.head_sha) \(.name) run \(.id)"'); then
+               | "\(.head_sha) \(.id) \(.conclusion // .status) \(.name) run \(.id)"'); then
             echo "::warning::GitHub did not list the deploy runs on ${BRANCH}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
             exit 0
           fi
 
+          changed_environment() {
+            local run_id="$1" outcome="$2" started
+            if [ "$outcome" = "success" ]; then
+              return 0
+            fi
+            if ! started=$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
+              | jq -er 'if .total_count > (.jobs | length) then 1 else
+                  [.jobs[]
+                    | select((.name | endswith(" / Wait for the staging suite") | not)
+                        and .conclusion != "skipped"
+                        and ((.steps // []) | length) > 0)]
+                  | length end'); then
+              return 0
+            fi
+            [ "$started" -gt 0 ]
+          }
+
           COMPARED=0
-          while read -r OTHER DEPLOY; do
+          declare -A STATUSES=()
+          while read -r OTHER RUN_ID OUTCOME DEPLOY; do
             if [ -z "$OTHER" ]; then
               continue
             fi
-            if [ "$COMPARED" -ge "$MAX_COMPARES" ]; then
-              echo "::warning::Stopped after comparing ${MAX_COMPARES} commits with ${TARGET_SHA}; the check keeps the suite's result."
-              break
-            fi
-            COMPARED=$(( COMPARED + 1 ))
-            if ! STATUS=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${OTHER}" | jq -er '.status'); then
-              echo "::warning::GitHub could not compare ${TARGET_SHA} with ${OTHER}; skipping ${DEPLOY}."
+            if [ -n "${STATUSES[$OTHER]:-}" ] && [ "${STATUSES[$OTHER]}" != "ahead" ]; then
               continue
             fi
-            if [ "$STATUS" = "ahead" ]; then
+            if [ -z "${STATUSES[$OTHER]:-}" ]; then
+              if [ "$COMPARED" -ge "$MAX_COMPARES" ]; then
+                echo "::warning::Stopped after comparing ${MAX_COMPARES} commits with ${TARGET_SHA}; the check keeps the suite's result."
+                break
+              fi
+              COMPARED=$(( COMPARED + 1 ))
+              if ! STATUS=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${OTHER}" | jq -er '.status'); then
+                echo "::warning::GitHub could not compare ${TARGET_SHA} with ${OTHER}; skipping ${DEPLOY}."
+                STATUS="unknown"
+              fi
+              STATUSES[$OTHER]="$STATUS"
+            fi
+            if [ "${STATUSES[$OTHER]}" = "ahead" ]; then
+              if ! changed_environment "$RUN_ID" "$OUTCOME"; then
+                echo "${DEPLOY} of newer commit ${OTHER} has not changed ${E2E_ENVIRONMENT}: no job past its staging turn started."
+                continue
+              fi
               echo "::notice::${DEPLOY} deployed ${OTHER}, a newer commit on ${BRANCH}, so ${E2E_ENVIRONMENT} no longer holds ${TARGET_SHA}. This run publishes a neutral check; the newer commit's run publishes the real result."
               echo "by=${OTHER}" >> "$GITHUB_OUTPUT"
               echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
@@ -2695,7 +2728,7 @@ jobs:
             fi
           done <<<"$CANDIDATES"
 
-          echo "No deploy of a newer commit on ${BRANCH} has started, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
+          echo "No deploy of a newer commit on ${BRANCH} has changed it, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
 
       - name: Publish the check run
         id: publish

@@ -1,0 +1,61 @@
+name: Staging turn check
+
+on:
+  workflow_call:
+    inputs:
+      timer:
+        description: "true binds the staging-turn Environment, whose wait timer runs before the job gets a runner."
+        type: boolean
+        required: false
+        default: true
+      last:
+        description: "true when no later check follows, so the deploy goes ahead whatever this one finds."
+        type: boolean
+        required: false
+        default: false
+    outputs:
+      held:
+        description: "true when the deploy must be judged again later."
+        value: ${{ jobs.check.outputs.held }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Wait for the staging suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    environment: ${{ inputs.timer && 'staging-turn' || '' }}
+    permissions:
+      contents: read
+    outputs:
+      held: ${{ steps.turn.outputs.held }}
+    steps:
+      - name: Skip the turn outside a push to staging
+        if: github.event_name != 'push' || github.ref_name != 'staging'
+        run: echo "Only a push deploy to staging takes a turn."
+
+      - name: Resolve the tooling ref
+        id: tooling-ref
+        env:
+          TOOLING_REF: ${{ github.repository == 'WebbPulse/.github' && github.sha || job.workflow_sha }}
+        run: echo "ref=$TOOLING_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the staging turn action
+        if: github.event_name == 'push' && github.ref_name == 'staging'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .staging-turn-tooling
+          sparse-checkout: actions/staging-turn
+          persist-credentials: false
+
+      - name: Let the suite on the older commit finish
+        id: turn
+        if: github.event_name == 'push' && github.ref_name == 'staging'
+        uses: ./.staging-turn-tooling/actions/staging-turn
+        with:
+          last: ${{ inputs.last }}

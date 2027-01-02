@@ -1,0 +1,52 @@
+name: Staging turn
+description: >-
+  Judges once whether a push deploy to staging must hold because an older commit is still
+  being deployed there or verified by `e2e (staging)`. staging-turn.yml runs it, again after
+  every Environment wait timer while it holds. It never fails a deploy: on the last check, or
+  when GitHub refuses a read, it warns and lets the deploy go ahead.
+
+inputs:
+  last:
+    description: "true when no later check follows, so the deploy goes ahead whatever this one finds."
+    required: false
+    default: "false"
+
+outputs:
+  held:
+    description: "true when the deploy must be judged again later, otherwise false."
+    value: ${{ steps.judge.outputs.held }}
+
+runs:
+  using: composite
+  steps:
+    - name: Look for a suite or deploy of an older commit
+      id: judge
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACTION_PATH: ${{ github.action_path }}
+        LAST: ${{ inputs.last }}
+      run: |
+        set -euo pipefail
+        E2E_FILE="$RUNNER_TEMP/staging-turn-e2e.yml"
+        E2E_ERROR="$RUNNER_TEMP/staging-turn-e2e.err"
+        WORKFLOWS="[]"
+        if gh api -H "Accept: application/vnd.github.raw+json" \
+          "repos/${GITHUB_REPOSITORY}/contents/.github/workflows/e2e.yml?ref=${GITHUB_SHA}" >"$E2E_FILE" 2>"$E2E_ERROR"; then
+          WORKFLOWS=$(yq -o=json -I=0 '.on.workflow_run.workflows // []' "$E2E_FILE") || WORKFLOWS="[]"
+        elif grep -q "HTTP 404" "$E2E_ERROR"; then
+          echo "This repository has no e2e.yml, so there is no staging suite to wait for."
+          echo "held=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        else
+          echo "::warning::GitHub did not return e2e.yml, so only unfinished suite checks hold this deploy."
+        fi
+        ARGS=()
+        if [ "$LAST" = "true" ]; then
+          ARGS+=(--last)
+        fi
+        python3 "$ACTION_PATH/staging_turn.py" "${ARGS[@]}" \
+          --repository "$GITHUB_REPOSITORY" \
+          --sha "$GITHUB_SHA" \
+          --run-id "$GITHUB_RUN_ID" \
+          --workflows "$WORKFLOWS"
