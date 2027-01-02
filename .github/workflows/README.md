@@ -81,7 +81,7 @@ out at `tooling-ref`. Since 3.126.0 (PLAT-722).
 | Job | Runs when | Notes |
 | --- | --- | --- |
 | `Discover domains` | always | Walks the test tree in a bare interpreter, no install. |
-| `Lint` | `ruff-target` or `lint-commands` non empty | `ruff check`, `ruff format --check`, then each extra command. |
+| `Lint` | `ruff-target` or `lint-commands` non empty | `ruff check`, `ruff format --check`, then each extra command. Each one runs even when an earlier one fails. See [Every failure in one run](#every-failure-in-one-run). |
 | `Type check` | `typecheck-command` non empty | With `combine-static-checks`, a step of `Lint` instead. |
 | `Security` | `security-commands` non empty | With `combine-static-checks`, a step of `Lint` instead. |
 | `Tests (<domain>)` | one per discovered domain, after `domains-filter` | `fail-fast: false`, so a two-domain break needs one run, not two. |
@@ -91,6 +91,21 @@ out at `tooling-ref`. Since 3.126.0 (PLAT-722).
 | `Coverage gate` | `coverage_min_lines` or `coverage_min_branches` non empty, and no shard failed | Combines every shard's coverage.py data, writes a job summary table of the line and branch totals, and fails below a threshold. Gated only when the whole suite ran: with `domains-filter` set or `run-shared` false it reports without failing. |
 | `Property tests` | `property_tests` is true | Runs the tests marked `property` with the `tools/property-tests` pytest plugin and `--hypothesis-seed` set to the seed in the log and job summary. Since 3.61.0. |
 | `all-checks-passed` | always | The context to require. Runs [`actions/all-needs-passed`](#actionsall-needs-passed) on every job above: a failed or cancelled job fails it, and a skipped one passes unless `required-when-changed` says its area changed. Since 3.68.0 (PLAT-392). See [Merging: auto-merge on green](#merging-auto-merge-on-green). |
+
+### Every failure in one run
+
+Since 3.199.0 (PLAT-1132) the `Lint` job here and the main job of `typescript-ci.yml` run every
+independent check once setup has succeeded, even when an earlier check failed. The job is red if
+any check failed, and its summary ends with a `Failed checks` list. A passing run does the same
+work as before.
+
+- Nothing runs after a failed install or a cancelled run.
+- In `typescript-ci.yml`, no check runs until the `Confirm the setup finished` step has seen the
+  CI tooling leave the workspace and, when `codeartifact-domain` is set, the npm login removed.
+  A failed audit still removes the login, and the checks still run.
+- A step that needs another one's result is skipped when that one fails: the circular import
+  check needs madge, the coverage gate needs passing unit tests, and the bundle budget needs a
+  successful build.
 
 ### Domains are directories
 
@@ -327,9 +342,9 @@ default branch.
 | `working-directory` | string | `backend` | Directory holding `pyproject.toml` and `uv.lock`. |
 | `install-command` | string | `uv sync --locked` | Run in `working-directory`. Keep it frozen to `uv.lock`: internal packages such as `webbpulse` are bumped in a PR, never re-locked in CI. |
 | `ruff-target` | string | `.` | Paths for ruff. Empty skips both ruff steps. |
-| `lint-commands` | string | `""` | Extra lint commands, one per line. |
+| `lint-commands` | string | `""` | Extra lint commands, one per line. Every line runs, each in its own shell, so a `cd` or `export` does not reach the next line; the step fails when any line failed. Before 3.199.0 the first failing line stopped the rest. |
 | `typecheck-command` | string | `""` | Empty skips the type check job. |
-| `security-commands` | string | `""` | Security scans, one per line. Empty skips the job. |
+| `security-commands` | string | `""` | Security scans, one per line, run like `lint-commands`. Empty skips the job. |
 | `pytest-args` | string | `""` | Appended to every pytest run, after its own `--tb=short`. **Not for paths.** |
 | `pytest-workers` | string | `auto` | Value for xdist `-n`. Empty omits `-n` for a suite that is not xdist safe. |
 | `pytest-shards` | string | `""` | JSON object of group names (a domain, or `shared`) to shard counts from 1 to 32, such as `{"integrations": 3, "shared": 2}`. See [Sharding a slow group](#sharding-a-slow-group). Empty keeps one job per group. Since 3.118.0 (PLAT-706). |
@@ -433,7 +448,8 @@ re-locks or floats a package at run time.
 ## `typescript-ci.yml`
 
 Node setup with the package manager cache, install, lint, format check, typecheck,
-unit tests, and build. An optional CodeArtifact npm login runs before the install.
+unit tests, and build. Each check runs even when an earlier one fails; see
+[Every failure in one run](#every-failure-in-one-run). An optional CodeArtifact npm login runs before the install.
 A second `playwright` job runs only when `run-playwright` is true, runs the same
 CodeArtifact npm login before its own install, and uploads the report and test results as an artifact named per caller. Every job installs through one composite action, [`actions/typescript-ci-setup`](#actionspython-ci-setup-and-actionstypescript-ci-setup), checked out at `tooling-ref`; since 3.126.0 (PLAT-722). A final `all-checks-passed` job gates both, and is the context
 a branch ruleset requires. See [Merging: auto-merge on green](#merging-auto-merge-on-green).

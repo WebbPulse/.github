@@ -438,11 +438,13 @@ jobs:
           codeartifact-domain-owner: ${{ secrets.codeartifact-domain-owner }}
           codeartifact-domain-owner-variable: ${{ vars.CODEARTIFACT_DOMAIN_OWNER }}
       - name: Move the CI tooling out of the workspace
+        id: tooling-moved
         working-directory: ${{ github.workspace }}
         run: mv .typescript-ci-tooling "$RUNNER_TEMP/typescript-ci-tooling-action"
 
 
       - name: Check the affected-tests input
+        id: affected-input
         if: inputs.affected-tests != 'off' && inputs.affected-tests != 'report'
         env:
           AFFECTED_TESTS: ${{ inputs.affected-tests }}
@@ -522,6 +524,7 @@ jobs:
         run: rm -rf .scanned-upload-tooling
 
       - name: Audit dependencies for vulnerabilities
+        id: audit
         if: inputs.audit-level != ''
         env:
           AUDIT_LEVEL: ${{ inputs.audit-level }}
@@ -565,45 +568,71 @@ jobs:
           echo "::warning::Dependency audit skipped: the registry audit endpoint was unavailable after $attempts attempts."
 
       - name: Remove the npm login
-        if: inputs.codeartifact-domain != ''
+        id: npm-logout
+        if: ${{ !cancelled() && steps.tooling-moved.outcome == 'success' && inputs.codeartifact-domain != '' }}
         run: |
           set -euo pipefail
           USERCONFIG=$(npm config get userconfig)
           sed -i.bak '/\.codeartifact\..*:_authToken=/d' "$USERCONFIG"
           rm -f "$USERCONFIG.bak"
 
+      - name: Confirm the setup finished
+        id: ready
+        if: ${{ !cancelled() }}
+        working-directory: ${{ github.workspace }}
+        env:
+          TOOLING_MOVED: ${{ steps.tooling-moved.outcome }}
+          AFFECTED_INPUT: ${{ steps.affected-input.outcome }}
+          NPM_LOGIN_USED: ${{ inputs.codeartifact-domain != '' }}
+          NPM_LOGOUT: ${{ steps.npm-logout.outcome }}
+        run: |
+          set -euo pipefail
+          if [ "$TOOLING_MOVED" != "success" ] || [ "$AFFECTED_INPUT" = "failure" ]; then
+            echo "::error::Setup failed, so no check ran. Fix the failed setup step above."
+            exit 1
+          fi
+          if [ "$NPM_LOGIN_USED" != "false" ] && [ "$NPM_LOGOUT" != "success" ]; then
+            echo "::error::The npm login was not removed, so no check ran."
+            exit 1
+          fi
+
       - name: Install madge from its lockfile
-        if: inputs.circular-imports-path != ''
+        id: madge
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.circular-imports-path != '' }}
         working-directory: ${{ github.workspace }}
         run: npm ci --prefix "$RUNNER_TEMP/madge" --ignore-scripts --no-audit --no-fund
 
       - name: Check circular imports
-        if: inputs.circular-imports-path != ''
+        id: circular-imports
+        if: ${{ !cancelled() && steps.madge.outcome == 'success' }}
         env:
           CIRCULAR_IMPORTS_PATH: ${{ inputs.circular-imports-path }}
         run: '"$RUNNER_TEMP/madge/node_modules/.bin/madge" --circular --extensions ts,tsx "$CIRCULAR_IMPORTS_PATH"'
 
       - name: Lint
-        if: inputs.lint-command != ''
+        id: lint
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.lint-command != '' }}
         env:
           LINT_COMMAND: ${{ inputs.lint-command }}
         run: eval "$LINT_COMMAND"
 
       - name: Format check
-        if: inputs.format-check-command != ''
+        id: format
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.format-check-command != '' }}
         env:
           FORMAT_CHECK_COMMAND: ${{ inputs.format-check-command }}
         run: eval "$FORMAT_CHECK_COMMAND"
 
       - name: Type check
-        if: inputs.typecheck-command != ''
+        id: typecheck
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.typecheck-command != '' }}
         env:
           TYPECHECK_COMMAND: ${{ inputs.typecheck-command }}
         run: eval "$TYPECHECK_COMMAND"
 
       - name: Add the blob reporter to the unit tests
         id: unit-command
-        if: inputs.affected-tests == 'report' && inputs.test-command != ''
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.affected-tests == 'report' && inputs.test-command != '' }}
         continue-on-error: true
         env:
           TEST_COMMAND: ${{ inputs.test-command }}
@@ -617,13 +646,14 @@ jobs:
 
       - name: Unit tests
         id: unit
-        if: inputs.test-command != '' && inputs.vitest-shards == 1 && inputs.vitest-shard-target-seconds == ''
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.test-command != '' && inputs.vitest-shards == 1 && inputs.vitest-shard-target-seconds == '' }}
         env:
           TEST_COMMAND: ${{ steps.unit-command.outputs.command || inputs.test-command }}
         run: eval "$TEST_COMMAND"
 
       - name: Gate the unit test coverage
-        if: inputs.test-command != '' && inputs.vitest-shards == 1 && inputs.vitest-shard-target-seconds == '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '')
+        id: coverage
+        if: ${{ !cancelled() && steps.unit.outcome == 'success' && inputs.test-command != '' && inputs.vitest-shards == 1 && inputs.vitest-shard-target-seconds == '' && (inputs.coverage_min_lines != '' || inputs.coverage_min_branches != '') }}
         env:
           MIN_LINES: ${{ inputs.coverage_min_lines }}
           MIN_BRANCHES: ${{ inputs.coverage_min_branches }}
@@ -671,7 +701,8 @@ jobs:
         run: rm -rf .scanned-upload-tooling
 
       - name: Apply the build environment
-        if: inputs.build-command != ''
+        id: build-environment
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.build-command != '' }}
         env:
           BUILD_ENV_JSON: ${{ inputs.build-env-json }}
         run: |
@@ -689,13 +720,15 @@ jobs:
           PY
 
       - name: Build
-        if: inputs.build-command != ''
+        id: build
+        if: ${{ !cancelled() && steps.build-environment.outcome == 'success' }}
         env:
           BUILD_COMMAND: ${{ inputs.build-command }}
         run: eval "$BUILD_COMMAND"
 
       - name: Check the bundle budget
-        if: inputs.build-command != ''
+        id: bundle-budget
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           BUNDLE_BUDGET_CONFIG: ${{ inputs.bundle-budget-config }}
           BUNDLE_BUDGET_DIST: ${{ inputs.bundle-budget-dist }}
@@ -735,6 +768,29 @@ jobs:
               exit "$status"
               ;;
           esac
+
+      - name: List the failed checks
+        if: failure()
+        working-directory: ${{ github.workspace }}
+        env:
+          OUTCOMES: |
+            ${{ steps.audit.outcome }} Audit dependencies for vulnerabilities
+            ${{ steps.npm-logout.outcome }} Remove the npm login
+            ${{ steps.ready.outcome }} Confirm the setup finished
+            ${{ steps.madge.outcome }} Install madge from its lockfile
+            ${{ steps.circular-imports.outcome }} Check circular imports
+            ${{ steps.lint.outcome }} Lint
+            ${{ steps.format.outcome }} Format check
+            ${{ steps.typecheck.outcome }} Type check
+            ${{ steps.unit.outcome }} Unit tests
+            ${{ steps.coverage.outcome }} Gate the unit test coverage
+            ${{ steps.build-environment.outcome }} Apply the build environment
+            ${{ steps.build.outcome }} Build
+            ${{ steps.bundle-budget.outcome }} Check the bundle budget
+        run: |
+          set -euo pipefail
+          failed=$(sed -n 's/^failure /- /p' <<< "$OUTCOMES")
+          printf '### Failed checks\n%s\n' "${failed:-Setup failed, so no check ran.}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Put the CI tooling back for the post steps
         if: always()

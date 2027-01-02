@@ -26,6 +26,7 @@ on:
       lint-commands:
         description: >-
           Extra lint or format commands, one per line, run in working-directory after ruff.
+          Every line runs in its own shell even when an earlier one fails.
         type: string
         required: false
         default: ""
@@ -36,7 +37,8 @@ on:
         default: ""
       security-commands:
         description: >-
-          Security scan commands, one per line, run in their own job. For example
+          Security scan commands, one per line, run in their own job. Every line runs in its own
+          shell even when an earlier one fails. For example
           `bandit -r app -ll` and `uv export --frozen --no-dev --no-emit-project --no-hashes
           -o /tmp/requirements-audit.txt && pip-audit --no-deps -r /tmp/requirements-audit.txt`.
         type: string
@@ -705,7 +707,8 @@ jobs:
 
 
       - name: Ruff check
-        if: inputs.ruff-target != ''
+        id: ruff-check
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.ruff-target != '' }}
         env:
           RUFF_TARGET: ${{ inputs.ruff-target }}
         run: |
@@ -713,7 +716,8 @@ jobs:
           ruff check --output-format=github "$@"
 
       - name: Ruff format check
-        if: inputs.ruff-target != ''
+        id: ruff-format
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.ruff-target != '' }}
         env:
           RUFF_TARGET: ${{ inputs.ruff-target }}
         run: |
@@ -721,36 +725,90 @@ jobs:
           ruff format --check --diff "$@"
 
       - name: Extra lint commands
-        if: inputs.lint-commands != ''
+        id: extra-lint
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.lint-commands != '' }}
         env:
           LINT_COMMANDS: ${{ inputs.lint-commands }}
         run: |
           set -euo pipefail
+          failed=()
           while IFS= read -r command; do
             [ -n "${command// /}" ] || continue
             echo "::group::$command"
-            eval "$command"
+            set +e
+            (
+              set -euo pipefail
+              eval "$command"
+            ) < /dev/null
+            status=$?
+            set -e
             echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Exit code $status from: $command"
+              failed+=("$command")
+            fi
           done <<< "$LINT_COMMANDS"
+          if [ "${#failed[@]}" -gt 0 ]; then
+            {
+              echo "### Failed commands (${#failed[@]})"
+              printf -- '- %s\n' "${failed[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Type check
+        id: typecheck
         if: ${{ !cancelled() && inputs.combine-static-checks && steps.ready.outcome == 'success' && inputs.typecheck-command != '' }}
         env:
           TYPECHECK_COMMAND: ${{ inputs.typecheck-command }}
         run: eval "$TYPECHECK_COMMAND"
 
       - name: Security scans
+        id: security
         if: ${{ !cancelled() && inputs.combine-static-checks && steps.ready.outcome == 'success' && inputs.security-commands != '' }}
         env:
           SECURITY_COMMANDS: ${{ inputs.security-commands }}
         run: |
           set -euo pipefail
+          failed=()
           while IFS= read -r command; do
             [ -n "${command// /}" ] || continue
             echo "::group::$command"
-            eval "$command"
+            set +e
+            (
+              set -euo pipefail
+              eval "$command"
+            ) < /dev/null
+            status=$?
+            set -e
             echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Exit code $status from: $command"
+              failed+=("$command")
+            fi
           done <<< "$SECURITY_COMMANDS"
+          if [ "${#failed[@]}" -gt 0 ]; then
+            {
+              echo "### Failed commands (${#failed[@]})"
+              printf -- '- %s\n' "${failed[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: List the failed checks
+        if: failure()
+        working-directory: ${{ github.workspace }}
+        env:
+          OUTCOMES: |
+            ${{ steps.ruff-check.outcome }} Ruff check
+            ${{ steps.ruff-format.outcome }} Ruff format check
+            ${{ steps.extra-lint.outcome }} Extra lint commands
+            ${{ steps.typecheck.outcome }} Type check
+            ${{ steps.security.outcome }} Security scans
+        run: |
+          set -euo pipefail
+          failed=$(sed -n 's/^failure /- /p' <<< "$OUTCOMES")
+          printf '### Failed checks\n%s\n' "${failed:-Setup failed, so no check ran.}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Put the CI tooling back for the post steps
         if: always()
@@ -902,12 +960,30 @@ jobs:
           SECURITY_COMMANDS: ${{ inputs.security-commands }}
         run: |
           set -euo pipefail
+          failed=()
           while IFS= read -r command; do
             [ -n "${command// /}" ] || continue
             echo "::group::$command"
-            eval "$command"
+            set +e
+            (
+              set -euo pipefail
+              eval "$command"
+            ) < /dev/null
+            status=$?
+            set -e
             echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then
+              echo "::error::Exit code $status from: $command"
+              failed+=("$command")
+            fi
           done <<< "$SECURITY_COMMANDS"
+          if [ "${#failed[@]}" -gt 0 ]; then
+            {
+              echo "### Failed commands (${#failed[@]})"
+              printf -- '- %s\n' "${failed[@]}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Put the CI tooling back for the post steps
         if: always()
