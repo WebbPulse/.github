@@ -2989,11 +2989,13 @@ runs of every `deploy-workflows` name on the run's branch created since the veri
 committed. It compares the verified commit with each other commit those runs deploy, skipping
 runs that are still queued or concluded `skipped`. When the compare API reports one as
 `ahead`, a descendant on the branch, the environment has moved on: the check run is published
-as **neutral**, titled `superseded by <sha>`, and the summary names the deploy and the suite's
+as **cancelled**, titled `superseded by <sha>`, and the summary names the deploy and the suite's
 result. A superseded run never reports a pass, the ZAP baseline is skipped, and the newer
 commit's own run publishes the real result. Since 3.150.0 (PLAT-868), only a superseded run
-whose suite fully passed is neutral; one whose suite failed, or that never finished it,
-publishes **failure**, because neutral counts as passing and an unfinished run never does. A deploy of an older commit, such as a re-run, never supersedes a newer one, so
+whose suite fully passed is cancelled; one whose suite failed, or that never finished it,
+publishes **failure**. Until 3.209.0 (PLAT-1129) the first kind was neutral, which GitHub's
+required checks accept as a pass, so a release pull request opened by hand could merge on it.
+A deploy of an older commit, such as a re-run, never supersedes a newer one, so
 the branch head always gets a real result. A cancelled suite stays `cancelled`. An API error
 leaves a warning and keeps the suite's result. This replaces a per-environment
 `cancel-in-progress` group, which would cancel the older suite only once the newer commit's

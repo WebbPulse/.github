@@ -2765,7 +2765,7 @@ jobs:
           declare -A STATUSES=()
 
           supersede_by() {
-            echo "::notice::$2 reached ${E2E_ENVIRONMENT} from $1, which ${TARGET_SHA} does not contain, so this run publishes a neutral check and a later run publishes the real result."
+            echo "::notice::$2 reached ${E2E_ENVIRONMENT} from $1, which ${TARGET_SHA} does not contain, so this run publishes a cancelled check and a later run publishes the real result."
             echo "by=$1" >> "$GITHUB_OUTPUT"
             echo "deploy=$2" >> "$GITHUB_OUTPUT"
             exit 0
@@ -2863,7 +2863,7 @@ jobs:
                 echo "${DEPLOY} of newer commit ${OTHER} has not changed ${E2E_ENVIRONMENT}: no job past its staging turn started."
                 continue
               fi
-              echo "::notice::${DEPLOY} deployed ${OTHER}, a newer commit on ${BRANCH}, so ${E2E_ENVIRONMENT} no longer holds ${TARGET_SHA}. This run publishes a neutral check; the newer commit's run publishes the real result."
+              echo "::notice::${DEPLOY} deployed ${OTHER}, a newer commit on ${BRANCH}, so ${E2E_ENVIRONMENT} no longer holds ${TARGET_SHA}. This run publishes a cancelled check; the newer commit's run publishes the real result."
               echo "by=${OTHER}" >> "$GITHUB_OUTPUT"
               echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
               exit 0
@@ -2958,7 +2958,7 @@ jobs:
             const yieldedTo = process.env.YIELDED_TO || "";
             const supersededBy = yieldedTo === "" ? process.env.SUPERSEDED_BY || "" : "";
             const superseded = supersededBy !== "" && suiteConclusion !== "cancelled";
-            const supersededConclusion = suiteOutcome === "success" ? "neutral" : "failure";
+            const supersededConclusion = suiteOutcome === "success" ? "cancelled" : "failure";
             const conclusion = yieldedTo !== "" ? "cancelled" : superseded ? supersededConclusion : suiteConclusion;
 
             const lines = [];
@@ -2980,10 +2980,10 @@ jobs:
             }
 
             if (superseded && supersededConclusion === "failure") {
-              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The suite did not pass (${suiteOutcome}), so the check reports failure; only a full pass on a replaced environment is neutral. The newer commit's run publishes its own result.`);
+              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The suite did not pass (${suiteOutcome}), so the check reports failure; only a full pass on a replaced environment is cancelled. The newer commit's run publishes its own result.`);
               lines.push("");
             } else if (superseded) {
-              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The environment no longer held this commit, so the suite's own result (${suiteConclusion}) is reported as neutral, neither a pass nor a failure. The newer commit's run publishes the real result.`);
+              lines.push(`Superseded: ${process.env.SUPERSEDING_DEPLOY || "a deploy"} deployed ${supersededBy}, a newer commit, while this run verified ${process.env.TARGET_SHA}. The environment no longer held this commit, so the suite's own result (${suiteConclusion}) is reported as cancelled, which no required check accepts as a pass. The newer commit's run publishes the real result.`);
               lines.push("");
             }
 
