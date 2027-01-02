@@ -28,6 +28,8 @@ the templates and some examples, are here and are public.
   jobs that could forge a required check and steps that could leak a credential;
   [`actions/scanned-upload`](actions/scanned-upload/action.yml), which uploads test output
   as an artifact only after scanning it for credentials;
+  [`actions/staging-turn`](actions/staging-turn/action.yml), which judges whether a
+  staging deploy must hold for the suite on an older commit, for `staging-turn.yml`;
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
   unhashed lockfiles, floating installs, undigested images and unlocked Terraform;
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every

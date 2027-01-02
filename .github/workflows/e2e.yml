@@ -53,6 +53,16 @@ on:
         type: boolean
         required: false
         default: false
+      staging-turns:
+        description: >-
+          Set true when every listed deploy workflow runs staging-turn.yml before its other
+          jobs. A deploy of a newer commit that is still held then neither delays nor supersedes
+          the suite, a Terraform run of a newer commit supersedes it, and a push run yields while
+          an older commit's deploy is unfinished. False counts every started deploy of a newer
+          commit.
+        type: boolean
+        required: false
+        default: false
       production-branch:
         description: "Branch whose deploys mean production. Every other branch derives staging."
         type: string
@@ -560,6 +570,7 @@ jobs:
           DEPLOY_ATTEMPTS: "15"
           NEWEST_START_SECONDS: "100"
           NEWEST_COMMIT_ONLY: ${{ inputs.newest-commit-only }}
+          STAGING_TURNS: ${{ inputs.staging-turns }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           THIS_RUN_ID: ${{ github.event.workflow_run.id }}
@@ -834,19 +845,45 @@ jobs:
               exit 0
             fi
 
+            unsettled_runs() {
+              local LISTED HELD
+              LISTED=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&per_page=100") || return 1
+              if [ "$STAGING_TURNS" != "true" ]; then
+                printf '%s\n' "$LISTED"
+                return
+              fi
+              HELD=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&status=waiting&per_page=100") || return 1
+              printf '%s\n' "$LISTED" "$HELD" | jq -cs '{workflow_runs: (map(.workflow_runs[]) | unique_by(.id))}'
+            }
+
             ACTIVE=""
+            HISTORY=""
+            REFUSED="the runs list, which the GitHub API refused"
             for ATTEMPT in $(seq 1 "$SETTLE_ATTEMPTS"); do
-              if ! ACTIVE=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${FALLBACK_BRANCH}&per_page=100" \
-                | jq -r --argjson names "$NAMES_JSON" --arg sha "$SHA" \
-                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
-                ACTIVE="the runs list, which the GitHub API refused"
+              if [ "$STAGING_TURNS" = "true" ] && [ -z "$HISTORY" ]; then
+                HISTORY=$(gh api "repos/${REPOSITORY}/commits?sha=${SHA}&per_page=100" | jq -ce 'map(.sha)') || HISTORY=""
+              fi
+              if ! ACTIVE=$(unsettled_runs "$FALLBACK_BRANCH" \
+                | jq -r --argjson names "$NAMES_JSON" --argjson history "${HISTORY:-null}" --arg sha "$SHA" \
+                  '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and ($history == null or (.head_sha as $head | $history | index($head))) and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
+                ACTIVE="$REFUSED"
               fi
               if [ -z "$ACTIVE" ]; then
                 break
               fi
+              if [ "$STAGING_TURNS" = "true" ] && [ "$ACTIVE" != "$REFUSED" ]; then
+                echo "::notice::${ACTIVE} has not finished, and its staging turn can hold it for an hour, so ${ENVIRONMENT} does not hold all of ${SHA} yet. This push run yields without a check run. The e2e run that deploy triggers verifies ${SHA}."
+                emit false "$SHA" "$ENVIRONMENT"
+                exit 0
+              fi
               echo "Waiting for ${ACTIVE} to finish, so the suite verifies a settled ${ENVIRONMENT} (attempt ${ATTEMPT}/${SETTLE_ATTEMPTS})."
               sleep "$SETTLE_POLL_SECONDS"
             done
+            if [ -n "$ACTIVE" ] && [ "$STAGING_TURNS" = "true" ]; then
+              echo "::warning::GitHub refused the runs list for $(( SETTLE_ATTEMPTS * SETTLE_POLL_SECONDS )) seconds, so an older deploy may still be unfinished. This push run yields without a check run; the next deploy on ${FALLBACK_BRANCH} triggers a suite."
+              emit false "$SHA" "$ENVIRONMENT"
+              exit 0
+            fi
             if [ -n "$ACTIVE" ]; then
               echo "::warning::Still waiting on ${ACTIVE} after $(( SETTLE_ATTEMPTS * SETTLE_POLL_SECONDS )) seconds; the suite runs against whatever is deployed now."
             fi
@@ -1524,6 +1561,7 @@ jobs:
           DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
           HEALTH_PATH: ${{ inputs.health-path }}
           BACKEND_DEPLOY_WORKFLOW: ${{ inputs.backend-deploy-workflow }}
+          STAGING_TURNS: ${{ inputs.staging-turns }}
           ENFORCE: ${{ inputs.enforce-deploy-sha }}
         run: |
           set -euo pipefail
@@ -1532,12 +1570,15 @@ jobs:
           URL="${E2E_API_BASE_URL%/}${HEALTH_PATH}"
 
           backend_skipped_since() {
-            local deployed="$1" newest
+            local deployed="$1" newest history="null"
             [ -n "$BACKEND_DEPLOY_WORKFLOW" ] || return 1
             [ "$(gh api "repos/${REPOSITORY}/compare/${deployed}...${TARGET_SHA}" --jq '.status' 2>/dev/null || true)" = "ahead" ] || return 1
+            if [ "$STAGING_TURNS" = "true" ]; then
+              history=$(gh api "repos/${REPOSITORY}/commits?sha=${TARGET_SHA}&per_page=100" 2>/dev/null | jq -ce 'map(.sha)') || return 1
+            fi
             newest=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&per_page=100" 2>/dev/null \
-              | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" \
-                '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
+              | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" --argjson history "$history" \
+                '[.workflow_runs[] | select(.name == $name and ($history == null or (.head_sha as $sha | $history | index($sha))))] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
             [ "$newest" = "${deployed} completed success" ]
           }
 
@@ -2641,6 +2682,9 @@ jobs:
           DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
           BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           MAX_COMPARES: "20"
+          STAGING_TURNS: ${{ inputs.staging-turns }}
+          WORKSPACES: ${{ inputs.terraform-workspaces }}
+          PLANE_CHECK: webbpulse-terraform
         run: |
           set -uo pipefail
 
@@ -2651,6 +2695,43 @@ jobs:
 
           mapfile -t NAMES < <(echo "$DEPLOY_WORKFLOWS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' || true)
           NAMES_JSON=$(printf '%s\n' "${NAMES[@]}" | jq -R . | jq -sc 'map(select(. != ""))')
+          declare -A STATUSES=()
+
+          supersede_by() {
+            echo "::notice::$2 reached ${E2E_ENVIRONMENT} from $1, which ${TARGET_SHA} does not contain, so this run publishes a neutral check and a later run publishes the real result."
+            echo "by=$1" >> "$GITHUB_OUTPUT"
+            echo "deploy=$2" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [ "$STAGING_TURNS" = "true" ]; then
+            if ! NEWER=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${BRANCH}" \
+              | jq -er 'if (.commits | length) < .total_commits then error("incomplete") else "listed", .commits[].sha end'); then
+              supersede_by unknown "A change GitHub could not rule out"
+            fi
+            mapfile -t SPACES < <(echo "$WORKSPACES" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | grep -vx none || true)
+            while read -r OTHER; do
+              if [ "$OTHER" = "listed" ]; then
+                continue
+              fi
+              STATUSES[$OTHER]=ahead
+              for SPACE in "${SPACES[@]}"; do
+                CHECK=$(jq -rn --arg value "${PLANE_CHECK}/${SPACE}" '$value | @uri')
+                if ! APPLIES=$(gh api "repos/${REPOSITORY}/commits/${OTHER}/check-runs?check_name=${CHECK}&filter=all&per_page=100" \
+                  | jq -er --arg app "$PLANE_CHECK" \
+                    '[.check_runs[]
+                      | select(.app.slug == $app and .status != "queued")
+                      | select((.output.title // "") as $title
+                          | ["Planned and finished", "Run discarded", "Superseded by a newer commit"] | index($title) | not)]
+                     | length'); then
+                  supersede_by "$OTHER" "A Terraform run on ${SPACE} GitHub could not rule out"
+                fi
+                if [ "$APPLIES" -gt 0 ]; then
+                  supersede_by "$OTHER" "The Terraform run on ${SPACE}"
+                fi
+              done
+            done <<<"$NEWER"
+          fi
 
           if ! COMMITTED=$(gh api "repos/${REPOSITORY}/commits/${TARGET_SHA}" | jq -er '.commit.committer.date'); then
             echo "::warning::GitHub did not return the commit date of ${TARGET_SHA}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
@@ -2658,36 +2739,63 @@ jobs:
           fi
 
           if ! CANDIDATES=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&created=%3E%3D${COMMITTED}&per_page=100" \
-            | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" \
+            | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" --arg turns "$STAGING_TURNS" \
               '[.workflow_runs[]
                 | select(.head_sha != $sha
+                    and ($turns != "true" or ((.event // "") | startswith("pull_request") | not))
                     and (.name as $name | $names | index($name))
-                    and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
-                    and .conclusion != "skipped")]
-               | sort_by(.created_at, .id)
-               | unique_by(.head_sha)
+                    and ($turns == "true"
+                      or ((.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
+                        and .conclusion != "skipped")))]
                | sort_by(.created_at, .id)
                | .[]
-               | "\(.head_sha) \(.name) run \(.id)"'); then
+               | "\(.head_sha) \(.id) \(.conclusion // .status) \(.name) run \(.id)"'); then
             echo "::warning::GitHub did not list the deploy runs on ${BRANCH}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
             exit 0
           fi
 
+          changed_environment() {
+            local run_id="$1" outcome="$2" started
+            if [ "$STAGING_TURNS" != "true" ] || [ "$outcome" = "success" ]; then
+              return 0
+            fi
+            if ! started=$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}/jobs?filter=all&per_page=100" \
+              | jq -er 'if .total_count > (.jobs | length) then 1 else
+                  [.jobs[]
+                    | select((.name | endswith(" / Wait for the staging suite") | not)
+                        and .conclusion != "skipped"
+                        and ((.steps // []) | length) > 0)]
+                  | length end'); then
+              return 0
+            fi
+            [ "$started" -gt 0 ]
+          }
+
           COMPARED=0
-          while read -r OTHER DEPLOY; do
+          while read -r OTHER RUN_ID OUTCOME DEPLOY; do
             if [ -z "$OTHER" ]; then
               continue
             fi
-            if [ "$COMPARED" -ge "$MAX_COMPARES" ]; then
-              echo "::warning::Stopped after comparing ${MAX_COMPARES} commits with ${TARGET_SHA}; the check keeps the suite's result."
-              break
-            fi
-            COMPARED=$(( COMPARED + 1 ))
-            if ! STATUS=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${OTHER}" | jq -er '.status'); then
-              echo "::warning::GitHub could not compare ${TARGET_SHA} with ${OTHER}; skipping ${DEPLOY}."
+            if [ -n "${STATUSES[$OTHER]:-}" ] && [ "${STATUSES[$OTHER]}" != "ahead" ]; then
               continue
             fi
-            if [ "$STATUS" = "ahead" ]; then
+            if [ -z "${STATUSES[$OTHER]:-}" ]; then
+              if [ "$COMPARED" -ge "$MAX_COMPARES" ]; then
+                echo "::warning::Stopped after comparing ${MAX_COMPARES} commits with ${TARGET_SHA}; the check keeps the suite's result."
+                break
+              fi
+              COMPARED=$(( COMPARED + 1 ))
+              if ! STATUS=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${OTHER}" | jq -er '.status'); then
+                echo "::warning::GitHub could not compare ${TARGET_SHA} with ${OTHER}; skipping ${DEPLOY}."
+                STATUS="unknown"
+              fi
+              STATUSES[$OTHER]="$STATUS"
+            fi
+            if [ "${STATUSES[$OTHER]}" = "ahead" ]; then
+              if ! changed_environment "$RUN_ID" "$OUTCOME"; then
+                echo "${DEPLOY} of newer commit ${OTHER} has not changed ${E2E_ENVIRONMENT}: no job past its staging turn started."
+                continue
+              fi
               echo "::notice::${DEPLOY} deployed ${OTHER}, a newer commit on ${BRANCH}, so ${E2E_ENVIRONMENT} no longer holds ${TARGET_SHA}. This run publishes a neutral check; the newer commit's run publishes the real result."
               echo "by=${OTHER}" >> "$GITHUB_OUTPUT"
               echo "deploy=${DEPLOY}" >> "$GITHUB_OUTPUT"
@@ -2695,7 +2803,7 @@ jobs:
             fi
           done <<<"$CANDIDATES"
 
-          echo "No deploy of a newer commit on ${BRANCH} has started, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
+          echo "No deploy of a newer commit on ${BRANCH} has started, or each is still held by its staging turn, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
 
       - name: Publish the check run
         id: publish

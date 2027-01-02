@@ -256,6 +256,7 @@ def run_gate(
         "THIS_RUN_ATTEMPT": "",
         "DEPLOY_WORKFLOWS": NAMES,
         "NEWEST_COMMIT_ONLY": "false",
+        "STAGING_TURNS": "false",
         "PRODUCTION_BRANCH": "main",
         "INPUT_ENVIRONMENT": "",
         "INPUT_SHA": "",
@@ -428,6 +429,79 @@ def test_push_waits_for_a_deploy_of_an_earlier_commit_to_finish(tmp_path: Path) 
     assert gate.log.count("Waiting for Deploy Backend run 7 on aaaaaaa to finish") == 2
     assert "CI run 8" not in gate.log
     assert "::warning::" not in gate.log
+
+
+def test_push_does_not_wait_for_a_deploy_of_a_newer_commit(tmp_path: Path) -> None:
+    """A newer deploy may itself be holding for this suite, so waiting on it would hold both (PLAT-1076)."""
+    newer = run({"id": 7, "status": "waiting"}, sha=OTHER_SHA)
+    gate = run_gate(
+        tmp_path,
+        {
+            ON_COMMIT: [runs()],
+            COMPARE: [compare("README.md")],
+            ON_BRANCH: [runs(newer)],
+            f"repos/WebbPulse/Example/commits?sha={SHA}": [[{"sha": SHA}, {"sha": BEFORE}]],
+        },
+        STAGING_TURNS="true",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert "to finish, so the suite verifies" not in gate.log
+
+
+@pytest.mark.parametrize("status", ["waiting", "queued", "pending", "in_progress"])
+def test_with_turns_on_a_push_yields_while_an_older_deploy_is_unfinished(tmp_path: Path, status: str) -> None:
+    """A commit that deploys nothing must not pass while staging lacks an older commit it contains."""
+    older = run({"id": 7, "status": status}, sha=BEFORE)
+    gate = run_gate(
+        tmp_path,
+        {
+            ON_COMMIT: [runs()],
+            COMPARE: [compare("README.md")],
+            ON_BRANCH: [runs(older)],
+            f"repos/WebbPulse/Example/commits?sha={SHA}": [[{"sha": SHA}, {"sha": BEFORE}]],
+        },
+        STAGING_TURNS="true",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == ""
+    assert "yields without a check run" in gate.log
+
+
+def test_with_turns_on_a_held_older_deploy_off_the_first_page_is_found(tmp_path: Path) -> None:
+    """An hour of other runs can push a held deploy off the newest hundred, so held runs are listed on their own."""
+    older = run({"id": 7, "status": "waiting"}, sha=BEFORE)
+    gate = run_gate(
+        tmp_path,
+        {
+            ON_COMMIT: [runs()],
+            COMPARE: [compare("README.md")],
+            f"{ON_BRANCH}&status=waiting": [runs(older)],
+            ON_BRANCH: [runs()],
+            f"repos/WebbPulse/Example/commits?sha={SHA}": [[{"sha": SHA}, {"sha": BEFORE}]],
+        },
+        STAGING_TURNS="true",
+    )
+    assert gate.outputs["run"] == "false", gate.log
+
+
+def test_with_turns_on_a_push_never_runs_the_suite_when_the_deploys_cannot_be_listed(tmp_path: Path) -> None:
+    """An unreadable runs list may hide a held older deploy, so the push run ends without a verdict."""
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("README.md")]}, STAGING_TURNS="true")
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert "::warning::GitHub refused the runs list" in gate.log
+
+
+def test_push_waits_for_any_deploy_when_turns_are_off(tmp_path: Path) -> None:
+    """A caller that never opted in still waits for every deploy on the branch and reads no history."""
+    newer = run({"id": 7, "status": "waiting"}, sha=OTHER_SHA)
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs()], COMPARE: [compare("README.md")], ON_BRANCH: [runs(newer), runs()]})
+    assert gate.process.returncode == 0, gate.log
+    assert "Deploy" in gate.log
+    assert len([call for call in gate.calls if call.startswith(ON_BRANCH)]) > 1
+    assert not any("/commits?sha=" in call for call in gate.calls)
 
 
 def test_push_runs_the_suite_with_a_warning_when_an_earlier_deploy_never_settles(tmp_path: Path) -> None:
@@ -1926,6 +2000,8 @@ def run_supersede(tmp_path: Path, fixture: dict[str, list[object]], **env: str) 
         "DEPLOY_WORKFLOWS": NAMES,
         "BRANCH": "staging",
         "TARGET_SHA": SHA,
+        "STAGING_TURNS": "false",
+        "WORKSPACES": "",
         "E2E_ENVIRONMENT": "staging",
         "GITHUB_OUTPUT": str(output),
         "GH_FIXTURE": str(fixture_path),
@@ -1986,6 +2062,219 @@ def test_a_newer_deploy_still_running_supersedes_the_run(tmp_path: Path) -> None
         },
     )
     assert step.outputs["by"] == NEWER_SHA
+
+
+AHEAD_OF_TARGET = f"repos/WebbPulse/Example/compare/{SHA}...staging"
+
+
+def branch_ahead(*shas: str) -> dict[str, object]:
+    """Compare the target commit with the branch head as the compare API answers it.
+
+    Args:
+        *shas: The commits on the branch after the target, oldest first.
+
+    Returns:
+        The comparison mapping.
+    """
+    return {"status": "ahead" if shas else "identical", "total_commits": len(shas), "commits": [{"sha": sha} for sha in shas]}
+
+
+def plane_runs(status: str, conclusion: str | None, title: str, *, app: str = "webbpulse-terraform") -> dict[str, object]:
+    """List one workspace check run as the checks API answers it.
+
+    Args:
+        status: The check status.
+        conclusion: The check conclusion, None while it runs.
+        title: The output title the control plane wrote.
+        app: The slug of the App that published it.
+
+    Returns:
+        The listing mapping.
+    """
+    return {"total_count": 1, "check_runs": [{"app": {"slug": app}, "status": status, "conclusion": conclusion, "output": {"title": title}}]}
+
+
+STARTED = [{"name": "Set up job"}]
+HELD_TURN = {"name": "turn / Check 1 / Wait for the staging suite", "conclusion": None, "steps": STARTED}
+PASSED_TURN = {"name": "turn / Check now / Wait for the staging suite", "conclusion": "success", "steps": STARTED}
+
+
+@pytest.mark.parametrize(
+    ("answer", "status", "conclusion", "replaced"),
+    [
+        ({"total_count": 1, "jobs": [HELD_TURN]}, "in_progress", None, False),
+        ({"total_count": 0, "jobs": []}, "in_progress", None, False),
+        ({"total_count": 2, "jobs": [PASSED_TURN, {"name": "API / Deploy to staging", "conclusion": "cancelled", "steps": []}]}, "completed", "cancelled", False),
+        ({"total_count": 2, "jobs": [PASSED_TURN, {"name": "zip", "conclusion": "skipped", "steps": STARTED}]}, "in_progress", None, False),
+        ({"total_count": 2, "jobs": [PASSED_TURN, {"name": "API / Deploy to staging", "conclusion": None, "steps": STARTED}]}, "in_progress", None, True),
+        ({"total_count": 2, "jobs": [PASSED_TURN, {"name": "publish-scheduled-jobs", "conclusion": None, "steps": STARTED}]}, "in_progress", None, True),
+        ({"total_count": 1, "jobs": [{"name": "Wait for the staging suite", "conclusion": None, "steps": STARTED}]}, "in_progress", None, True),
+        ({"total_count": 101, "jobs": [HELD_TURN]}, "in_progress", None, True),
+        ({"total_count": 1, "jobs": [HELD_TURN]}, "completed", "success", True),
+        (None, "in_progress", None, True),
+    ],
+)
+def test_a_newer_deploy_supersedes_once_any_job_past_its_turn_starts(
+    tmp_path: Path,
+    answer: dict[str, object] | None,
+    status: str,
+    conclusion: str | None,
+    replaced: bool,  # noqa: FBT001
+) -> None:
+    """Only the turn is known to leave the environment alone; anything else, or a read that fails, counts as a change."""
+    fixture: dict[str, list[object]] = {
+        TARGET_COMMIT: [committed()],
+        DEPLOYS_SINCE: [{"workflow_runs": [deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status=status, conclusion=conclusion)]}],
+        f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}": [{"status": "ahead"}],
+    }
+    fixture[AHEAD_OF_TARGET] = [branch_ahead(NEWER_SHA)]
+    if answer is not None:
+        fixture["repos/WebbPulse/Example/actions/runs/73/jobs?filter=all"] = [answer]
+    step = run_supersede(tmp_path, fixture, STAGING_TURNS="true")
+    assert step.process.returncode == 0, step.log
+    assert step.outputs.get("by") == (NEWER_SHA if replaced else None), step.log
+
+
+def test_a_held_deploy_does_not_hide_a_landed_one_of_the_same_commit(tmp_path: Path) -> None:
+    """Each run of a newer commit is judged on its own."""
+    held = deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status="in_progress", conclusion=None)
+    step = run_supersede(
+        tmp_path,
+        {
+            TARGET_COMMIT: [committed()],
+            DEPLOYS_SINCE: [{"workflow_runs": [held, deploy_run("Frontend Deploy", NEWER_SHA, run_id=74)]}],
+            AHEAD_OF_TARGET: [branch_ahead(NEWER_SHA)],
+            "repos/WebbPulse/Example/actions/runs/73/jobs?filter=all": [{"total_count": 1, "jobs": [HELD_TURN]}],
+        },
+        STAGING_TURNS="true",
+    )
+    assert step.outputs == {"by": NEWER_SHA, "deploy": "Frontend Deploy run 74"}
+
+
+def test_a_pull_request_run_from_a_branch_named_staging_is_not_a_deploy(tmp_path: Path) -> None:
+    """A fork's staging branch shares the name, never the environment."""
+    fork = {**deploy_run("Deploy Backend", NEWER_SHA, run_id=73), "event": "pull_request"}
+    fixture: dict[str, list[object]] = {TARGET_COMMIT: [committed()], DEPLOYS_SINCE: [{"workflow_runs": [fork]}], AHEAD_OF_TARGET: [branch_ahead()]}
+    step = run_supersede(tmp_path, fixture, STAGING_TURNS="true")
+    assert "by" not in step.outputs
+
+
+@pytest.mark.parametrize("status", ["waiting", "queued", "pending", "requested", "in_progress"])
+@pytest.mark.parametrize(
+    ("earlier", "replaced"),
+    [({"name": "API / Deploy to staging", "conclusion": "failure", "steps": STARTED}, True), (PASSED_TURN, False)],
+    ids=["earlier-attempt-deployed", "only-turns"],
+)
+def test_a_held_rerun_supersedes_when_an_earlier_attempt_changed_staging(
+    tmp_path: Path,
+    status: str,
+    earlier: dict[str, object],
+    replaced: bool,  # noqa: FBT001
+) -> None:
+    """A re-run waits at its turn again, but what its first attempt deployed is still there."""
+    rerun = {**deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status=status, conclusion=None), "run_attempt": 2}
+    step = run_supersede(
+        tmp_path,
+        {
+            TARGET_COMMIT: [committed()],
+            DEPLOYS_SINCE: [{"workflow_runs": [rerun]}],
+            AHEAD_OF_TARGET: [branch_ahead(NEWER_SHA)],
+            "repos/WebbPulse/Example/actions/runs/73/jobs?filter=all": [{"total_count": 2, "jobs": [HELD_TURN, earlier]}],
+        },
+        STAGING_TURNS="true",
+    )
+    assert step.process.returncode == 0, step.log
+    assert step.outputs.get("by") == (NEWER_SHA if replaced else None), step.log
+
+
+@pytest.mark.parametrize(
+    ("answer", "replaced"),
+    [
+        (plane_runs("completed", "success", "Applied"), True),
+        (plane_runs("completed", "failure", "Run errored"), True),
+        (plane_runs("completed", "cancelled", "Run cancelled"), True),
+        (plane_runs("in_progress", None, "Applying"), True),
+        (plane_runs("in_progress", None, "Planning"), True),
+        (None, True),
+        (plane_runs("queued", None, "Run queued"), False),
+        (plane_runs("completed", "success", "Planned and finished"), False),
+        (plane_runs("completed", "neutral", "Run discarded"), False),
+        (plane_runs("completed", "cancelled", "Superseded by a newer commit"), False),
+        (plane_runs("completed", "success", "Applied", app="another-app"), False),
+        ({"total_count": 0, "check_runs": []}, False),
+    ],
+)
+def test_a_newer_commits_terraform_run_supersedes_while_its_deploy_is_held(
+    tmp_path: Path,
+    answer: dict[str, object] | None,
+    replaced: bool,  # noqa: FBT001
+) -> None:
+    """The plane applies on merge, so a held deploy's infrastructure is already under the suite."""
+    held = deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status="waiting", conclusion=None)
+    fixture: dict[str, list[object]] = {
+        TARGET_COMMIT: [committed()],
+        DEPLOYS_SINCE: [{"workflow_runs": [held]}],
+        AHEAD_OF_TARGET: [branch_ahead(OTHER_SHA, NEWER_SHA)],
+        "repos/WebbPulse/Example/actions/runs/73/jobs?filter=all": [{"total_count": 1, "jobs": [HELD_TURN]}],
+        f"repos/WebbPulse/Example/commits/{OTHER_SHA}/check-runs": [{"total_count": 0, "check_runs": []}],
+    }
+    if answer is not None:
+        fixture[f"repos/WebbPulse/Example/commits/{NEWER_SHA}/check-runs?check_name=webbpulse-terraform%2FExample-staging&"] = [answer]
+    step = run_supersede(tmp_path, fixture, STAGING_TURNS="true", WORKSPACES="Example-staging")
+    assert step.process.returncode == 0, step.log
+    assert step.outputs.get("by") == (NEWER_SHA if replaced else None), step.log
+
+
+@pytest.mark.parametrize("workspaces", ["", "none", " , "])
+def test_without_a_named_workspace_no_terraform_run_is_read(tmp_path: Path, workspaces: str) -> None:
+    """A repository that declares no workspace has no apply to look for."""
+    fixture: dict[str, list[object]] = {
+        TARGET_COMMIT: [committed()],
+        DEPLOYS_SINCE: [{"workflow_runs": []}],
+        AHEAD_OF_TARGET: [branch_ahead(NEWER_SHA)],
+    }
+    step = run_supersede(tmp_path, fixture, STAGING_TURNS="true", WORKSPACES=workspaces)
+    assert step.outputs == {}, step.log
+    assert not any("/check-runs" in call for call in step.calls)
+
+
+@pytest.mark.parametrize("answer", [None, {"status": "ahead", "total_commits": 300, "commits": [{"sha": NEWER_SHA}]}])
+def test_an_unknown_set_of_newer_commits_never_keeps_a_pass(tmp_path: Path, answer: dict[str, object] | None) -> None:
+    """With turns on, a comparison that failed or was cut short may hide an apply."""
+    fixture: dict[str, list[object]] = {TARGET_COMMIT: [committed()], DEPLOYS_SINCE: [{"workflow_runs": []}]}
+    if answer is not None:
+        fixture[AHEAD_OF_TARGET] = [answer]
+    step = run_supersede(tmp_path, fixture, STAGING_TURNS="true", WORKSPACES="Example-staging")
+    assert step.process.returncode == 0, step.log
+    assert step.outputs["by"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("status", "conclusion", "event"),
+    [("in_progress", None, "push"), ("completed", "cancelled", "push"), ("completed", "failure", "push"), ("completed", "success", "pull_request")],
+)
+def test_with_turns_off_any_started_deploy_supersedes_without_reading_jobs(
+    tmp_path: Path, status: str, conclusion: str | None, event: str
+) -> None:
+    """A caller that never opted in keeps the rule it had: a started deploy of a newer commit replaces the environment."""
+    newer = {**deploy_run("Deploy Backend", NEWER_SHA, run_id=73, status=status, conclusion=conclusion), "event": event}
+    compared = f"repos/WebbPulse/Example/compare/{SHA}...{NEWER_SHA}"
+    step = run_supersede(tmp_path, {TARGET_COMMIT: [committed()], DEPLOYS_SINCE: [{"workflow_runs": [newer]}], compared: [{"status": "ahead"}]})
+    assert step.outputs == {"by": NEWER_SHA, "deploy": "Deploy Backend run 73"}
+    assert step.calls == [TARGET_COMMIT, f"{DEPLOYS_SINCE}&per_page=100", compared]
+
+
+def test_staging_turns_is_off_by_default_and_reaches_every_step_that_reads_it() -> None:
+    """No caller of the shared workflow changes behaviour without setting the input."""
+    steps = [decide_step(), suite_step("Check the backend serves the verified commit"), supersede_step()]
+    for step in steps:
+        declared = step["env"]
+        assert isinstance(declared, dict)
+        assert declared["STAGING_TURNS"] == "${{ inputs.staging-turns }}"
+    text = (ROOT / ".github/workflows/e2e.yml").read_text(encoding="utf-8")
+    assert text.count("${{ inputs.staging-turns }}") == len(steps)
+    block = text[text.index("      staging-turns:\n") :]
+    assert "default: false" in block[: block.index("      production-branch:\n")]
 
 
 @pytest.mark.parametrize("relation", ["behind", "diverged", "identical"])
@@ -2412,6 +2701,7 @@ def run_deploy_check(
         "DEPLOY_WORKFLOWS": NAMES,
         "HEALTH_PATH": "/health",
         "BACKEND_DEPLOY_WORKFLOW": "",
+        "STAGING_TURNS": "false",
         "ENFORCE": "false",
         "E2E_API_BASE_URL": "https://api.staging.example.com/",
         "TARGET_SHA": SHA,
@@ -2517,6 +2807,30 @@ def test_deploy_check_fails_on_a_pending_deploy_when_enforced(tmp_path: Path) ->
     check = run_deploy_check(tmp_path, {"commit": SHA}, {PENDING_ON_TARGET: runs(pending)}, ENFORCE="true")
     assert check.process.returncode == 1
     assert "::error::Deploy Backend run 9 is still in_progress" in check.log
+
+
+def test_deploy_check_ignores_a_held_newer_backend_when_turns_are_on(tmp_path: Path) -> None:
+    """A newer commit's backend held by its turn has shipped nothing, so the older commit still matches."""
+    backend = deployed("Deploy Backend", "success", run_id=4, finished="2026-12-09T10:00:00Z") | {
+        "head_sha": OTHER_SHA,
+        "created_at": "2026-12-09T09:50:00Z",
+    }
+    held = deployed("Deploy Backend", None, run_id=6, finished="2026-12-09T10:30:00Z") | {
+        "head_sha": "d" * 40,
+        "created_at": "2026-12-09T10:20:00Z",
+    }
+    fixture: dict[str, object] = {
+        PENDING_ON_TARGET: runs(),
+        f"repos/WebbPulse/Example/compare/{OTHER_SHA}...{SHA}": {"status": "ahead"},
+        f"repos/WebbPulse/Example/commits?sha={SHA}": [{"sha": SHA}, {"sha": OTHER_SHA}],
+        BACKEND_ON_BRANCH: runs(held, backend),
+    }
+    check = run_deploy_check(
+        tmp_path, {"commit": OTHER_SHA}, fixture, ENFORCE="true", BACKEND_DEPLOY_WORKFLOW="Deploy Backend", STAGING_TURNS="true"
+    )
+    assert check.process.returncode == 0, check.log
+    assert check.outputs == {"findings": ""}
+    assert "had nothing newer to ship" in check.log
 
 
 def test_deploy_check_accepts_a_backend_that_had_nothing_newer_to_ship(tmp_path: Path) -> None:

@@ -2441,7 +2441,8 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `environment` | string | `""` | `staging` or `production`. Empty derives it from the deployed branch. |
 | `sha` | string | `""` | Commit the check run lands on. Empty lets the gate resolve it. When set, it must be a full 40 character lowercase sha already on the branch the run is for, or the gate fails before anything else runs. Since 3.81.0 (SEC-45). |
 | `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. On a `push` run, any of them having a run on the commit, or having push filters that match the pushed diff, makes the push run yield; with neither, the push run owns the suite and verifies what is already deployed. Empty disables the sibling wait. |
-| `newest-commit-only` | boolean | `false` | Staging only, with `deploy-workflows` set: verify only the newest commit on the branch and never hold a runner waiting for a deploy. See [Newest commit only](#newest-commit-only). The template sets it. Since 3.131.0 (PLAT-708) |
+| `newest-commit-only` | boolean | `false` | Staging only, with `deploy-workflows` set: verify only the newest commit on the branch and never hold a runner waiting for a deploy. See [Newest commit only](#newest-commit-only). The template sets it. Leave it off with `staging-turns: true`: this mode yields while any listed deploy on the branch is unfinished, a held one included, so the suite the turn waits for never starts. Since 3.131.0 (PLAT-708) |
+| `staging-turns` | boolean | `false` | Set `true` when every listed deploy workflow runs [`staging-turn.yml`](#staging-turnyml) before its other jobs: a newer commit's deploy that is still held then neither delays nor supersedes the suite, a newer commit's Terraform run supersedes it, and a push run yields while an older commit's deploy is unfinished. Leave `newest-commit-only` off with it. Off, every rule is as it was before. Since 3.200.0 (PLAT-1076). |
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
 | `read-only-signed-in` | boolean | `false` | Let a read-only run on `main` in the `production` Environment sign in for the tests marked `e2e_signed_in_read_only`. Sets `E2E_READ_ONLY_SIGNED_IN`. See **Signed-in read-only on main** above. Since 3.143.0 (PLAT-752). |
@@ -2988,7 +2989,20 @@ the branch head always gets a real result. A cancelled suite stays `cancelled`. 
 leaves a warning and keeps the suite's result. This replaces a per-environment
 `cancel-in-progress` group, which would cancel the older suite only once the newer commit's
 e2e run started, after its deploys finished, and would reintroduce the displacement the
-per-commit group avoids. Since 3.93.0 (PLAT-581).
+per-commit group avoids. Since 3.93.0 (PLAT-581). With `staging-turns: true`
+(since 3.200.0, PLAT-1076) a newer run that did not succeed counts only once a job other than its
+[`staging-turn.yml`](#staging-turnyml) checks has started, so a deploy still held by its turn,
+or cancelled before it, leaves the suite's result alone. The jobs of every attempt count, so a
+re-run held by its turn still counts when an earlier attempt changed staging. An unknown job, a
+failed read or a run of more than 100 jobs counts as a change. The plane applies a commit's
+Terraform on merge, before its deploy gets a turn, so a `webbpulse-terraform/<workspace>` run of a
+newer commit on any `terraform-workspaces` entry supersedes the suite too, unless it is still
+queued, planned no changes, was discarded or gave way to a newer commit.
+
+With that input the push gate looks only at deploys of older commits, because a newer one may be
+holding for this very suite. It yields without a check run as soon as it finds an unfinished one,
+since a turn can hold it for an hour and staging lacks that commit until then. The caller's
+`workflow_run` job must then verify the branch head once that deploy settles.
 
 **Which check suite the check lands in.** The suite job publishes `e2e (<environment>)` through
 the Checks API with the job's `github.token`, and GitHub files that check run into the oldest
@@ -3953,6 +3967,65 @@ variable in `known-secret-env` covers the artifacts.
 when the copy differs from that commit and warns when webbpulse's `main` has moved on.
 
 ---
+
+## `actions/staging-turn`
+
+A composite action that judges once whether a push deploy to `staging` must hold, and writes
+`held`. [`staging-turn.yml`](#staging-turnyml) runs it; call that workflow rather than the action.
+
+- **What holds a deploy:** an unfinished run, on one of the last 99 commits before the deployed
+  one, of a workflow named in the repository's `e2e.yml` `workflow_run` trigger; an unfinished
+  `e2e (staging)` check on the newest of those commits that is live, or on a later one that
+  deploys nothing (at most 30 commits are read); and, after such a deploy lands, the check its
+  suite is about to open, for 6 minutes or for as long as an `e2e.yml` run started since then is
+  still queued or running.
+- **What it lets past:** a deploy whose commit already has another listed deploy live, because the
+  older commit is gone from staging by then; and an older frontend deploy that is waiting for this
+  very backend, because the backend run it needs was cancelled or failed.
+- **What it ignores:** newer commits, deploys of the same commit and `pull_request` runs, so two
+  deploys never hold each other.
+- **It never fails a deploy.** On the last check, or at once when GitHub refuses a read, it
+  prints a warning and the deploy goes ahead.
+
+## `staging-turn.yml`
+
+Holds a push deploy to `staging` until the suite verifying an older commit has finished. Since
+3.200.0 (PLAT-1076). Without it, steady merges replaced the environment under every suite, no
+commit ever got a verdict and no release was cut.
+
+```yaml
+jobs:
+  turn:
+    permissions:
+      contents: read
+    uses: WebbPulse/.github/.github/workflows/staging-turn.yml@v3
+
+  deploy:
+    needs: turn
+    uses: WebbPulse/.github/.github/workflows/lambda-api-deploy.yml@v3
+```
+
+- **Every job that can start first must need it**, directly or through another job. The suite's
+  supersede step treats any other started job as a change to staging.
+- **Set `staging-turns: true` on `e2e.yml` too.** Without it a held deploy still delays and
+  supersedes the suite.
+- **Leave `newest-commit-only` off on `e2e.yml`.** The template sets it, so remove it. That mode
+  yields while any listed deploy on the branch is unfinished, including a held newer one. The
+  older commit's suite then never starts, and the turn lets the newer deploy go after about 6
+  minutes.
+- **A held deploy uses no runner.** One check runs at once. While it holds, up to six more
+  follow, each behind the `staging-turn` GitHub Environment's 10-minute wait timer, so a check
+  takes a runner for seconds and a deploy waits about an hour at most.
+- **Declare the environment first.** WebbPulse-Platform owns it: a wait timer of 10, `staging` as
+  the only branch, no variables or secrets. Without the timer the checks run back to back and
+  the deploy goes ahead with a warning.
+- **Only the newest deploy is kept.** The caller's per-branch `concurrency` group lets one deploy
+  run and keeps only the newest behind it.
+- **Elsewhere it is free at once.** Off a push to `staging` the first check succeeds without
+  judging, so production and hand-dispatched deploys go straight on.
+
+It needs only `contents: read` in a public repository. A private caller needs `actions: read`
+and `checks: read` too, which `staging-turn-check.yml` does not request yet.
 
 ## `actions/all-needs-passed`
 
