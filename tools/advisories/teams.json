@@ -1,0 +1,16 @@
+{
+  "default": "01M3KD7ZV0PV4AR4EJGF21YGJA",
+  "teams": {
+    "WebbPulse/CarModPicker": "01M3GVKZ5QW31WMAGV3WPKM48D",
+    "WebbPulse/Flagvane": "01M9CSN7R1N4VB9JGD1ENMXF3X",
+    "WebbPulse/Omnissiah": "01M9A8WSS5ADSS73RS83T9KJR8",
+    "WebbPulse/Spanwake": "01M9CW02XFAF3C8247Z0E36E87",
+    "WebbPulse/Standupless": "01M3KD7Y2K4GA0P5ZQ82SYR39A",
+    "WebbPulse/Watchlamp": "01M9CSN91XDARWMDQKV2MHENA8",
+    "WebbPulse/Waxtrail": "01M9CSNAB91GRX5N3S30DEDYPZ",
+    "WebbPulse/WebbPulse-Portfolio": "01M3KD81QX30NP2HVVG12Q2C9J",
+    "WebbPulse/WebbPulse-Site": "01M3NR8385E3TVAA2C65CZEKD1",
+    "WebbPulse/WebbPulse-Terraform": "01M3KD7YW20EYYDSK0K1PDM6BJ",
+    "WebbPulse/terraform-provider-webbpulse": "01M3KD7YW20EYYDSK0K1PDM6BJ"
+  }
+}
