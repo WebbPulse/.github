@@ -956,7 +956,7 @@ jobs:
           selection="${ImageOS:-unknown}-${RUNNER_ARCH}-${PLAYWRIGHT_VERSION}-${BROWSER}${CHANNEL:+-$CHANNEL}-with-${sorted// /+}"
           {
             echo "names=$sorted"
-            echo "browsers-key=playwright-browsers-${selection}"
+            echo "browsers-prefix=playwright-browsers-${selection}-"
             echo "packages-prefix=playwright-packages-${selection}-"
           } >> "$GITHUB_OUTPUT"
 
@@ -973,7 +973,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ steps.extra-browsers.outputs.browsers-key }}
+          key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.extra-browsers.outputs.browsers-prefix }}
 
       - name: Restore the browsers' system packages
         id: browser-packages
@@ -1028,37 +1029,55 @@ jobs:
           fi
 
       - name: Install the extra browsers
+        id: extra-install
         if: steps.extra-browsers.outputs.names != ''
         working-directory: ${{ inputs.working-directory }}
         env:
           NAMES: ${{ steps.extra-browsers.outputs.names }}
+          BROWSER: ${{ inputs.browser }}
+          CHANNEL: ${{ inputs.browser-channel }}
+          MATCHED_KEY: ${{ steps.browsers-cache.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           read -ra names <<< "$NAMES"
-          python -m playwright install --with-deps "${names[@]}"
-          python - "${names[@]}" <<'PY'
+          launch_all() {
+            python - "$BROWSER" "${names[@]}" <<'PY'
           """Launch each browser, so one that is missing fails the job instead of skipping its tests."""
 
+          import os
           import sys
 
           from playwright.sync_api import sync_playwright
 
+          channel = os.environ["CHANNEL"].strip().lower() or None
           with sync_playwright() as playwright:
-              for name in sys.argv[1:]:
-                  browser = getattr(playwright, name).launch()
+              for position, name in enumerate(sys.argv[1:]):
+                  browser = getattr(playwright, name).launch(channel=channel if position == 0 else None)
                   browser.new_page().goto("about:blank")
                   print(f"{name} {browser.version} launches")
                   browser.close()
           PY
+          }
+          save=false
+          if [ -z "$MATCHED_KEY" ]; then
+            save=true
+          fi
+          python -m playwright install --with-deps "${names[@]}"
+          if ! launch_all; then
+            echo "::warning::A browser did not launch, so the browsers are downloaded again. Restored cache: ${MATCHED_KEY:-none}. The next push run that downloads them saves a fresh copy."
+            save=true
+            rm -rf "$HOME/.cache/ms-playwright"
+            python -m playwright install --with-deps "$BROWSER" "${names[@]}"
+            launch_all
+          fi
+          echo "save=$save" >> "$GITHUB_OUTPUT"
 
       - name: Save the cache of several browsers
-        if: >-
-          steps.extra-browsers.outputs.names != '' && steps.browsers-cache.outputs.cache-hit != 'true'
-          && github.event_name == 'push'
+        if: steps.extra-install.outputs.save == 'true' && github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ steps.extra-browsers.outputs.browsers-key }}
+          key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Collect the browsers' system packages
         id: collected-packages
