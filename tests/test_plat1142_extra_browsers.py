@@ -1,4 +1,4 @@
-"""Behaviour of the extra-browsers input and its browser cache on e2e-local.yml."""
+"""Behaviour of the extra-browsers input on e2e-local.yml."""
 
 from __future__ import annotations
 
@@ -18,9 +18,6 @@ READ = "Read the extra browsers"
 BROWSER_CACHE = "Restore the playwright browser cache"
 INSTALL_MAIN = "Install the browser"
 INSTALL = "Install the extra browsers"
-RESTORE_BROWSERS = "Restore the cache of several browsers"
-SAVE_BROWSERS = "Save the cache of several browsers"
-BROWSERS_PREFIX = "playwright-browsers-ubuntu24-X64-1.50.0-chromium-with-webkit-"
 
 
 @dataclass(frozen=True)
@@ -62,18 +59,6 @@ def step(name: str) -> dict[str, object]:
         The step definition.
     """
     return next(candidate for candidate in steps() if candidate.get("name") == name)
-
-
-def settings(name: str) -> dict[str, str]:
-    """Read a step's `with` block.
-
-    Args:
-        name: The step's name.
-
-    Returns:
-        The action inputs.
-    """
-    return cast("dict[str, str]", step(name)["with"])
 
 
 def stub(tmp_path: Path, name: str, body: str) -> None:
@@ -126,14 +111,13 @@ def run(tmp_path: Path, name: str, env: dict[str, str]) -> Outcome:
     return Outcome(result.returncode, {key: value for key, value in pairs}, result.stdout + result.stderr)
 
 
-def read(tmp_path: Path, extra: str, *, version: str = "1.50.0", channel: str = "") -> Outcome:
+def read(tmp_path: Path, extra: str, *, version: str = "1.50.0") -> Outcome:
     """Run the step that reads the input, with chromium as the main browser.
 
     Args:
         tmp_path: The test's scratch directory.
         extra: The extra-browsers input.
         version: The installed Playwright version, empty when it is missing.
-        channel: The browser-channel input.
 
     Returns:
         The finished run.
@@ -143,11 +127,8 @@ def read(tmp_path: Path, extra: str, *, version: str = "1.50.0", channel: str = 
         READ,
         {
             "BROWSER": "chromium",
-            "CHANNEL": channel,
             "EXTRA_BROWSERS": extra,
             "PLAYWRIGHT_VERSION": version,
-            "ImageOS": "ubuntu24",
-            "RUNNER_ARCH": "X64",
         },
     )
 
@@ -158,15 +139,7 @@ def test_the_input_is_off_by_default() -> None:
     extra = document.get("on", document.get(True))["workflow_call"]["inputs"]["extra-browsers"]
     assert (extra["type"], extra["required"], extra["default"]) == ("string", False, "")
     assert step(READ)["if"] == "inputs.extra-browsers != ''"
-    for name in (RESTORE_BROWSERS, INSTALL):
-        assert step(name)["if"] == "steps.extra-browsers.outputs.names != ''"
-
-
-def test_the_combined_cache_step_is_skipped_with_extra_browsers() -> None:
-    """That step saves in any run, so it serves only callers that name no extra browser."""
-    condition = cast("str", step(BROWSER_CACHE)["if"])
-    assert condition.endswith("&& steps.extra-browsers.outputs.names == ''")
-    assert "extra-browsers" not in settings(BROWSER_CACHE)["key"]
+    assert step(INSTALL)["if"] == "steps.extra-browsers.outputs.names != ''"
 
 
 @pytest.mark.parametrize("extra", ["webkit", " WebKit ", "chromium, webkit", "webkit\nwebkit"])
@@ -174,22 +147,12 @@ def test_names_are_normalised(tmp_path: Path, extra: str) -> None:
     """Case, separators, repeats and the main browser do not change what is installed."""
     result = read(tmp_path, extra)
     assert result.returncode == 0, result.text
-    assert result.outputs == {"names": "webkit", "browsers-prefix": BROWSERS_PREFIX}
+    assert result.outputs == {"names": "webkit"}
 
 
-def test_the_order_of_names_does_not_change_the_keys(tmp_path: Path) -> None:
-    """Two callers naming the same browsers share one cache."""
-    first = read(tmp_path, "webkit,firefox", channel="chromium").outputs
-    assert first == read(tmp_path, "firefox webkit", channel="chromium").outputs
-    assert first["names"] == "firefox webkit"
-    assert first["browsers-prefix"].endswith("-chromium-chromium-with-firefox+webkit-")
-
-
-def test_one_selection_never_matches_the_cache_of_another(tmp_path: Path) -> None:
-    """The cache is restored by prefix, so no prefix may begin another selection's key."""
-    one = read(tmp_path, "firefox").outputs["browsers-prefix"]
-    two = read(tmp_path, "firefox webkit").outputs["browsers-prefix"]
-    assert not two.startswith(one)
+def test_several_names_are_all_installed(tmp_path: Path) -> None:
+    """Every named browser is kept, in a fixed order."""
+    assert read(tmp_path, "webkit,firefox").outputs == {"names": "firefox webkit"}
 
 
 def test_naming_only_the_main_browser_adds_nothing(tmp_path: Path) -> None:
@@ -215,84 +178,46 @@ def test_a_missing_playwright_fails_the_job(tmp_path: Path) -> None:
     assert "::error::" in result.text
 
 
-def install(
-    tmp_path: Path, *, install_status: int = 0, failed_launches: int = 0, matched: str = BROWSERS_PREFIX + "1-1"
-) -> tuple[Outcome, list[str]]:
-    """Run the install step with a python stand-in, over a browser folder restored from the cache.
+def install(tmp_path: Path, *, install_status: int = 0, launch_status: int = 0) -> tuple[Outcome, list[str]]:
+    """Run the install step with a python stand-in.
 
     Args:
         tmp_path: The test's scratch directory.
-        install_status: The exit status of every install.
-        failed_launches: How many launch checks fail before one passes.
-        matched: The key of the browser cache restored earlier, empty on a miss.
+        install_status: The exit status of the install.
+        launch_status: The exit status of the launch check.
 
     Returns:
         The finished run and the arguments of each python call.
     """
     log = tmp_path / "calls"
-    launches = tmp_path / "launches"
-    restored = tmp_path / ".cache" / "ms-playwright"
-    restored.mkdir(parents=True)
-    (restored / "damaged").touch()
     stub(
         tmp_path,
         "python",
         f'''echo "$*" >> "{log}"
 if [ "$1" = -m ]; then exit {install_status}; fi
 cat > /dev/null
-echo x >> "{launches}"
-[ "$(wc -l < "{launches}")" -gt {failed_launches} ]''',
+exit {launch_status}''',
     )
-    outcome = run(
-        tmp_path, INSTALL, {"NAMES": "firefox webkit", "BROWSER": "chromium", "CHANNEL": "", "MATCHED_KEY": matched}
-    )
+    outcome = run(tmp_path, INSTALL, {"NAMES": "firefox webkit", "BROWSER": "chromium", "CHANNEL": ""})
     return outcome, log.read_text(encoding="utf-8").splitlines()
 
 
 EXTRA_INSTALL = "-m playwright install --with-deps firefox webkit"
-FULL_INSTALL = "-m playwright install --with-deps chromium firefox webkit"
 LAUNCH = "- chromium firefox webkit"
 
 
-def test_a_sound_cache_is_kept(tmp_path: Path) -> None:
-    """Every browser launches, the main one included, so nothing is downloaded again."""
+def test_every_browser_is_launched_after_the_install(tmp_path: Path) -> None:
+    """The main browser is launched too, since the suite uses it."""
     outcome, calls = install(tmp_path)
     assert outcome.returncode == 0, outcome.text
     assert calls == [EXTRA_INSTALL, LAUNCH]
-    assert outcome.outputs == {"save": "false"}
-    assert (tmp_path / ".cache" / "ms-playwright" / "damaged").exists()
 
 
-def test_a_damaged_cache_falls_back_to_a_clean_install(tmp_path: Path) -> None:
-    """Playwright skips a browser marked as installed, so the folder is removed first."""
-    outcome, calls = install(tmp_path, failed_launches=1)
-    assert outcome.returncode == 0, outcome.text
-    assert calls == [EXTRA_INSTALL, LAUNCH, FULL_INSTALL, LAUNCH]
-    assert not (tmp_path / ".cache" / "ms-playwright").exists()
-    assert "::warning::" in outcome.text
-    assert BROWSERS_PREFIX + "1-1" in outcome.text
-
-
-def test_a_push_saves_the_repaired_browsers_and_a_pull_request_does_not(tmp_path: Path) -> None:
-    """The repair asks for a save, and the save step also needs a push."""
-    outcome, _ = install(tmp_path, failed_launches=1)
-    assert outcome.outputs == {"save": "true"}
-    assert step(SAVE_BROWSERS)["if"] == "steps.extra-install.outputs.save == 'true' && github.event_name == 'push'"
-
-
-def test_a_cache_miss_asks_for_a_save(tmp_path: Path) -> None:
-    """The first push run fills the cache."""
-    outcome, calls = install(tmp_path, matched="")
-    assert outcome.outputs == {"save": "true"}
-    assert calls == [EXTRA_INSTALL, LAUNCH]
-
-
-def test_a_browser_that_never_launches_fails_the_job(tmp_path: Path) -> None:
-    """A clean install gets one try, then the job fails."""
-    outcome, calls = install(tmp_path, failed_launches=2)
+def test_a_browser_that_does_not_launch_fails_the_job(tmp_path: Path) -> None:
+    """Its tests would otherwise skip and the job would pass without them."""
+    outcome, _ = install(tmp_path, launch_status=1)
     assert outcome.returncode != 0
-    assert outcome.outputs == {}
-    assert calls.count(LAUNCH) == 2
+    assert "continue-on-error" not in step(INSTALL)
 
 
 def test_a_failed_install_fails_the_job(tmp_path: Path) -> None:
@@ -300,7 +225,6 @@ def test_a_failed_install_fails_the_job(tmp_path: Path) -> None:
     outcome, calls = install(tmp_path, install_status=1)
     assert outcome.returncode != 0
     assert calls == [EXTRA_INSTALL]
-    assert "continue-on-error" not in step(INSTALL)
 
 
 def test_the_launch_check_gives_the_main_browser_its_channel() -> None:
@@ -312,42 +236,24 @@ def test_the_launch_check_gives_the_main_browser_its_channel() -> None:
     assert cast("dict[str, str]", step(INSTALL)["env"])["CHANNEL"] == "${{ inputs.browser-channel }}"
 
 
-def test_every_cache_step_for_extra_browsers_is_split() -> None:
-    """The combined action saves at the end of any job, so only the older step may use it."""
-    combined = [candidate for candidate in steps() if str(candidate.get("uses", "")).startswith("actions/cache@")]
+def test_nothing_is_cached_with_extra_browsers() -> None:
+    """Caching made these jobs slower, and apt trusts a package in its archive folder on size alone."""
     touching = [
-        candidate.get("name")
-        for candidate in combined
-        if "playwright" in cast("dict[str, str]", candidate["with"])["path"]
-    ]
-    assert touching == [BROWSER_CACHE]
-    assert cast("str", step(RESTORE_BROWSERS)["uses"]).startswith("actions/cache/restore@")
-    assert cast("str", step(SAVE_BROWSERS)["uses"]).startswith("actions/cache/save@")
-    assert settings(SAVE_BROWSERS)["path"] == settings(RESTORE_BROWSERS)["path"]
-
-
-def test_no_system_package_is_cached() -> None:
-    """Apt trusts a package already in its archive folder on size alone, so none may come from a cache."""
-    cached = [
-        cast("dict[str, str]", candidate["with"])["path"]
+        candidate
         for candidate in steps()
         if str(candidate.get("uses", "")).startswith("actions/cache")
+        and any(
+            word in cast("dict[str, str]", candidate["with"])["path"] for word in ("playwright", "packages", "/apt")
+        )
     ]
-    assert cached
-    assert not [path for path in cached if "packages" in path or "/apt" in path]
+    assert [candidate.get("name") for candidate in touching] == [BROWSER_CACHE]
+    assert cast("str", touching[0]["if"]).endswith("&& steps.extra-browsers.outputs.names == ''")
     scripts = [str(candidate.get("run", "")) for candidate in steps()]
     assert not [script for script in scripts if "/var/cache/apt" in script or ".deb" in script]
 
 
-def test_a_repaired_browser_cache_can_replace_a_damaged_one() -> None:
-    """A saved cache cannot be overwritten, so each save has its own key and the newest is restored."""
-    prefix = "${{ steps.extra-browsers.outputs.browsers-prefix }}"
-    assert settings(RESTORE_BROWSERS)["restore-keys"] == prefix
-    assert settings(SAVE_BROWSERS)["key"] == prefix + "${{ github.run_id }}-${{ github.run_attempt }}"
-
-
 def test_the_steps_run_in_order() -> None:
-    """The cache is restored before any install and saved after the launch check."""
+    """The input is read before any install, and the main browser is installed before the launch check."""
     names = [candidate.get("name") for candidate in steps()]
-    positions = [names.index(name) for name in (READ, RESTORE_BROWSERS, INSTALL_MAIN, INSTALL, SAVE_BROWSERS)]
+    positions = [names.index(name) for name in (READ, INSTALL_MAIN, INSTALL)]
     assert positions == sorted(positions)

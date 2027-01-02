@@ -186,8 +186,8 @@ on:
         description: >-
           More Playwright browsers to install beside `browser`, from chromium, firefox and webkit,
           separated by commas or whitespace. Each is launched once before the suite, and the job
-          fails if one cannot be installed or launched. The browsers are cached. Empty installs only
-          `browser`.
+          fails if one cannot be installed or launched. With any set, no browser is cached. Empty
+          installs only `browser`.
         type: string
         required: false
         default: ""
@@ -926,7 +926,6 @@ jobs:
         if: inputs.extra-browsers != ''
         env:
           BROWSER: ${{ inputs.browser }}
-          CHANNEL: ${{ inputs.browser-channel }}
           EXTRA_BROWSERS: ${{ inputs.extra-browsers }}
           PLAYWRIGHT_VERSION: ${{ steps.playwright-version.outputs.version }}
         run: |
@@ -953,11 +952,7 @@ jobs:
             exit 0
           fi
           sorted=$(printf '%s\n' "${names[@]}" | sort -u | paste -sd ' ' -)
-          selection="${ImageOS:-unknown}-${RUNNER_ARCH}-${PLAYWRIGHT_VERSION}-${BROWSER}${CHANNEL:+-$CHANNEL}-with-${sorted// /+}"
-          {
-            echo "names=$sorted"
-            echo "browsers-prefix=playwright-browsers-${selection}-"
-          } >> "$GITHUB_OUTPUT"
+          echo "names=$sorted" >> "$GITHUB_OUTPUT"
 
       - name: Check the runner has the Ubuntu package archive
         if: steps.playwright-version.outputs.version != ''
@@ -985,15 +980,6 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ms-playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}-${{ inputs.browser }}${{ inputs.browser-channel != '' && format('-{0}', inputs.browser-channel) || '' }}
 
-      - name: Restore the cache of several browsers
-        id: browsers-cache
-        if: steps.extra-browsers.outputs.names != ''
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: ${{ steps.extra-browsers.outputs.browsers-prefix }}
-
       - name: Install the browser
         if: steps.playwright-version.outputs.version != ''
         working-directory: ${{ inputs.working-directory }}
@@ -1017,19 +1003,17 @@ jobs:
           fi
 
       - name: Install the extra browsers
-        id: extra-install
         if: steps.extra-browsers.outputs.names != ''
         working-directory: ${{ inputs.working-directory }}
         env:
           NAMES: ${{ steps.extra-browsers.outputs.names }}
           BROWSER: ${{ inputs.browser }}
           CHANNEL: ${{ inputs.browser-channel }}
-          MATCHED_KEY: ${{ steps.browsers-cache.outputs.cache-matched-key }}
         run: |
           set -euo pipefail
           read -ra names <<< "$NAMES"
-          launch_all() {
-            python - "$BROWSER" "${names[@]}" <<'PY'
+          python -m playwright install --with-deps "${names[@]}"
+          python - "$BROWSER" "${names[@]}" <<'PY'
           """Launch each browser, so one that is missing fails the job instead of skipping its tests."""
 
           import os
@@ -1045,27 +1029,6 @@ jobs:
                   print(f"{name} {browser.version} launches")
                   browser.close()
           PY
-          }
-          save=false
-          if [ -z "$MATCHED_KEY" ]; then
-            save=true
-          fi
-          python -m playwright install --with-deps "${names[@]}"
-          if ! launch_all; then
-            echo "::warning::A browser did not launch, so the browsers are downloaded again. Restored cache: ${MATCHED_KEY:-none}. The next push run that downloads them saves a fresh copy."
-            save=true
-            rm -rf "$HOME/.cache/ms-playwright"
-            python -m playwright install --with-deps "$BROWSER" "${names[@]}"
-            launch_all
-          fi
-          echo "save=$save" >> "$GITHUB_OUTPUT"
-
-      - name: Save the cache of several browsers
-        if: steps.extra-install.outputs.save == 'true' && github.event_name == 'push'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/ms-playwright
-          key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Resolve the page-load budget
         id: page-budget-setup
