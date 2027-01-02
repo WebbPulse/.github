@@ -5171,7 +5171,8 @@ checker reads those two presets from [`actions/standards/presets/`](../../action
 in its own checkout and downloads nothing, so an outage of the raw file host cannot fail
 it. A version it does not ship is a `floor` finding on the standards file, never a pass.
 To ship a newer one, run `python3 actions/standards/sync_presets.py --write` here and
-release; this repository's CI compares every shipped version with its webbpulse-python tag.
+release; this repository's CI compares every shipped version with its webbpulse-python tag,
+and [`preset-monitor.yml`](#preset-monitoryml) reports a release that is not shipped yet.
 `[license] header` declares the comment lines a file may
 open with. Each `[[allow]]` entry excuses one rule on a path glob, optionally only for
 findings whose message contains `contains`, until `expires`, which is at most 90 days out.
@@ -5622,6 +5623,28 @@ the repository's own token (`contents: read`, `actions: read`). A mismatch is re
 minute apart, so a release landing at that moment is not reported, then fails the job and
 writes both commits and the release run to the step summary. It samples once an hour, so a
 tag moved and put back between two runs is not seen.
+
+## `preset-monitor.yml`
+
+Not reusable: it runs only in this repository, daily and on `workflow_dispatch`, and only on
+`main` (PLAT-1143). It runs `sync_presets.py --require-all`, which fails when:
+
+- a webbpulse-python release is not in
+  [`actions/standards/presets/`](../../actions/standards/presets);
+- a shipped preset differs from its tag, or its tag is gone, so a moved tag is noticed;
+- the tags cannot be read, none is found, or the newest release publishes no preset.
+
+It is the backstop. The main control is the release step in webbpulse-python's README, where
+whoever releases syncs the presets. Pull requests here only warn about a missing version, so
+a webbpulse-python release never turns an unrelated pull request red.
+
+**The Platform (PLAT) orchestrator owns a red run.** It shows only in the Actions tab, on
+nobody's pull request. For a missing version, run
+`python3 actions/standards/sync_presets.py --write`, read the preset diff, open a pull request
+that calls out any loosened rule, and release. For a preset that differs from its tag, find
+out why the tag changed before syncing: `--write` would accept the new content.
+
+It has `contents: read` and no secret, and it never writes, pushes or opens anything.
 
 ## `release-freeze.yml`
 

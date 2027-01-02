@@ -166,6 +166,8 @@ secrets and behaviour.
   reports products that should be enrolled and are not.
 - [`major-tag-monitor.yml`](.github/workflows/README.md#major-tag-monitoryml) checks every
   hour that `v3` points at the newest release.
+- [`preset-monitor.yml`](.github/workflows/README.md#preset-monitoryml) checks every day that
+  each webbpulse-python release's presets are shipped with the Standards check.
 - [`sdk-release-tags.yml`](.github/workflows/README.md#sdk-release-tagsyml) creates
   Flagvane's SDK release tags.
 
