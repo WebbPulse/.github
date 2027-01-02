@@ -166,6 +166,8 @@ secrets and behaviour.
   reports products that should be enrolled and are not.
 - [`major-tag-monitor.yml`](.github/workflows/README.md#major-tag-monitoryml) checks every
   hour that `v3` points at the newest release.
+- [`advisory-watch.yml`](.github/workflows/README.md#advisory-watchyml) looks for known
+  advisories in every public repository's lockfiles and files a ticket for each.
 - [`sdk-release-tags.yml`](.github/workflows/README.md#sdk-release-tagsyml) creates
   Flagvane's SDK release tags.
 
