@@ -203,9 +203,10 @@ SHELLCHECK_FILE_SCOPE = re.compile(r"shellcheck\s+disable=")
 SHELL_SUFFIXES = frozenset({".sh", ".bash"})
 GENERATED_FILES = frozenset({".terraform.lock.hcl", "pnpm-lock.yaml"})
 GRADLE_WRAPPER = "gradlew"
-GRADLE_WRAPPER_SHA256 = frozenset(
-    {"b187b4c52e749f5760afdd6fadc31b2a98ad35fb249bf0dff03b72650f320409"}
-)
+GRADLE_WRAPPER_SHA256: Mapping[str, str] = {
+    "8.14": "b187b4c52e749f5760afdd6fadc31b2a98ad35fb249bf0dff03b72650f320409",
+    "9.8.2": "a5a5c199ba02189ae8c46a334223371a20599d9c298ef65e7540ede4a3f72d59",
+}
 CI_WORKFLOWS = frozenset(
     {
         PurePosixPath(".github/workflows/ci.yml"),
@@ -453,11 +454,12 @@ def is_gradle_wrapper(path: PurePosixPath, text: str) -> bool:
         text: The file's contents.
 
     Returns:
-        True when it is named `gradlew` and its SHA-256 is a known wrapper's.
+        True when it is named `gradlew` and its SHA-256 is one recorded for a
+        Gradle version.
 
     """
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    return path.name == GRADLE_WRAPPER and digest in GRADLE_WRAPPER_SHA256
+    return path.name == GRADLE_WRAPPER and digest in GRADLE_WRAPPER_SHA256.values()
 
 
 @dataclass(frozen=True)
