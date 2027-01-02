@@ -916,6 +916,24 @@ jobs:
         working-directory: ${{ inputs.playwright-uv-project }}
         run: uv sync --locked
 
+      - name: Check the runner has the Ubuntu package archive
+        run: |
+          set -euo pipefail
+          codename=$(lsb_release --codename --short)
+          for attempt in 1 2 3 4; do
+            targets=$(apt-get -o APT::Get::IndexTargets::ReleaseInfo=false indextargets "Created-By: Packages" "Release: $codename" "Component: universe") || targets=""
+            if [ -n "$targets" ]; then
+              echo "The Ubuntu $codename archive is configured (check $attempt of 4)."
+              exit 0
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              echo "No Ubuntu $codename archive is configured (check $attempt of 4). Checking again in 10 seconds."
+              sleep 10
+            fi
+          done
+          echo "::error::This runner has no Ubuntu $codename package archive configured, so the browsers' system packages cannot be installed. This is a fault of the runner, not of the change under test."
+          exit 1
+
       - name: Install Playwright browsers
         env:
           PLAYWRIGHT_BROWSERS: ${{ inputs.playwright-browsers }}

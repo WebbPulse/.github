@@ -960,6 +960,25 @@ jobs:
             echo "packages-prefix=playwright-packages-${selection}-"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Check the runner has the Ubuntu package archive
+        if: steps.playwright-version.outputs.version != ''
+        run: |
+          set -euo pipefail
+          codename=$(lsb_release --codename --short)
+          for attempt in 1 2 3 4; do
+            targets=$(apt-get -o APT::Get::IndexTargets::ReleaseInfo=false indextargets "Created-By: Packages" "Release: $codename" "Component: universe") || targets=""
+            if [ -n "$targets" ]; then
+              echo "The Ubuntu $codename archive is configured (check $attempt of 4)."
+              exit 0
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              echo "No Ubuntu $codename archive is configured (check $attempt of 4). Checking again in 10 seconds."
+              sleep 10
+            fi
+          done
+          echo "::error::This runner has no Ubuntu $codename package archive configured, so the browsers' system packages cannot be installed. This is a fault of the runner, not of the change under test."
+          exit 1
+
       - name: Restore the playwright browser cache
         if: steps.playwright-version.outputs.version != '' && steps.extra-browsers.outputs.names == ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
