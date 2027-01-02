@@ -14,7 +14,7 @@ import yaml
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 CHECK = "Check the runner has the Ubuntu package archive"
 INSTALLS = {
-    "e2e-local.yml": ["Check the cached system packages", "Install the browser", "Install the extra browsers"],
+    "e2e-local.yml": ["Install the browser", "Install the extra browsers"],
     "e2e.yml": ["Install the browser"],
     "typescript-ci.yml": ["Install Playwright browsers"],
 }

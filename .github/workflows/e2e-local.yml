@@ -186,8 +186,8 @@ on:
         description: >-
           More Playwright browsers to install beside `browser`, from chromium, firefox and webkit,
           separated by commas or whitespace. Each is launched once before the suite, and the job
-          fails if one cannot be installed or launched. They are cached with their system packages. Empty
-          installs only `browser`.
+          fails if one cannot be installed or launched. The browsers are cached. Empty installs only
+          `browser`.
         type: string
         required: false
         default: ""
@@ -957,7 +957,6 @@ jobs:
           {
             echo "names=$sorted"
             echo "browsers-prefix=playwright-browsers-${selection}-"
-            echo "packages-prefix=playwright-packages-${selection}-"
           } >> "$GITHUB_OUTPUT"
 
       - name: Check the runner has the Ubuntu package archive
@@ -994,36 +993,6 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ steps.extra-browsers.outputs.browsers-prefix }}
-
-      - name: Restore the browsers' system packages
-        id: browser-packages
-        if: steps.extra-browsers.outputs.names != ''
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/playwright-packages
-          key: ${{ steps.extra-browsers.outputs.packages-prefix }}${{ github.run_id }}
-          restore-keys: ${{ steps.extra-browsers.outputs.packages-prefix }}
-
-      - name: Check the cached system packages
-        if: steps.browser-packages.outputs.cache-matched-key != ''
-        env:
-          APT_ARCHIVES: /var/cache/apt/archives
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          apt-cache dumpavail | sed -n 's/^SHA256: //p' | sort -u > "$RUNNER_TEMP/known-packages"
-          kept=0
-          dropped=0
-          while IFS= read -r -d '' package; do
-            digest=$(sha256sum < "$package")
-            if grep -qxF "${digest%% *}" "$RUNNER_TEMP/known-packages"; then
-              sudo install -m 0644 "$package" "$APT_ARCHIVES/"
-              kept=$((kept + 1))
-            else
-              dropped=$((dropped + 1))
-            fi
-          done < <(find "$HOME/.cache/playwright-packages" -maxdepth 1 -type f -name '*.deb' -print0)
-          echo "$kept cached packages match Ubuntu's package index; $dropped do not and are not used."
 
       - name: Install the browser
         if: steps.playwright-version.outputs.version != ''
@@ -1097,36 +1066,6 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Collect the browsers' system packages
-        id: collected-packages
-        if: steps.extra-browsers.outputs.names != '' && github.event_name == 'push'
-        env:
-          APT_ARCHIVES: /var/cache/apt/archives
-          MATCHED_KEY: ${{ steps.browser-packages.outputs.cache-matched-key }}
-          PREFIX: ${{ steps.extra-browsers.outputs.packages-prefix }}
-        run: |
-          set -euo pipefail
-          packages="$HOME/.cache/playwright-packages"
-          rm -rf "$packages"
-          mkdir -p "$packages"
-          find "$APT_ARCHIVES" -maxdepth 1 -type f -name '*.deb' -exec cp {} "$packages/" \;
-          if [ -z "$(ls -A "$packages")" ]; then
-            echo "No system package was downloaded, so there is nothing to save."
-            exit 0
-          fi
-          digest=$(cd "$packages" && sha256sum -- *.deb | sha256sum)
-          key="${PREFIX}${digest%% *}"
-          if [ "$key" != "$MATCHED_KEY" ]; then
-            echo "key=$key" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Save the browsers' system packages
-        if: steps.collected-packages.outputs.key != '' && github.event_name == 'push'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/playwright-packages
-          key: ${{ steps.collected-packages.outputs.key }}
 
       - name: Resolve the page-load budget
         id: page-budget-setup
