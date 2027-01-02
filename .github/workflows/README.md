@@ -5622,22 +5622,23 @@ tag moved and put back between two runs is not seen.
 ## `advisory-watch.yml`
 
 Not reusable: it runs only in this repository, every six hours and on `workflow_dispatch`, and
-only on `main`. Since 3.201.0 (PLAT-1107). It finds a newly published advisory before an
+only on `main`. Since 3.205.0 (PLAT-1107). It finds a newly published advisory before an
 unrelated pull request does, and gives it a ticket.
 
 It reads every `uv.lock`, `package-lock.json` and `pnpm-lock.yaml` on the default branch and
 on `staging` of every public repository in the organisation, and looks each package version
 up in [OSV](https://osv.dev), which carries the GitHub advisories `npm audit` and `pnpm audit`
 use and the PyPI ones `pip-audit` uses. It installs nothing. Packages from our own registry,
-git or a path are left out. A private repository is not covered, because the workflow's own
-token cannot read one.
+git or a path are left out. Three things are not covered, and the job summary says so: private
+repositories, because the workflow's own token cannot read one, `go.sum`, and pinned
+`requirements*.txt` files.
 
 Every advisory is listed in the job summary. With `STANDUPLESS_API_KEY` set as a secret of the
 `advisory-watch` Environment, whose only deployment branch is `main`, each one also gets a
 ticket in the owning team's triage ([`teams.json`](../../tools/advisories/teams.json); a
 repository that is not listed goes to PLAT): high priority for a high or critical advisory, medium for the rest. There is one ticket
 for each repository, advisory and package, found again by the `advisory-watch ...` marker in
-its description. Put that marker in an existing ticket to have the scan use it. A cancelled
+its description. Put that marker, in backticks, in an existing ticket to have the scan use it. A cancelled
 ticket is not filed again, and a completed one is when the advisory is still there. One run
 files at most 25 tickets and leaves the rest to the next.
 

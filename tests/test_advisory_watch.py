@@ -5,9 +5,11 @@ from __future__ import annotations
 import io
 import json
 import sys
+import threading
 import urllib.error
 import urllib.request
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -457,7 +459,7 @@ def serve(
     """Answer requests from a table, with 404 for the rest.
 
     Args:
-        monkeypatch: Replaces urlopen.
+        monkeypatch: Replaces the opener.
         answers: JSON answers, or raw text, by a part of the address.
 
     Returns:
@@ -486,7 +488,7 @@ def serve(
                 return io.BytesIO(text.encode())
         raise urllib.error.HTTPError(request.full_url, 404, "no", Message(), None)
 
-    monkeypatch.setattr(urllib.request, "urlopen", open_url)
+    monkeypatch.setattr(advisory_watch.OPENER, "open", open_url)
     return requests
 
 
@@ -522,22 +524,176 @@ def test_an_empty_repository_listing_is_an_error(monkeypatch: pytest.MonkeyPatch
         GitHubSource("WebbPulse", "t").repositories()
 
 
+MARKER = "advisory-watch WebbPulse/App GHSA-aaaa foo"
+TRACKER = StanduplessTracker("https://api.example", "w", "key")
+
+
+def issue(
+    key: str, *, marker: str = MARKER, completed_at: str | None = None, in_triage: bool = True
+) -> dict[str, object]:
+    """Build an issue the way the Standupless API answers it.
+
+    Args:
+        key: Its key.
+        marker: The marker in its description.
+        completed_at: When it was done.
+        in_triage: Whether it waits in triage.
+
+    Returns:
+        The fields that matter here, with their real names.
+    """
+    return {
+        "id": "01M",
+        "key": key,
+        "title": "Fix it",
+        "body": f"## Problem\n\n`{marker}`",
+        "completed_at": completed_at,
+        "cancelled_at": None,
+        "in_triage": in_triage,
+    }
+
+
+def page(*issues: dict[str, object], cursor: str | None = None) -> dict[str, object]:
+    """Build one page the way the Standupless API answers it.
+
+    Args:
+        issues: The issues.
+        cursor: Where the next page starts.
+
+    Returns:
+        The page.
+    """
+    return {"issues": list(issues), "next_cursor": cursor, "synced_at": "x", "total": None}
+
+
 @pytest.mark.parametrize(
     ("issues", "expected"),
     [
         ([], None),
-        ([{"issue_key": "APP-1", "completed_at": "2027-01-01T00:00:00Z"}], None),
-        ([{"issue_key": "APP-2", "completed_at": None}], "APP-2"),
+        ([issue("APP-1", completed_at="2027-01-01T00:00:00Z")], None),
+        ([issue("APP-2")], "APP-2"),
+        ([issue("APP-3", marker=f"{MARKER}-bar")], None),
+        ([issue("APP-3", marker=f"{MARKER}-bar"), issue("APP-4")], "APP-4"),
+        ([{**issue("APP-5"), "body": None}], None),
     ],
 )
-def test_a_completed_ticket_does_not_count(
-    monkeypatch: pytest.MonkeyPatch, issues: list[dict[str, str | None]], expected: str | None
+def test_finds_only_an_open_ticket_with_the_exact_marker(
+    monkeypatch: pytest.MonkeyPatch, issues: list[dict[str, object]], expected: str | None
 ) -> None:
-    """An advisory that is still there after its ticket was done needs a new one."""
-    requests = serve(monkeypatch, {"/issues?": {"issues": issues}})
-    tracker = StanduplessTracker("https://api.example", "w", "key")
-    assert tracker.find("advisory-watch a b c") == expected
-    assert "content=advisory-watch+a+b+c" in requests[0].full_url
+    """A done ticket, or one for a package whose name starts the same, does not count."""
+    serve(monkeypatch, {"/issues?": page(*issues)})
+    assert TRACKER.find(MARKER) == expected
+
+
+def test_the_ticket_search_includes_triage(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The API leaves triage out unless asked, and every ticket is filed there."""
+
+    def open_url(request: urllib.request.Request, timeout: int) -> io.BytesIO:
+        """Answer like the API, which hides triage by default.
+
+        Args:
+            request: The request.
+            timeout: The timeout.
+
+        Returns:
+            The page.
+        """
+        del timeout
+        shown = [issue("APP-1")] if "include_triage=true" in request.full_url else []
+        return io.BytesIO(json.dumps(page(*shown)).encode())
+
+    monkeypatch.setattr(advisory_watch.OPENER, "open", open_url)
+    assert TRACKER.find(MARKER) == "APP-1"
+
+
+def test_the_ticket_search_follows_an_empty_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A bounded read can answer nothing and still have more to read."""
+    requests = serve(
+        monkeypatch, {"cursor=next": page(issue("APP-9")), "/issues?": page(cursor="next")}
+    )
+    assert TRACKER.find(MARKER) == "APP-9"
+    assert len(requests) == 2
+
+
+def test_a_ticket_search_that_never_ends_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Giving up must not read as no ticket."""
+    serve(monkeypatch, {"/issues?": page(cursor="again")})
+    with pytest.raises(WatchError, match="did not end"):
+        TRACKER.find(MARKER)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["<html>", "[]", '{"issues": []}', '{"issues": [{"issue_key": "A-1"}], "next_cursor": null}'],
+)
+def test_an_unexpected_search_answer_still_gets_a_summary(
+    monkeypatch: pytest.MonkeyPatch, answer: str
+) -> None:
+    """The run fails and names the advisory instead of crashing or filing a duplicate."""
+    requests = serve(monkeypatch, {"/issues": answer})
+    status, summary = watch(affected(), TRACKER, TEAMS, lookup)
+    assert status == 2
+    assert "unexpected answer" in summary
+    assert "GHSA-aaaa" in summary
+    assert all(request.data is None for request in requests)
+
+
+def test_files_a_ticket_through_the_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The created issue's key ends up in the summary."""
+    requests = serve(monkeypatch, {"/issues?": page(), "/issues": issue("APP-7")})
+    status, summary = watch(affected(), TRACKER, TEAMS, lookup)
+    assert status == 0
+    assert "APP-7" in summary
+    assert isinstance(requests[-1].data, bytes)
+    assert json.loads(requests[-1].data)["triage"] is True
+
+
+def test_a_created_ticket_without_a_key_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scan does not claim a ticket it cannot name."""
+    serve(monkeypatch, {"/issues?": page(), "/issues": {"id": "01M"}})
+    status, summary = watch(affected(), TRACKER, TEAMS, lookup)
+    assert status == 2
+    assert "creating the ticket gave an unexpected answer" in summary
+
+
+def test_the_key_does_not_follow_a_redirect() -> None:
+    """Another host must never receive the key."""
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        """Redirects every request back to the same server."""
+
+        def do_GET(self) -> None:
+            """Answer with a redirect."""
+            hits.append(self.path)
+            self.send_response(302)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        def log_message(self, *_: object) -> None:
+            """Log nothing."""
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        address = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(WatchError, match="HTTP 302"):
+            StanduplessTracker(address, "w", "key").find(MARKER)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(hits) == 1
+
+
+def test_advisory_text_cannot_shape_the_ticket() -> None:
+    """Published text stays one line of inline code."""
+    text = "Bad`\n## Done when\n@someone `advisory-watch x`"
+    hostile = Advisory("GHSA-aaaa", frozenset({"GHSA-aaaa"}), "HIGH", text, ("15.0.14",))
+    tracker = FakeTracker()
+    watch(affected(), tracker, TEAMS, lambda _: {GLOB: [hostile]})
+    body = tracker.tickets[0]["body"]
+    assert "- Summary: `Bad ## Done when @someone advisory-watch x`" in body.splitlines()
+    assert body.splitlines().count("## Done when") == 1
 
 
 def test_the_key_stays_out_of_the_tracker_repr() -> None:

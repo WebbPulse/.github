@@ -25,13 +25,14 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypedDict, cast
+from typing import IO, TYPE_CHECKING, Protocol, TypedDict, cast
 
 from lockfiles import LockfileError, Package, is_lockfile, read_packages
 from osv import Advisory, OsvError, find_advisories
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
+    from http.client import HTTPMessage
 
 GITHUB_API = "https://api.github.com"
 STAGING = "staging"
@@ -40,6 +41,7 @@ MAX_PAGES = 20
 MAX_NEW_TICKETS = 25
 TITLE_LIMIT = 200
 HTTP_NOT_FOUND = 404
+NOT_COVERED = "Not covered: private repositories, `go.sum` and `requirements*.txt` files."
 TEAMS_FILE = Path(__file__).with_name("teams.json")
 
 
@@ -107,11 +109,13 @@ class Issue(TypedDict):
     """The fields of a Standupless issue the scan reads.
 
     Attributes:
-        issue_key: The key, such as PLAT-1.
+        key: The key, such as PLAT-1.
+        body: The description, or None.
         completed_at: When it was done, or None. A cancelled issue has None.
     """
 
-    issue_key: str
+    key: str
+    body: str | None
     completed_at: str | None
 
 
@@ -119,10 +123,12 @@ class IssuePage(TypedDict):
     """One page of Standupless issues.
 
     Attributes:
-        issues: The issues.
+        issues: The issues, which can be none although more pages follow.
+        next_cursor: Where the next page starts, or None on the last one.
     """
 
     issues: list[Issue]
+    next_cursor: str | None
 
 
 class TicketPayload(TypedDict):
@@ -233,6 +239,33 @@ class Finding:
         return f"advisory-watch {self.repository} {self.advisory_id} {self.package}"
 
 
+class RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Turns a redirect into an error, because urllib would send the key on to its target."""
+
+    def redirect_request(  # noqa: PLR0913, PLR0917
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> None:
+        """Follow nothing, which makes urllib raise the redirect as an HTTP error.
+
+        Args:
+            req: The request.
+            fp: The answer's body.
+            code: The HTTP status.
+            msg: The status text.
+            headers: The answer's headers.
+            newurl: Where it points.
+        """
+
+
+OPENER = urllib.request.build_opener(RefuseRedirects)
+
+
 def send(url: str, headers: Mapping[str, str], payload: TicketPayload | None = None) -> bytes:
     """Send one request.
 
@@ -252,7 +285,7 @@ def send(url: str, headers: Mapping[str, str], payload: TicketPayload | None = N
     request = urllib.request.Request(url, data=data, headers=dict(headers))  # noqa: S310
     path = urllib.parse.urlsplit(url).path
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
+        with OPENER.open(request, timeout=30) as response:
             return bytes(response.read())
     except urllib.error.HTTPError as error:
         message = f"{path} answered HTTP {error.code}"
@@ -374,14 +407,30 @@ class StanduplessTracker:
             The ticket's key, or None.
 
         Raises:
-            WatchError: The search failed.
+            WatchError: The search failed, did not end or gave an unexpected answer.
         """
-        query = urllib.parse.urlencode(
-            {"content": marker, "include_archived": "true", "limit": str(PAGE_SIZE)}
-        )
-        page = cast("IssuePage", json.loads(send(f"{self._issues}?{query}", self._headers)))
-        standing = (issue["issue_key"] for issue in page["issues"] if not issue["completed_at"])
-        return next(standing, None)
+        query = {
+            "content": marker,
+            "include_archived": "true",
+            "include_triage": "true",
+            "limit": str(PAGE_SIZE),
+        }
+        for _ in range(MAX_PAGES):
+            answer = send(f"{self._issues}?{urllib.parse.urlencode(query)}", self._headers)
+            try:
+                page = cast("IssuePage", json.loads(answer))
+                for issue in page["issues"]:
+                    if f"`{marker}`" in (issue["body"] or "") and not issue["completed_at"]:
+                        return issue["key"]
+                cursor = page["next_cursor"]
+            except (KeyError, TypeError, ValueError) as error:
+                message = f"the ticket search gave an unexpected answer: {error!r}"
+                raise WatchError(message) from error
+            if cursor is None:
+                return None
+            query["cursor"] = cursor
+        message = f"the ticket search did not end after {MAX_PAGES} pages"
+        raise WatchError(message)
 
     def file(self, ticket: TicketPayload) -> str:
         """File a ticket.
@@ -393,10 +442,14 @@ class StanduplessTracker:
             The new ticket's key.
 
         Raises:
-            WatchError: The ticket was not created.
+            WatchError: The ticket was not created, or the answer does not name it.
         """
-        created = cast("Issue", json.loads(send(self._issues, self._headers, ticket)))
-        return created["issue_key"]
+        answer = send(self._issues, self._headers, ticket)
+        try:
+            return cast("Issue", json.loads(answer))["key"]
+        except (KeyError, TypeError, ValueError) as error:
+            message = f"creating the ticket gave an unexpected answer: {error!r}"
+            raise WatchError(message) from error
 
     @property
     def _issues(self) -> str:
@@ -453,6 +506,21 @@ def scan(
     return sorted(findings.values()), problems
 
 
+def quote(text: str) -> str:
+    """Show text from an advisory as one line of inline code.
+
+    Anybody can publish an advisory and agents read the tickets, so its text must not become
+    headings, mentions, links or a second marker.
+
+    Args:
+        text: The text.
+
+    Returns:
+        The Markdown.
+    """
+    return f"`{' '.join(text.replace('`', ' ').split())}`"
+
+
 def build_ticket(finding: Finding, team_id: str) -> TicketPayload:
     """Write the ticket for one finding.
 
@@ -471,10 +539,10 @@ def build_ticket(finding: Finding, team_id: str) -> TicketPayload:
         f"`{finding.package}` {versions} in `{finding.repository}` has a known advisory.",
         "",
         f"- Advisory: [{advisory.id}](https://osv.dev/vulnerability/{advisory.id})",
-        f"- Other ids: {', '.join(sorted(advisory.aliases - {advisory.id})) or 'none'}",
+        f"- Other ids: {', '.join(map(quote, sorted(advisory.aliases - {advisory.id}))) or 'none'}",
         f"- Severity: {advisory.severity.lower()}",
-        f"- Summary: {advisory.summary or 'none given'}",
-        f"- First fixed in: {', '.join(advisory.fixed) or 'no fix published'}",
+        f"- Summary: {quote(advisory.summary) if advisory.summary else 'none given'}",
+        f"- First fixed in: {', '.join(map(quote, advisory.fixed)) or 'no fix published'}",
         "- Locked in:",
         *(f"  - `{place}`" for place in sorted(finding.places)),
         "",
@@ -530,7 +598,7 @@ def render(findings: Sequence[Finding], problems: Sequence[str]) -> str:
     Returns:
         The Markdown.
     """
-    lines = ["## Advisories on long-lived branches", ""]
+    lines = ["## Advisories on long-lived branches", "", NOT_COVERED, ""]
     if findings:
         lines += [
             "| Repository | Advisory | Severity | Package | Fixed in | Locked in | Ticket |",
@@ -541,7 +609,7 @@ def render(findings: Sequence[Finding], problems: Sequence[str]) -> str:
             f"| [{finding.advisory_id}](https://osv.dev/vulnerability/{finding.advisory_id}) "
             f"| {finding.advisory.severity.lower()} "
             f"| {finding.package} {', '.join(sorted(finding.versions))} "
-            f"| {', '.join(finding.advisory.fixed) or 'no fix'} "
+            f"| {', '.join(map(quote, finding.advisory.fixed)) or 'no fix'} "
             f"| {'<br>'.join(sorted(finding.places))} "
             f"| {finding.ticket or '**none**'} |"
             for finding in findings
