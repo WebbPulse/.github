@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import floor
+import preset_files
 import standards
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -260,25 +261,26 @@ def test_fixture(
     repository.mkdir()
     base, head = build(repository, fixture)
 
-    def fetch(url: str) -> bytes:
-        """Serve the fixture's presets in place of the network.
+    def read_preset(version: str, name: str) -> bytes:
+        """Serve the fixture's presets in place of the shipped ones.
 
         Args:
-            url: The preset URL.
+            version: The pinned version.
+            name: The preset file name.
 
         Returns:
             The preset's bytes.
 
         Raises:
-            OSError: When the fixture has no such preset.
+            PresetUnavailableError: When the fixture has no such preset.
 
         """
-        name = url.rsplit("/", 1)[-1]
         if name not in fixture.presets:
-            raise OSError(name)
+            message = f"the fixture has no {name} for {version}"
+            raise preset_files.PresetUnavailableError(message)
         return fixture.presets[name].encode("utf-8")
 
-    monkeypatch.setattr(floor, "fetch_url", fetch)
+    monkeypatch.setattr(preset_files, "read_preset", read_preset)
     arguments = [
         "--repo-root",
         str(repository),

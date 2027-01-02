@@ -514,6 +514,9 @@ jobs:
           git config --global user.email "ci@webbpulse.invalid"
           git config --global user.name "CI"
 
+      - name: Compare the shipped presets with webbpulse-python
+        run: python3 -I actions/standards/sync_presets.py
+
       - name: Run the action and workflow test suites
         run: python -m pytest actions tests -q
 

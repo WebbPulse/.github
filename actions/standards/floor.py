@@ -3,7 +3,8 @@
 * Python: every ruff config extends the vendored `.webbpulse/ruff.toml` and never sets
   `select`; every pyright config extends the vendored `.webbpulse/pyrightconfig.json`
   and keeps `typeCheckingMode` at `standard` or `strict`. Each vendored copy must be
-  byte-identical to the preset published at the `[presets] python` version.
+  byte-identical to the preset published at the `[presets] python` version, which this
+  action ships in `presets/` and never downloads.
 * TypeScript: every `eslint.config.*` imports the shared config, every type-checking
   tsconfig extends a shared tsconfig without turning a strict flag off, and every
   script that runs ESLint passes `--max-warnings 0`.
@@ -18,24 +19,15 @@ from __future__ import annotations
 import json
 import posixpath
 import re
-import time
 import tomllib
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from comments import javascript_comments
+from preset_files import PresetUnavailableError
 
 PRESET_SOURCE_DIRECTORY = PurePosixPath("src/webbpulse/presets")
-PYTHON_PRESET_URL = (
-    "https://raw.githubusercontent.com/WebbPulse/webbpulse-python/v{version}/"
-    f"{PRESET_SOURCE_DIRECTORY}/{{name}}"
-)
-FETCH_ATTEMPTS = 3
-FETCH_BACKOFF_SECONDS = 2.0
-RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 VENDOR_DIRECTORY = ".webbpulse"
 RUFF_PRESET = "ruff.toml"
 PYRIGHT_PRESET = "pyrightconfig.json"
@@ -75,7 +67,7 @@ HCL_ENABLED = re.compile(r"^\s*enabled\s*=\s*(true|false)\b")
 DISABLED_BY_DEFAULT = re.compile(r"^\s*disabled_by_default\s*=\s*true\b")
 JSON_TRAILING_COMMA = re.compile(r",(\s*[}\]])")
 
-Fetch = Callable[[str], bytes]
+ReadPreset = Callable[[str, str], bytes]
 
 
 @dataclass(frozen=True)
@@ -118,78 +110,6 @@ class Tree:
 
         """
         return (self.root / path).read_text(encoding="utf-8", errors="replace")
-
-
-def open_url(url: str) -> bytes:
-    """Download a URL once.
-
-    Args:
-        url: An https URL.
-
-    Returns:
-        The response body.
-
-    """
-    with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310
-        body: bytes = response.read()
-    return body
-
-
-def is_retryable(error: OSError) -> bool:
-    """Tell whether a failed download is worth another attempt.
-
-    Args:
-        error: The failure.
-
-    Returns:
-        True for a 429 or 5xx response and for a network failure, False for any other
-        HTTP status.
-
-    """
-    if isinstance(error, urllib.error.HTTPError):
-        return error.code in RETRYABLE_STATUSES
-    return True
-
-
-def fetch_url(
-    url: str,
-    *,
-    attempts: int = FETCH_ATTEMPTS,
-    opener: Callable[[str], bytes] = open_url,
-    sleep: Callable[[float], None] = time.sleep,
-) -> bytes:
-    """Download a public file, retrying transient failures with backoff.
-
-    Args:
-        url: An https URL.
-        attempts: How many times to try before giving up.
-        opener: Downloads the URL once.
-        sleep: Waits between attempts.
-
-    Returns:
-        The response body.
-
-    Raises:
-        ValueError: When the URL is not https or attempts is below 1.
-        OSError: When the download fails with a status that is not retried, or every
-            attempt fails.
-
-    """
-    if not url.startswith("https://"):
-        message = f"refusing to fetch a non-https URL: {url}"
-        raise ValueError(message)
-    for attempt in range(1, attempts + 1):
-        try:
-            return opener(url)
-        except OSError as error:
-            if not is_retryable(error):
-                raise
-            if attempt == attempts:
-                message = f"gave up after {attempts} attempts: {error}"
-                raise OSError(message) from error
-            sleep(FETCH_BACKOFF_SECONDS * 2 ** (attempt - 1))
-    message = f"attempts must be at least 1, got {attempts}"
-    raise ValueError(message)
 
 
 def line_of(text: str, pattern: str) -> int:
@@ -358,7 +278,7 @@ def ruff_preset_ignores(
     """Collect the ignores the published ruff preset already carries.
 
     Args:
-        canonical: The published preset, or None when it could not be fetched.
+        canonical: The published preset, or None when it is not available.
 
     Returns:
         The preset's global and per-file ignores.
@@ -498,44 +418,45 @@ class PythonFloor:
     Attributes:
         tree: The repository.
         version: The `[presets] python` version, or None when unset.
-        fetch: Downloads a published preset.
+        read_preset: Reads the preset a version published, by version and name.
 
     """
 
-    def __init__(self, tree: Tree, version: str | None, fetch: Fetch) -> None:
+    def __init__(
+        self, tree: Tree, version: str | None, read_preset: ReadPreset
+    ) -> None:
         """Prepare to check a repository.
 
         Args:
             tree: The repository.
             version: The `[presets] python` version, or None when unset.
-            fetch: Downloads a published preset.
+            read_preset: Reads the preset a version published, by version and name.
 
         """
         self.tree = tree
         self.version = version
-        self.fetch = fetch
+        self.read_preset = read_preset
         self.cache: dict[str, bytes | None] = {}
-        self.fetch_errors: dict[str, str] = {}
+        self.unavailable: dict[str, str] = {}
 
     def canonical(self, name: str) -> bytes | None:
-        """Download a published preset once.
+        """Read a published preset once.
 
         Args:
             name: The preset file name.
 
         Returns:
-            Its bytes, or None when no version is set or the download failed.
+            Its bytes, or None when no version is set or it is unavailable.
 
         """
         if self.version is None:
             return None
         if name not in self.cache:
-            url = PYTHON_PRESET_URL.format(version=self.version, name=name)
             try:
-                self.cache[name] = self.fetch(url)
-            except (OSError, ValueError) as error:
+                self.cache[name] = self.read_preset(self.version, name)
+            except PresetUnavailableError as error:
                 self.cache[name] = None
-                self.fetch_errors[name] = f"could not download {url}: {error}"
+                self.unavailable[name] = str(error)
         return self.cache[name]
 
     def configs(self) -> Iterator[tuple[PurePosixPath, str]]:
@@ -588,13 +509,16 @@ class PythonFloor:
                 f"are vendored under {VENDOR_DIRECTORY}/",
             )
             return
+        if configured or vendored:
+            for name in (RUFF_PRESET, PYRIGHT_PRESET):
+                if self.canonical(name) is None:
+                    yield FloorFinding(standards_path, 1, self.unavailable[name])
         for path in vendored:
             canonical = self.canonical(path.name)
-            if canonical is None:
-                yield FloorFinding(
-                    str(path), 1, self.fetch_errors.get(path.name, "preset unavailable")
-                )
-            elif (self.tree.root / path).read_bytes() != canonical:
+            if (
+                canonical is not None
+                and (self.tree.root / path).read_bytes() != canonical
+            ):
                 yield FloorFinding(
                     str(path),
                     1,
@@ -854,7 +778,7 @@ def floor_findings(
     python_version: str | None,
     standards_path: str,
     tflint_preset: Path | None,
-    fetch: Fetch,
+    read_preset: ReadPreset,
 ) -> list[FloorFinding]:
     """Run every floor check.
 
@@ -863,13 +787,15 @@ def floor_findings(
         python_version: The `[presets] python` version, or None when unset.
         standards_path: The standards file, where a missing version is reported.
         tflint_preset: The preset `templates/tflint.hcl`, or None to skip Terraform.
-        fetch: Downloads a published Python preset.
+        read_preset: Reads the preset a version published, by version and name.
 
     Returns:
         Every floor finding.
 
     """
-    findings = list(PythonFloor(tree, python_version, fetch).findings(standards_path))
+    findings = list(
+        PythonFloor(tree, python_version, read_preset).findings(standards_path)
+    )
     findings.extend(eslint_findings(tree))
     findings.extend(tsconfig_findings(tree))
     findings.extend(tflint_findings(tree, tflint_preset))
