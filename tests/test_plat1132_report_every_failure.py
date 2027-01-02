@@ -425,6 +425,42 @@ def test_a_failed_audit_still_removes_the_login_and_runs_the_checks(tmp_path: Pa
     assert listed_failures("typescript-ci.yml", "typescript-ci", run, tmp_path) == [audit]
 
 
+AFFECTED_SELECTION = "Select the affected tests"
+
+
+def test_the_affected_selection_runs_after_the_setup_gate() -> None:
+    """The selection loads the caller's test config, so it waits for the npm logout."""
+    names = [str(step.get("name")) for step in job_steps("typescript-ci.yml", "typescript-ci")]
+    assert names.index("Remove the npm login") < names.index("Confirm the setup finished")
+    assert names.index("Confirm the setup finished") < names.index(AFFECTED_SELECTION)
+    assert names.index(AFFECTED_SELECTION) < names.index("Unit tests")
+    assert typescript(affected_tests="report").outcomes[AFFECTED_SELECTION] == "success"
+
+
+@pytest.mark.parametrize("how", ["failing", "skipped"])
+def test_the_affected_selection_needs_the_npm_login_removed(
+    how: Literal["failing", "skipped"],
+) -> None:
+    """A logout that failed or was skipped closes the gate, and the selection never runs."""
+    logout = frozenset({"Remove the npm login"})
+    gate = frozenset({"Confirm the setup finished"})
+    run = (
+        typescript(failing=logout | gate, affected_tests="report")
+        if how == "failing"
+        else typescript(failing=gate, skipped=logout, affected_tests="report")
+    )
+    assert run.outcomes[AFFECTED_SELECTION] == "skipped"
+    assert run.red
+
+
+def test_a_failed_audit_still_selects_the_affected_tests() -> None:
+    """The selection is independent of the audit result, like the checks."""
+    audit = frozenset({"Audit dependencies for vulnerabilities"})
+    run = typescript(failing=audit, affected_tests="report")
+    assert run.outcomes[AFFECTED_SELECTION] == "success"
+    assert run.red
+
+
 def test_checks_run_without_a_codeartifact_login() -> None:
     """A caller with no CodeArtifact domain skips the logout and still runs every check."""
     run = typescript(codeartifact_domain="")
