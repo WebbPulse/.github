@@ -252,6 +252,7 @@ def test_the_workflow_grants_nothing_by_default_and_each_job_least_privilege() -
     assert workflow()["permissions"] == {}
     assert job("promote")["permissions"] == {
         "contents": "write",
+        "actions": "read",
         "pull-requests": "write",
         "checks": "read",
         "statuses": "write",

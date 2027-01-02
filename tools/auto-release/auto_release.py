@@ -101,6 +101,8 @@ API_URL = "https://api.github.com"
 STAGING_BRANCH = "staging"
 PRODUCTION_BRANCH = "main"
 ALL_CHECKS = "all-checks-passed"
+CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
+CI_RUNS_WITHOUT_A_HOLD = frozenset({"cancelled", "skipped", "success"})
 E2E_CHECK = "e2e (staging)"
 CHECK_APP = "github-actions"
 PLANE_APP = "webbpulse-terraform"
@@ -1198,13 +1200,52 @@ def check_state(api: GitHub, repository: str, sha: str, name: str = E2E_CHECK) -
     return run_state(newest_run(api, repository, sha, name, CHECK_APP))
 
 
+def own_ci_hold(api: GitHub, repository: str, sha: str) -> str | None:
+    """Return why a staging commit's own CI run holds it back, when it has one.
+
+    The commit's `all-checks-passed` check appears only once the jobs it needs have
+    finished, so a run that is queued, still running or failed before that job leaves no
+    check. Only the newest push run counts, and a rerun keeps its run, so the latest
+    attempt decides. A cancelled run judged nothing and does not hold the commit.
+
+    Args:
+        api: The GitHub client.
+        repository: The repository as owner/name.
+        sha: The staging commit.
+
+    Returns:
+        `pending` while the run is unfinished, its conclusion when it did not pass, or None
+        when there is no run or it was cancelled, skipped or passed.
+    """
+    body = _as_dict(
+        api.get(
+            f"repos/{repository}/actions/runs"
+            f"?head_sha={sha}&branch={STAGING_BRANCH}&event=push&per_page=100"
+        ),
+        "workflow runs",
+    )
+    runs = [
+        run
+        for run in _as_list(body.get("workflow_runs", []), "workflow runs")
+        if run.get("path") == CI_WORKFLOW_PATH
+    ]
+    if not runs:
+        return None
+    newest = max(runs, key=lambda run: (str(run.get("created_at") or ""), _int(run.get("id"))))
+    if newest.get("status") != "completed":
+        return "pending"
+    conclusion = str(newest.get("conclusion") or "missing")
+    return None if conclusion in CI_RUNS_WITHOUT_A_HOLD else conclusion
+
+
 def all_checks_state(api: GitHub, repository: str, sha: str) -> str:
     """Return the all-checks-passed state that vouches for a staging commit.
 
-    CI runs on pull requests, so a squash-merged staging commit carries no
-    all-checks-passed run of its own until a release pull request is opened on it. A run
-    on the commit itself wins; otherwise the run on the head of the pull request that
-    merged it into staging vouches for it, since the staging ruleset required it there.
+    A check on the commit itself wins. Without one, the commit's own staging CI run holds
+    it back while that run is unfinished or when it did not pass. Otherwise CI ran only on
+    pull requests or the staging run was cancelled, and the check on the head of the pull
+    request that merged the commit into staging vouches for it, since the staging ruleset
+    required it there.
 
     Args:
         api: The GitHub client.
@@ -1217,6 +1258,9 @@ def all_checks_state(api: GitHub, repository: str, sha: str) -> str:
     state = check_state(api, repository, sha, ALL_CHECKS)
     if state != "missing":
         return state
+    hold = own_ci_hold(api, repository, sha)
+    if hold is not None:
+        return hold
     pulls = _as_list(api.get(f"repos/{repository}/commits/{sha}/pulls"), "commit pulls")
     for pull in pulls:
         head = _nested(pull, "head", "sha")
