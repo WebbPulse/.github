@@ -483,14 +483,14 @@ def test_action_installs_hash_pinned_zizmor_only_when_opted_in() -> None:
 
 
 def test_reusable_workflow_passes_zizmor_inputs_through() -> None:
-    """workflow-lint.yml declares both inputs, off by default, and hands them on."""
+    """workflow-lint.yml audits template injection by default, report-only, and hands both inputs on."""
     workflow = load(WORKFLOWS / "workflow-lint.yml")
     inputs = workflow[True]["workflow_call"]["inputs"]
     assert inputs["zizmor-audits"] == {
         "description": inputs["zizmor-audits"]["description"],
         "type": "string",
         "required": False,
-        "default": "",
+        "default": "template-injection",
     }
     assert inputs["zizmor-enforce"]["type"] == "boolean"
     assert inputs["zizmor-enforce"]["default"] is False
