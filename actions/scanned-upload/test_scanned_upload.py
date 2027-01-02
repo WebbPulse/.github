@@ -15,7 +15,9 @@ import re
 import subprocess
 import sys
 import tarfile
+import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -668,3 +670,63 @@ def test_only_a_difference_from_the_recorded_commit_fails(
     printed = capsys.readouterr().out
     assert ("::error::" in printed) is bool(pinned)
     assert ("::warning::" in printed) is bool(main)
+
+
+def source_repository(root: Path) -> tuple[str, str]:
+    """Build a stand-in for webbpulse-python whose main branch has moved past a commit.
+
+    Args:
+        root: Where to build it.
+
+    Returns:
+        Its URL and the older commit.
+    """
+    identity = ["-c", "user.name=CI", "-c", "user.email=ci@webbpulse.invalid", "-c", "commit.gpgsign=false"]
+    module = root / credential_names.SOURCE_PATH
+    module.parent.mkdir(parents=True)
+    check_names_sync.git(root, "init", "--quiet", "--initial-branch=main")
+    for text in ("pinned\n", "moved\n"):
+        module.write_text(text, encoding="utf-8")
+        check_names_sync.git(root, "add", "--all")
+        check_names_sync.git(root, *identity, "commit", "--quiet", "--message", text.strip())
+    return root.as_uri(), check_names_sync.git(root, "rev-parse", "HEAD~1").strip()
+
+
+def test_the_source_is_read_over_git_while_the_raw_host_is_down(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recorded commit and main each give their own module without any http download."""
+
+    def unavailable(*_: object, **__: object) -> None:
+        """Fail as the raw file host does in an outage."""
+        raise urllib.error.URLError("HTTP Error 503: Backend.max_conn reached")
+
+    monkeypatch.setattr(urllib.request, "urlopen", unavailable)
+    url, commit = source_repository(tmp_path)
+    assert check_names_sync.fetch(commit, url=url) == "pinned\n"
+    assert check_names_sync.fetch("main", url=url) == "moved\n"
+
+
+def test_a_failed_read_is_tried_again(tmp_path: Path) -> None:
+    """A source that comes back after the first attempt is read."""
+    url = (tmp_path / "source").as_uri()
+    waits: list[float] = []
+
+    def recover(seconds: float) -> None:
+        """Bring the source back while the check waits."""
+        waits.append(seconds)
+        source_repository(tmp_path / "source")
+
+    assert check_names_sync.fetch("main", url=url, sleep=recover) == "moved\n"
+    assert waits == [5.0]
+
+
+def test_an_unreadable_source_fails_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The check never passes because the recorded commit could not be read."""
+    read = check_names_sync.fetch
+    absent = (tmp_path / "absent").as_uri()
+    monkeypatch.setattr(check_names_sync, "fetch", lambda ref: read(ref, url=absent, sleep=lambda _: None))
+    assert check_names_sync.main() == 1
+    assert "::error::Could not read" in capsys.readouterr().out
