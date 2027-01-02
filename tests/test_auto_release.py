@@ -77,8 +77,8 @@ def compare_page(body: object, page: int) -> object:
 class FakeGitHub:
     """Serves canned API bodies by exact path and records each request.
 
-    A check-runs query or a commit's pull request list with no canned body serves an
-    empty list, so tests only spell out the runs that exist.
+    A check-runs query, a commit's workflow runs or its pull request list with no canned
+    body serves an empty list, so tests only spell out the runs that exist.
 
     Attributes:
         bodies: Path mapped to the body served.
@@ -122,6 +122,8 @@ class FakeGitHub:
             return self.bodies[path]
         if "/check-runs?" in path:
             return {"check_runs": []}
+        if "/actions/runs?head_sha=" in path:
+            return {"workflow_runs": []}
         if re.search(r"/commits/[0-9a-f]{40}/pulls(\?per_page=100&page=\d+)?$", path):
             return []
         paged = re.fullmatch(r"(.+)[?&]per_page=100&page=(\d+)", path)
@@ -579,6 +581,175 @@ def test_all_checks_passed_on_the_merged_pull_request_vouches_for_a_squash_commi
 
     assert passed.sha == NEW
     assert failed.left_behind[0].reasons == ("`all-checks-passed` is failure",)
+
+
+CI_PATH = ".github/workflows/ci.yml"
+
+
+def ci_runs_path(sha: str) -> str:
+    """Build the query path for a staging commit's own push runs.
+
+    Args:
+        sha: The commit.
+
+    Returns:
+        The path.
+    """
+    return f"repos/{REPO}/actions/runs?head_sha={sha}&branch=staging&event=push&per_page=100"
+
+
+def ci_run(
+    status: str,
+    conclusion: str | None = None,
+    *,
+    run_id: int = 1,
+    attempt: int = 1,
+    path: str = CI_PATH,
+    created: str = "2026-12-09T10:00:00Z",
+) -> dict[str, object]:
+    """Build one workflow run as the Actions API lists it.
+
+    Args:
+        status: The run status.
+        conclusion: The conclusion, or None while it is unfinished.
+        run_id: The run id.
+        attempt: The latest attempt.
+        path: The workflow file.
+        created: When the run was created.
+
+    Returns:
+        The workflow run mapping.
+    """
+    return {
+        "id": run_id,
+        "run_attempt": attempt,
+        "path": path,
+        "status": status,
+        "conclusion": conclusion,
+        "created_at": created,
+    }
+
+
+def merged_with_green_ci(*ci: dict[str, object]) -> dict[str, object]:
+    """Serve a staging head that is good but for its own CI, merged from a green pull request.
+
+    Args:
+        *ci: The workflow runs of the head's own pushes.
+
+    Returns:
+        Path mapped to body.
+    """
+    return (
+        responses()
+        | runs(NEW, "e2e (staging)", run_of("success"))
+        | runs(NEW, "webbpulse-terraform", run_of("success", app="webbpulse-terraform"))
+        | runs(PR_HEAD, "all-checks-passed", run_of("success"))
+        | {
+            f"repos/{REPO}/commits/{NEW}/pulls": [
+                {"base": {"ref": "staging"}, "merge_commit_sha": NEW, "head": {"sha": PR_HEAD}}
+            ],
+            ci_runs_path(NEW): {"workflow_runs": list(ci)},
+        }
+    )
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "pending", "requested", "waiting"])
+def test_an_unfinished_staging_ci_run_is_pending_despite_a_green_pull_request(status: str) -> None:
+    """A commit whose own CI has not finished waits for it and is not judged on its pull request."""
+    api = FakeGitHub(merged_with_green_ci(ci_run(status)) | green(MIDDLE))
+
+    decision = decide(api)
+
+    assert decision.sha == MIDDLE
+    assert decision.left_behind[0].reasons == ("`all-checks-passed` is pending",)
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "timed_out", "startup_failure", "action_required"])
+def test_a_failed_staging_ci_run_holds_the_commit_despite_a_green_pull_request(
+    conclusion: str,
+) -> None:
+    """A run that failed without reporting the check is a failure, not a missing check."""
+    api = FakeGitHub(merged_with_green_ci(ci_run("completed", conclusion)) | green(MIDDLE))
+
+    decision = decide(api)
+
+    assert decision.sha == MIDDLE
+    assert decision.left_behind[0].reasons == (f"`all-checks-passed` is {conclusion}",)
+
+
+@pytest.mark.parametrize(
+    "ci",
+    [
+        [],
+        [ci_run("completed", "cancelled")],
+        [ci_run("in_progress", path=".github/workflows/deploy-backend.yml")],
+        [ci_run("completed", "failure", path=".github/workflows/e2e.yml")],
+    ],
+    ids=["no-run", "cancelled", "deploy-running", "suite-failed"],
+)
+def test_the_pull_request_vouches_when_no_staging_ci_run_judged_the_commit(
+    ci: list[dict[str, object]],
+) -> None:
+    """With no CI run, a cancelled one or only other workflows, the merged pull request counts."""
+    assert decide(FakeGitHub(merged_with_green_ci(*ci))).sha == NEW
+
+
+def test_a_rerun_of_staging_ci_that_passed_replaces_its_failed_attempt() -> None:
+    """The latest attempt decides when an earlier attempt of the same run failed."""
+    api = FakeGitHub(
+        merged_with_green_ci(ci_run("completed", "success", attempt=2))
+        | runs(
+            NEW,
+            "all-checks-passed",
+            run_of("failure", started="2026-12-09T10:10:00Z", run_id=1),
+            run_of("success", started="2026-12-09T10:40:00Z", run_id=2),
+        )
+    )
+
+    assert decide(api).sha == NEW
+
+
+def test_a_rerun_of_staging_ci_that_passed_without_a_check_leaves_it_to_the_pull_request() -> None:
+    """A run listed as passed on its latest attempt does not hold the commit."""
+    api = FakeGitHub(merged_with_green_ci(ci_run("completed", "success", attempt=2)))
+
+    assert decide(api).sha == NEW
+
+
+def test_the_newest_staging_ci_run_decides() -> None:
+    """A later run of the same commit replaces an earlier one, whatever order they are listed in."""
+    earlier = ci_run("completed", "failure", run_id=1, created="2026-12-09T10:00:00Z")
+    later = ci_run("queued", run_id=2, created="2026-12-09T11:00:00Z")
+
+    for listing in ([earlier, later], [later, earlier]):
+        decision = decide(FakeGitHub(merged_with_green_ci(*listing) | green(MIDDLE)))
+        assert decision.left_behind[0].reasons == ("`all-checks-passed` is pending",)
+
+
+def test_a_commit_with_its_own_check_does_not_read_its_workflow_runs() -> None:
+    """The check on the commit itself wins, so the Actions API is not asked."""
+    api = FakeGitHub(responses() | green(NEW))
+
+    assert decide(api).sha == NEW
+    assert ci_runs_path(NEW) not in api.calls
+
+
+@pytest.mark.parametrize(
+    ("run", "passed", "waiting"),
+    [
+        (ci_run("queued"), False, True),
+        (ci_run("completed", "failure"), False, False),
+        (ci_run("completed", "cancelled"), True, False),
+    ],
+    ids=["queued", "failed", "cancelled"],
+)
+def test_the_merge_gate_reads_the_heads_own_staging_ci(
+    run: dict[str, object], passed: bool, waiting: bool
+) -> None:
+    """An open release waits for its head's queued CI and is held by a failed one."""
+    gate = planner.checks_gate(FakeGitHub(merged_with_green_ci(run)), target(), NEW)
+
+    assert (gate.passed, gate.waiting) == (passed, waiting)
 
 
 def test_the_newest_check_run_decides_not_any_green_one() -> None:

@@ -5830,6 +5830,9 @@ known good**. Since 3.79.0 (PLAT-505) that means:
 - `all-checks-passed` passed on it. CI runs on pull requests, so for a squash-merged
   commit with no run of its own, the run on the head of the pull request that merged it
   into `staging` counts.
+  Since 3.202.0 (PLAT-1136) a commit whose own push run of `ci.yml` on
+  `staging` is queued or running is `pending`, and one whose run failed is a failure, even
+  before that run has reported the check. A cancelled run still leaves it to the pull request.
 - `e2e (staging)` from GitHub Actions passed on it. The newest run counts, not any green
   one.
 - The plane's apply of the repository's `staging_workspace` on it did not fail. This reads
