@@ -921,7 +921,7 @@ jobs:
           set -euo pipefail
           codename=$(lsb_release --codename --short)
           for attempt in 1 2 3 4; do
-            targets=$(apt-get indextargets "Created-By: Packages" "Release: $codename" "Component: universe") || targets=""
+            targets=$(apt-get -o APT::Get::IndexTargets::ReleaseInfo=false indextargets "Created-By: Packages" "Release: $codename" "Component: universe") || targets=""
             if [ -n "$targets" ]; then
               echo "The Ubuntu $codename archive is configured (check $attempt of 4)."
               exit 0

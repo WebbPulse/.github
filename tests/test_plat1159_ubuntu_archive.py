@@ -18,7 +18,9 @@ INSTALLS = {
     "e2e.yml": ["Install the browser"],
     "typescript-ci.yml": ["Install Playwright browsers"],
 }
-MICROSOFT = "deb [trusted=yes] https://packages.microsoft.com/ubuntu/24.04/prod {codename} main\n"
+OTHER_VENDOR = "deb https://vendor.invalid/ubuntu {codename} main\n"
+UBUNTU = "deb http://archive.ubuntu.com/ubuntu {codename} main universe\n"
+CONFIGURED_ONLY = ["-o", "APT::Get::IndexTargets::ReleaseInfo=false"]
 NEEDS_APT = pytest.mark.skipif(shutil.which("apt-get") is None, reason="needs a real apt-get")
 
 
@@ -127,6 +129,7 @@ def test_it_asks_for_the_runner_releases_universe_packages(tmp_path: Path) -> No
     asked = tmp_path / "asked"
     run_check(tmp_path, f'printf "%s\\n" "$@" > "{asked}"; echo found')
     assert asked.read_text(encoding="utf-8").splitlines() == [
+        *CONFIGURED_ONLY,
         "indextargets",
         "Created-By: Packages",
         "Release: noble",
@@ -159,26 +162,53 @@ def test_a_real_runner_passes(tmp_path: Path) -> None:
     assert (outcome.returncode, outcome.waits) == (0, []), outcome.text
 
 
-@NEEDS_APT
-def test_a_real_apt_with_only_another_vendor_fails(tmp_path: Path) -> None:
-    """The failure seen in CI, where only Microsoft's source for the release was configured."""
+def real_apt(tmp_path: Path, source: str) -> Path:
+    """Configure the real apt with one source and no downloaded index.
+
+    Args:
+        tmp_path: The test's own directory.
+        source: The source line, with a `{codename}` placeholder.
+
+    Returns:
+        The apt configuration file to run with.
+    """
     codename = subprocess.run(
         ["lsb_release", "--codename", "--short"], capture_output=True, text=True, check=True
     ).stdout.strip()
     sources = tmp_path / "sources.list"
-    sources.write_text(MICROSOFT.format(codename=codename), encoding="utf-8")
+    sources.write_text(source.format(codename=codename), encoding="utf-8")
     (tmp_path / "parts").mkdir()
+    (tmp_path / "lists" / "partial").mkdir(parents=True)
     config = tmp_path / "apt.conf"
     config.write_text(
-        f'Dir::Etc::sourcelist "{sources}";\nDir::Etc::sourceparts "{tmp_path / "parts"}";\n', encoding="utf-8"
+        f'Dir::Etc::sourcelist "{sources}";\n'
+        f'Dir::Etc::sourceparts "{tmp_path / "parts"}";\n'
+        f'Dir::State::lists "{tmp_path / "lists"}";\n'
+        'Dir::Cache::pkgcache "";\n'
+        'Dir::Cache::srcpkgcache "";\n',
+        encoding="utf-8",
     )
+    return config
+
+
+@NEEDS_APT
+def test_a_real_apt_passes_before_its_first_refresh(tmp_path: Path) -> None:
+    """A runner image that ships no downloaded index is healthy, so it must not be failed."""
+    outcome = run_check(tmp_path, None, real_apt(tmp_path, UBUNTU))
+    assert (outcome.returncode, outcome.waits) == (0, []), outcome.text
+
+
+@NEEDS_APT
+def test_a_real_apt_with_only_another_vendor_fails(tmp_path: Path) -> None:
+    """The failure seen in CI, where only another vendor's source for the release was configured."""
+    config = real_apt(tmp_path, OTHER_VENDOR)
     listed = subprocess.run(
-        ["apt-get", "indextargets", "Created-By: Packages"],
+        ["apt-get", *CONFIGURED_ONLY, "indextargets", "Created-By: Packages"],
         env={**os.environ, "APT_CONFIG": str(config)},
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    assert "packages.microsoft.com" in listed
+    assert "Component: main" in listed.splitlines()
     outcome = run_check(tmp_path, None, config)
     assert outcome.returncode == 1, outcome.text
