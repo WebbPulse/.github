@@ -13,7 +13,7 @@ from test_e2e import publish_check
 
 WORKFLOWS = Path(__file__).resolve().parent.parent / ".github" / "workflows"
 FLAG = "--tb=short"
-INVOCATIONS = {"e2e.yml": 2, "e2e-local.yml": 1, "python-ci.yml": 3}
+INVOCATIONS = {"e2e.yml": 2, "e2e-local.yml": 2, "python-ci.yml": 3}
 LOCAL_FRAME = "LOCAL_SOURCE_MARKER"
 
 

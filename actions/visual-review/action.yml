@@ -1,0 +1,59 @@
+name: Visual review
+description: >-
+  Compares a pull request's page captures with the base branch's and writes one directory
+  for an agent to review: a manifest, contact sheets and the full images. It reads the
+  captures as untrusted files, needs no token and never fails on how a page looks.
+
+inputs:
+  head:
+    description: "Directory of the pull request's captures, as webbpulse.e2e.visual writes it."
+    required: true
+  base:
+    description: "Directory of the base branch's captures. One that does not exist means there are none yet."
+    required: false
+    default: ""
+  output:
+    description: "Directory to write the review to."
+    required: true
+  comment:
+    description: "File to write the pull request comment's body to."
+    required: true
+
+outputs:
+  attention:
+    description: "`true` when a page changed, could not be captured, or scrolls sideways or logs errors more than on the base branch."
+    value: ${{ steps.compare.outputs.attention }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: "3.13"
+
+    - name: Install Pillow
+      shell: bash
+      env:
+        REQUIREMENTS: ${{ github.action_path }}/requirements.txt
+      run: |
+        python -m pip install --disable-pip-version-check --quiet --require-hashes --only-binary :all: \
+          -r "$REQUIREMENTS"
+
+    - name: Compare the captures
+      id: compare
+      shell: bash
+      env:
+        SCRIPT: ${{ github.action_path }}/visual_review.py
+        HEAD_CAPTURES: ${{ inputs.head }}
+        BASE_CAPTURES: ${{ inputs.base }}
+        OUTPUT: ${{ inputs.output }}
+        COMMENT: ${{ inputs.comment }}
+      run: |
+        set -euo pipefail
+        arguments=(--head "$HEAD_CAPTURES" --output "$OUTPUT" --comment "$COMMENT")
+        if [ -n "$BASE_CAPTURES" ]; then
+          arguments+=(--base "$BASE_CAPTURES")
+        fi
+        python -I "$SCRIPT" "${arguments[@]}" \
+          --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --github-output "$GITHUB_OUTPUT"

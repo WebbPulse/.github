@@ -3208,6 +3208,8 @@ commit nobody is looking at.
 | `affected-run-all-paths` | string | `""` | Newline-separated globs, from the repository root, whose change selects every test, on top of the built-in ones. Since 3.155.0 (PLAT-876). |
 | `e2e-test-map` | string | `""` | JSON object from changed-path globs, from the repository root, to pytest test files or globs, from `working-directory`. `[]` marks paths with no end to end tests; an unmapped change selects every test. Since 3.155.0 (PLAT-876). |
 | `e2e-smoke-tests` | string | `""` | Newline-separated pytest test files or globs, from `working-directory`, that every selection includes. Since 3.155.0 (PLAT-876). |
+| `visual-review` | boolean | `false` | Capture the listed pages after a passing suite, for [`visual-review.yml`](#visual-reviewyml). Pass whether the frontend changed. It can use up to 6 minutes of `timeout-minutes`, so raise that for a job already near its limit. Since 3.201.0 (PLAT-1131). |
+| `visual-review-path` | string | `e2e/visual_review.py` | The pytest file that captures them, from `working-directory`. Since 3.201.0 (PLAT-1131). |
 | `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose `tools/affected-tests` runs in report mode. Empty uses the commit this workflow was called at (`job.workflow_sha`). Since 3.155.0 (PLAT-876). |
 
 | Secret | Required | Notes |
@@ -3312,6 +3314,88 @@ be usable over plain http, so the identity cookie has to be non secure with `sam
 `samesite=none` requires `secure`, which a plain http origin never sets.
 
 ---
+
+## `visual-review.yml`
+
+Shows an agent what a pull request did to the product's pages. `e2e-local.yml` takes an image
+of each listed page at phone, tablet and desktop size, in light and dark, on the stack its
+suite just used. This workflow compares them with the base branch's latest images and
+publishes one artifact, `visual-review`, kept for 7 days:
+
+| File | What it holds |
+| --- | --- |
+| `changed-N.png` | Before, after and difference, side by side, for each changed image. Look here first. |
+| `all-<size>-N.png` | Every page at one screen size, as small images. |
+| `manifest.json` | Every image: page, size, theme, status, diff percentage, sideways scroll in pixels, console errors, and the two commits. |
+| `head/`, `base/`, `diff/` | The full images. The last two hold only what changed. |
+
+One comment on the pull request, updated in place, names the changed pages and gives the
+command that downloads the artifact. It is posted when a page changed, could not be captured,
+or scrolls sideways or logs console errors more than on the base branch. Otherwise only the
+job summary is written.
+**Nothing here fails on how a page looks**, so keep the job out of `all-checks-passed`.
+
+Images are never committed. The baseline is the `visual-baseline` artifact from the newest
+push to the base branch that captured, kept for 30 days. A pull request with no baseline gets
+its images with nothing compared.
+
+### Adopting it
+
+1. List the pages in `e2e/visual_review.py`, as the `webbpulse` README's Visual review section
+   shows. It needs `webbpulse` 0.262.0 or later.
+2. Pass `visual-review` to the local e2e job, on pull requests and on pushes to the base branch:
+
+   ```yaml
+   e2e-local:
+     uses: WebbPulse/.github/.github/workflows/e2e-local.yml@v3
+     with:
+       visual-review: ${{ needs.changes.outputs.frontend == 'true' }}
+   ```
+
+3. Add the comparison as its own job:
+
+   ```yaml
+   visual-review:
+     needs: [changes, e2e-local]
+     if: >-
+       !cancelled() && github.event_name == 'pull_request'
+       && !github.event.pull_request.draft && needs.changes.outputs.frontend == 'true'
+     permissions:
+       actions: read
+       contents: read
+       pull-requests: write
+     uses: WebbPulse/.github/.github/workflows/visual-review.yml@v3
+   ```
+
+### Why it is a separate job
+
+The capture runs the pull request's own code, so that job must not hold a token that can write.
+The comparison holds `pull-requests: write` and runs only code from this repository: it never
+checks out the caller. It treats the captures as untrusted. Names must match a strict pattern,
+only PNG files of a bounded size are decoded, the step that decodes them has no token, and a
+page's own text goes in the manifest and never in the comment. A pull request from a fork is
+skipped, because its token is read-only.
+
+### Where it may run
+
+**Capture only the local stack with seeded, made-up data, never staging or production.** The
+artifacts are public on a public repository. `webbpulse.e2e.visual` refuses any stage but
+`local` and any address that is not loopback, but the seed is the product's own: never load it
+with real people's data.
+
+**Do not turn this on in a private repository until someone has checked the storage it would
+use.** Artifacts there count toward the organization's paid storage allowance. Each frontend
+pull request run keeps its captures for 1 day and its review for 7, and each frontend push to
+the base branch keeps a baseline for 30. One capture of 15 pages is about 9 MB.
+
+### Inputs
+
+| Input | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `runs-on` | string | `ubuntu-latest` | |
+| `tooling-ref` | string | `""` | Ref of WebbPulse/.github whose actions run. Empty uses the commit this workflow was called at (`job.workflow_sha`). |
+
+Secrets: none. Outputs: none.
 
 ## `mutation.yml`
 

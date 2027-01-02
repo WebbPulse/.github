@@ -312,6 +312,22 @@ on:
         type: string
         required: false
         default: ""
+      visual-review:
+        description: >-
+          Capture the product's listed pages after the suite passes, on the stack it ran
+          against, for visual-review.yml to compare. Pass whether the frontend changed. Needs
+          webbpulse.e2e.visual and the file visual-review-path names. A draft pull request is
+          not captured. A page that cannot be captured is reported and never fails the job.
+          The capture can use up to 6 minutes of timeout-minutes, so raise that for a job
+          already near its limit, which could otherwise time out.
+        type: boolean
+        required: false
+        default: false
+      visual-review-path:
+        description: "The pytest file that captures the pages, from working-directory."
+        type: string
+        required: false
+        default: "e2e/visual_review.py"
       tooling-ref:
         description: >-
           Ref of WebbPulse/.github whose tools/affected-tests selects and reports the
@@ -1515,6 +1531,26 @@ jobs:
           main()
           PY
 
+      - name: Capture the pages for visual review
+        id: visual-capture
+        if: >-
+          !cancelled() && inputs.visual-review && steps.suite.outcome == 'success'
+          && github.event.pull_request.draft != true
+        continue-on-error: true
+        timeout-minutes: 6
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          VISUAL_REVIEW_PATH: ${{ inputs.visual-review-path }}
+          E2E_VISUAL_DIR: ${{ runner.temp }}/visual-captures
+        run: |
+          set -euo pipefail
+          status=0
+          python -m pytest "$VISUAL_REVIEW_PATH" -o addopts= --tb=short -q -rs --durations=5 || status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::Visual review: some pages were not captured. The step's log says why."
+          fi
+          exit "$status"
+
       - name: Compare the selection with the full run
         id: affected-report
         if: "!cancelled() && steps.affected-tooling-move.outcome == 'success'"
@@ -1596,6 +1632,26 @@ jobs:
           path: ${{ inputs.working-directory }}/e2e-browser-artifacts
           retention-days: 7
           if-no-files-found: ignore
+
+      - name: Upload the page captures
+        if: >-
+          !cancelled() && contains(fromJSON('["success", "failure"]'), steps.visual-capture.outcome)
+          && steps.scanned-upload-tooling.outcome == 'success'
+        continue-on-error: true
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.e2e-install.outputs.codeartifact-token }}
+          SCAN_CODEARTIFACT_NPM_TOKEN: ${{ steps.codeartifact-npm.outputs.token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.codeartifact-aws.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.codeartifact-aws.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.codeartifact-aws.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.e2e-install.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.codeartifact-npm.outputs.token != '' && 'SCAN_CODEARTIFACT_NPM_TOKEN' || '' }} ${{ steps.codeartifact-aws.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.codeartifact-aws.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.codeartifact-aws.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          name: ${{ github.event_name == 'pull_request' && 'visual-captures' || 'visual-baseline' }}
+          path: ${{ runner.temp }}/visual-captures
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 30 }}
+          if-no-files-found: ignore
+          overwrite: "true"
 
       - name: Upload the junit report
         if: always() && steps.scanned-upload-tooling.outcome == 'success'
