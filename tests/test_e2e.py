@@ -2303,7 +2303,7 @@ def test_a_newer_commits_deploy_supersedes_the_run(tmp_path: Path) -> None:
     assert step.process.returncode == 0, step.log
     assert step.outputs == {"by": NEWER_SHA, "deploy": "Frontend Deploy run 72"}
     assert step.calls == [TARGET_COMMIT, f"{DEPLOYS_SINCE}&per_page=100", newer]
-    assert "publishes a neutral check" in step.log
+    assert "publishes a cancelled check" in step.log
 
 
 def test_a_newer_deploy_still_running_supersedes_the_run(tmp_path: Path) -> None:
@@ -2773,8 +2773,8 @@ def publish_check(tmp_path: Path, **env: str) -> dict[str, object]:
     return check
 
 
-def test_a_superseded_run_whose_suite_passed_publishes_neutral(tmp_path: Path) -> None:
-    """A pass on a replaced environment is neutral, never a pass, and names the newer commit."""
+def test_a_superseded_run_whose_suite_passed_publishes_cancelled(tmp_path: Path) -> None:
+    """PLAT-1129: a required check accepts neutral, so a pass on a replaced environment is cancelled."""
     job_status = "success"
     check = publish_check(
         tmp_path,
@@ -2785,13 +2785,32 @@ def test_a_superseded_run_whose_suite_passed_publishes_neutral(tmp_path: Path) -
         SUPERSEDING_DEPLOY="Frontend Deploy run 72",
     )
     assert check["status"] == "completed"
-    assert check["conclusion"] == "neutral"
+    assert check["conclusion"] == "cancelled"
     assert check["head_sha"] == SHA
     output = check["output"]
     assert isinstance(output, dict)
     assert output["title"] == f"e2e (staging): superseded by {NEWER_SHA[:7]} (full)"
     assert f"Frontend Deploy run 72 deployed {NEWER_SHA}" in output["summary"]
     assert f"suite's own result ({job_status})" in output["summary"]
+
+
+@pytest.mark.parametrize("job_status", ["success", "failure", "cancelled", "skipped", ""])
+@pytest.mark.parametrize("suite_outcome", ["success", "failure", "cancelled", "skipped", ""])
+@pytest.mark.parametrize("superseded_by", ["", NEWER_SHA])
+@pytest.mark.parametrize("yielded_to", ["", NEWER_SHA])
+def test_only_a_suite_that_passed_on_its_own_commit_satisfies_a_required_check(
+    tmp_path: Path, job_status: str, suite_outcome: str, superseded_by: str, yielded_to: str
+) -> None:
+    """GitHub accepts success, neutral and skipped, so nothing but a real pass may publish one of them."""
+    check = publish_check(
+        tmp_path,
+        JOB_STATUS=job_status,
+        SUITE_OUTCOME=suite_outcome,
+        SUPERSEDED_BY=superseded_by,
+        YIELDED_TO=yielded_to,
+    )
+    real_pass = job_status == "success" and not superseded_by and not yielded_to
+    assert (check["conclusion"] in {"success", "neutral", "skipped"}) is real_pass
 
 
 def test_a_superseded_run_whose_suite_failed_publishes_failure(tmp_path: Path) -> None:
