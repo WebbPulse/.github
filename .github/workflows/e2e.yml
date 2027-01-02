@@ -53,6 +53,14 @@ on:
         type: boolean
         required: false
         default: false
+      staging-turns:
+        description: >-
+          Set true when every listed deploy workflow runs staging-turn.yml before its other
+          jobs. A deploy of a newer commit that is still held then neither delays nor supersedes
+          the suite. False counts every started deploy of a newer commit.
+        type: boolean
+        required: false
+        default: false
       production-branch:
         description: "Branch whose deploys mean production. Every other branch derives staging."
         type: string
@@ -560,6 +568,7 @@ jobs:
           DEPLOY_ATTEMPTS: "15"
           NEWEST_START_SECONDS: "100"
           NEWEST_COMMIT_ONLY: ${{ inputs.newest-commit-only }}
+          STAGING_TURNS: ${{ inputs.staging-turns }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           THIS_RUN_ID: ${{ github.event.workflow_run.id }}
@@ -837,7 +846,7 @@ jobs:
             ACTIVE=""
             HISTORY=""
             for ATTEMPT in $(seq 1 "$SETTLE_ATTEMPTS"); do
-              if [ -z "$HISTORY" ]; then
+              if [ "$STAGING_TURNS" = "true" ] && [ -z "$HISTORY" ]; then
                 HISTORY=$(gh api "repos/${REPOSITORY}/commits?sha=${SHA}&per_page=100" | jq -ce 'map(.sha)') || HISTORY=""
               fi
               if ! ACTIVE=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${FALLBACK_BRANCH}&per_page=100" \
@@ -1528,6 +1537,7 @@ jobs:
           DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
           HEALTH_PATH: ${{ inputs.health-path }}
           BACKEND_DEPLOY_WORKFLOW: ${{ inputs.backend-deploy-workflow }}
+          STAGING_TURNS: ${{ inputs.staging-turns }}
           ENFORCE: ${{ inputs.enforce-deploy-sha }}
         run: |
           set -euo pipefail
@@ -1536,13 +1546,15 @@ jobs:
           URL="${E2E_API_BASE_URL%/}${HEALTH_PATH}"
 
           backend_skipped_since() {
-            local deployed="$1" newest history
+            local deployed="$1" newest history="null"
             [ -n "$BACKEND_DEPLOY_WORKFLOW" ] || return 1
             [ "$(gh api "repos/${REPOSITORY}/compare/${deployed}...${TARGET_SHA}" --jq '.status' 2>/dev/null || true)" = "ahead" ] || return 1
-            history=$(gh api "repos/${REPOSITORY}/commits?sha=${TARGET_SHA}&per_page=100" 2>/dev/null | jq -ce 'map(.sha)') || return 1
+            if [ "$STAGING_TURNS" = "true" ]; then
+              history=$(gh api "repos/${REPOSITORY}/commits?sha=${TARGET_SHA}&per_page=100" 2>/dev/null | jq -ce 'map(.sha)') || return 1
+            fi
             newest=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&per_page=100" 2>/dev/null \
               | jq -r --arg name "$BACKEND_DEPLOY_WORKFLOW" --argjson history "$history" \
-                '[.workflow_runs[] | select(.name == $name and (.head_sha as $sha | $history | index($sha)))] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
+                '[.workflow_runs[] | select(.name == $name and ($history == null or (.head_sha as $sha | $history | index($sha))))] | sort_by(.created_at, .id) | last | if . == null then "" else "\(.head_sha) \(.status) \(.conclusion)" end' 2>/dev/null || true)
             [ "$newest" = "${deployed} completed success" ]
           }
 
@@ -2646,6 +2658,7 @@ jobs:
           DEPLOY_WORKFLOWS: ${{ inputs.deploy-workflows }}
           BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           MAX_COMPARES: "20"
+          STAGING_TURNS: ${{ inputs.staging-turns }}
         run: |
           set -uo pipefail
 
@@ -2663,10 +2676,10 @@ jobs:
           fi
 
           if ! CANDIDATES=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${BRANCH}&created=%3E%3D${COMMITTED}&per_page=100" \
-            | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" \
+            | jq -r --argjson names "$NAMES_JSON" --arg sha "$TARGET_SHA" --arg turns "$STAGING_TURNS" \
               '[.workflow_runs[]
                 | select(.head_sha != $sha
-                    and ((.event // "") | startswith("pull_request") | not)
+                    and ($turns != "true" or ((.event // "") | startswith("pull_request") | not))
                     and (.name as $name | $names | index($name))
                     and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
                     and .conclusion != "skipped")]
@@ -2679,7 +2692,7 @@ jobs:
 
           changed_environment() {
             local run_id="$1" outcome="$2" started
-            if [ "$outcome" = "success" ]; then
+            if [ "$STAGING_TURNS" != "true" ] || [ "$outcome" = "success" ]; then
               return 0
             fi
             if ! started=$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
@@ -2727,7 +2740,7 @@ jobs:
             fi
           done <<<"$CANDIDATES"
 
-          echo "No deploy of a newer commit on ${BRANCH} has changed it, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
+          echo "No deploy of a newer commit on ${BRANCH} has started, or each is still held by its staging turn, so ${E2E_ENVIRONMENT} still holds ${TARGET_SHA}."
 
       - name: Publish the check run
         id: publish

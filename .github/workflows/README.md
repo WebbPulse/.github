@@ -2426,6 +2426,7 @@ fails on a red suite, so the deploy workflow goes red and GitHub notifies.
 | `sha` | string | `""` | Commit the check run lands on. Empty lets the gate resolve it. When set, it must be a full 40 character lowercase sha already on the branch the run is for, or the gate fails before anything else runs. Since 3.81.0 (SEC-45). |
 | `deploy-workflows` | string | `""` | Comma separated deploy workflow names. The one whose successful run finished last owns the suite; list order breaks a tie. On a `push` run, any of them having a run on the commit, or having push filters that match the pushed diff, makes the push run yield; with neither, the push run owns the suite and verifies what is already deployed. Empty disables the sibling wait. |
 | `newest-commit-only` | boolean | `false` | Staging only, with `deploy-workflows` set: verify only the newest commit on the branch and never hold a runner waiting for a deploy. See [Newest commit only](#newest-commit-only). The template sets it. Since 3.131.0 (PLAT-708) |
+| `staging-turns` | boolean | `false` | Set `true` when every listed deploy workflow runs [`staging-turn.yml`](#staging-turnyml) before its other jobs: a newer commit's deploy that is still held then neither delays nor supersedes the suite. Off, every rule is as it was before. Since 3.196.0 (PLAT-1076). |
 | `production-branch` | string | `main` | Branch whose deploys mean production. |
 | `read-only-environments` | string | `production` | Comma separated environments that run read only. Sets `E2E_READ_ONLY`. |
 | `read-only-signed-in` | boolean | `false` | Let a read-only run on `main` in the `production` Environment sign in for the tests marked `e2e_signed_in_read_only`. Sets `E2E_READ_ONLY_SIGNED_IN`. See **Signed-in read-only on main** above. Since 3.143.0 (PLAT-752). |
@@ -2972,11 +2973,11 @@ the branch head always gets a real result. A cancelled suite stays `cancelled`. 
 leaves a warning and keeps the suite's result. This replaces a per-environment
 `cancel-in-progress` group, which would cancel the older suite only once the newer commit's
 e2e run started, after its deploys finished, and would reintroduce the displacement the
-per-commit group avoids. Since 3.93.0 (PLAT-581). Since 3.196.0 (PLAT-1076) a newer
-run that did not succeed counts only once a job other than its
+per-commit group avoids. Since 3.93.0 (PLAT-581). With `staging-turns: true`
+(since 3.196.0, PLAT-1076) a newer run that did not succeed counts only once a job other than its
 [`staging-turn.yml`](#staging-turnyml) checks has started, so a deploy still held by its turn,
 or cancelled before it, leaves the suite's result alone. An unknown job, a failed read or a run
-of more than 100 jobs counts as a change. The push gate likewise waits only for deploys of
+of more than 100 jobs counts as a change. With that input the push gate likewise waits only for deploys of
 older commits, because a newer one may be holding for this very suite.
 
 **Which check suite the check lands in.** The suite job publishes `e2e (<environment>)` through
@@ -3982,6 +3983,8 @@ jobs:
 
 - **Every job that can start first must need it**, directly or through another job. The suite's
   supersede step treats any other started job as a change to staging.
+- **Set `staging-turns: true` on `e2e.yml` too.** Without it a held deploy still delays and
+  supersedes the suite.
 - **A held deploy uses no runner.** One check runs at once. While it holds, up to six more
   follow, each behind the `staging-turn` GitHub Environment's 10-minute wait timer, so a check
   takes a runner for seconds and a deploy waits about an hour at most.
