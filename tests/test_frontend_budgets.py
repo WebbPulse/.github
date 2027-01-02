@@ -217,7 +217,9 @@ def test_bundle_budget_runs_after_the_build_only_when_there_is_one() -> None:
     assert isinstance(jobs, dict)
     names = [step.get("name") for step in jobs["typescript-ci"]["steps"]]
     assert names.index(BUNDLE_STEP) == names.index("Build") + 1
-    assert find_step("typescript-ci.yml", BUNDLE_STEP)["if"] == "inputs.build-command != ''"
+    assert find_step("typescript-ci.yml", BUNDLE_STEP)["if"] == (
+        "${{ !cancelled() && steps.build.outcome == 'success' }}"
+    )
 
 
 def test_no_bundle_budget_file_skips_the_check(tmp_path: Path) -> None:

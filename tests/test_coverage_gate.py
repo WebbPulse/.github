@@ -277,6 +277,7 @@ def test_typescript_gate_runs_after_the_unit_tests_only_when_set() -> None:
     unit = names.index("Unit tests")
     assert names[unit + 1] == "Gate the unit test coverage"
     condition = str(step(job, "Gate the unit test coverage")["if"])
+    assert "steps.unit.outcome == 'success'" in condition
     assert "inputs.test-command != ''" in condition
     assert "inputs.coverage_min_lines != '' || inputs.coverage_min_branches != ''" in condition
 
@@ -298,7 +299,7 @@ def test_typescript_tooling_checkout_fetches_the_gate_with_the_setup_action() ->
     assert "if" not in move
     assert 'mv .typescript-ci-tooling/tools/coverage-gate "$RUNNER_TEMP/coverage-gate"' in str(move["run"])
     install = step(job, "Install madge from its lockfile")
-    assert install["if"] == "inputs.circular-imports-path != ''"
+    assert "inputs.circular-imports-path != ''" in str(install["if"])
 
 
 def run_shard(tmp_path: Path, shard: str, call: str, environment: dict[str, str]) -> Path:
