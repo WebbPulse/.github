@@ -12,7 +12,10 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 Ecosystem = Literal["npm", "PyPI"]
 
@@ -48,7 +51,7 @@ class UvPackage(TypedDict):
     """
 
     name: str
-    version: str
+    version: NotRequired[str]
     source: NotRequired[UvSource]
 
 
@@ -95,6 +98,19 @@ def is_lockfile(path: str) -> bool:
     return PurePosixPath(path).name in LOCKFILE_NAMES
 
 
+@dataclass(frozen=True)
+class LockedPackages:
+    """Everything one lockfile pins.
+
+    Attributes:
+        public: The packages from the public registries.
+        other: The rest, which public advisories do not describe.
+    """
+
+    public: frozenset[Package]
+    other: frozenset[Package]
+
+
 def read_packages(path: str, text: str) -> frozenset[Package]:
     """Read the public packages one lockfile pins.
 
@@ -104,6 +120,22 @@ def read_packages(path: str, text: str) -> frozenset[Package]:
 
     Returns:
         The distinct package versions.
+
+    Raises:
+        LockfileError: The format is unknown or the content cannot be read.
+    """
+    return read_lockfile(path, text).public
+
+
+def read_lockfile(path: str, text: str) -> LockedPackages:
+    """Read every package one lockfile pins.
+
+    Args:
+        path: The lockfile's path, whose name picks the format.
+        text: The lockfile's content.
+
+    Returns:
+        The distinct package versions, public and other.
 
     Raises:
         LockfileError: The format is unknown or the content cannot be read.
@@ -118,20 +150,24 @@ def read_packages(path: str, text: str) -> frozenset[Package]:
         message = f"{path} is not a supported lockfile"
         raise LockfileError(message)
     try:
-        return reader(text)
+        entries = list(reader(text))
     except (ValueError, AttributeError, KeyError, TypeError) as error:
         message = f"{path} could not be read: {error}"
         raise LockfileError(message) from error
+    return LockedPackages(
+        public=frozenset(package for package, public in entries if public),
+        other=frozenset(package for package, public in entries if not public),
+    )
 
 
-def _read_uv(text: str) -> frozenset[Package]:
+def _read_uv(text: str) -> Iterator[tuple[Package, bool]]:
     """Read uv.lock.
 
     Args:
         text: The TOML content.
 
-    Returns:
-        The packages that came from PyPI.
+    Yields:
+        Each package, and whether it came from PyPI.
 
     Raises:
         LockfileError: The content has no lockfile version.
@@ -140,22 +176,20 @@ def _read_uv(text: str) -> frozenset[Package]:
     if "version" not in document:
         message = "no lockfile version"
         raise LockfileError(message)
-    packages = cast("list[UvPackage]", document.get("package", []))
-    return frozenset(
-        Package("PyPI", package["name"], package["version"])
-        for package in packages
-        if package.get("source", {}).get("registry", "").rstrip("/") == PYPI_INDEX
-    )
+    for package in cast("list[UvPackage]", document.get("package", [])):
+        index = package.get("source", {}).get("registry", "").rstrip("/")
+        version = package.get("version", "")
+        yield Package("PyPI", package["name"], version), index == PYPI_INDEX
 
 
-def _read_npm(text: str) -> frozenset[Package]:
+def _read_npm(text: str) -> Iterator[tuple[Package, bool]]:
     """Read package-lock.json, version 2 or 3.
 
     Args:
         text: The JSON content.
 
-    Returns:
-        The packages that came from the public registry.
+    Yields:
+        Each installed package, and whether it came from the public registry.
 
     Raises:
         LockfileError: The content has no packages map.
@@ -165,26 +199,26 @@ def _read_npm(text: str) -> frozenset[Package]:
         message = "no packages map; lockfileVersion 2 or 3 is needed"
         raise LockfileError(message)
     entries = cast("dict[str, NpmEntry]", document["packages"])
-    found: set[Package] = set()
     for folder, entry in entries.items():
         _, marker, folder_name = folder.rpartition("node_modules/")
         if not marker or entry.get("link") or "version" not in entry:
             continue
         name = entry.get("name", folder_name)
         public = entry.get("resolved", NPM_REGISTRY).startswith(NPM_REGISTRY)
-        if public and not name.startswith(OWN_SCOPE):
-            found.add(Package("npm", name, entry["version"]))
-    return frozenset(found)
+        yield (
+            Package("npm", name, entry["version"]),
+            public and not name.startswith(OWN_SCOPE),
+        )
 
 
-def _read_pnpm(text: str) -> frozenset[Package]:
+def _read_pnpm(text: str) -> Iterator[tuple[Package, bool]]:
     """Read the packages sections of pnpm-lock.yaml, version 9.
 
     Args:
         text: The YAML content, which may hold two documents.
 
-    Returns:
-        The registry packages outside our own scope.
+    Yields:
+        Each registry package, and whether it is outside our own scope.
 
     Raises:
         LockfileError: The content is not a version 9 lockfile.
@@ -192,7 +226,6 @@ def _read_pnpm(text: str) -> frozenset[Package]:
     if not re.search(r"^lockfileVersion: '9\.", text, re.MULTILINE):
         message = "lockfileVersion 9 is needed"
         raise LockfileError(message)
-    found: set[Package] = set()
     section = ""
     for line in text.splitlines():
         heading = PNPM_SECTION.match(line)
@@ -200,6 +233,6 @@ def _read_pnpm(text: str) -> frozenset[Package]:
             section = heading[1]
             continue
         entry = PNPM_PACKAGE.match(line) if section == "packages" else None
-        if entry and not entry["name"].startswith(OWN_SCOPE):
-            found.add(Package("npm", entry["name"], entry["version"]))
-    return frozenset(found)
+        if entry:
+            package = Package("npm", entry["name"], entry["version"])
+            yield package, not package.name.startswith(OWN_SCOPE)

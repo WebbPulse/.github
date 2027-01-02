@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Protocol, TypedDict, cast
 
 from lockfiles import LockfileError, Package, is_lockfile, read_packages
-from osv import Advisory, OsvError, find_advisories
+from osv import MARKER_PREFIX, Advisory, OsvError, find_advisories, quote
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -41,7 +41,6 @@ MAX_PAGES = 20
 MAX_NEW_TICKETS = 25
 TITLE_LIMIT = 200
 HTTP_NOT_FOUND = 404
-MARKER_PREFIX = "advisory-watch"
 NOT_COVERED = "Not covered: private repositories, `go.sum` and `requirements*.txt` files."
 TEAMS_FILE = Path(__file__).with_name("teams.json")
 
@@ -505,22 +504,6 @@ def scan(
                 finding.versions.add(package.version)
                 finding.places.add(place)
     return sorted(findings.values()), problems
-
-
-def quote(text: str) -> str:
-    """Show text from an advisory as one line of inline code.
-
-    Anybody can publish an advisory and agents read the tickets, so its text must not become
-    headings, mentions, links or a second marker.
-
-    Args:
-        text: The text.
-
-    Returns:
-        The Markdown.
-    """
-    line = " ".join(text.replace("`", " ").split())
-    return f"`{line.replace(MARKER_PREFIX, 'advisory watch')}`"
 
 
 def build_ticket(finding: Finding, team_id: str) -> TicketPayload:

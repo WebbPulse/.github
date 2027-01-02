@@ -168,6 +168,8 @@ secrets and behaviour.
   hour that `v3` points at the newest release.
 - [`advisory-watch.yml`](.github/workflows/README.md#advisory-watchyml) looks for known
   advisories in every public repository's lockfiles and files a ticket for each.
+- [`security_relock.py`](.github/workflows/README.md#security-fixes-inside-the-window) takes
+  one security fix into every affected repository under the 7-day window's one exemption.
 - [`sdk-release-tags.yml`](.github/workflows/README.md#sdk-release-tagsyml) creates
   Flagvane's SDK release tags.
 

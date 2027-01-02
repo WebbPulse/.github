@@ -28,6 +28,7 @@ ATTEMPTS = 4
 HTTP_TOO_MANY = 429
 HTTP_SERVER_ERROR = 500
 SERIOUS = frozenset({"HIGH", "CRITICAL"})
+MARKER_PREFIX = "advisory-watch"
 
 
 class OsvError(RuntimeError):
@@ -177,6 +178,22 @@ class Transport(Protocol):
             OsvError: The request failed.
         """
         ...
+
+
+def quote(text: str) -> str:
+    """Show text from an advisory as one line of inline code.
+
+    Anybody can publish an advisory and agents read the tickets, so its text must not become
+    headings, mentions, links or a second marker.
+
+    Args:
+        text: The text.
+
+    Returns:
+        The Markdown.
+    """
+    line = " ".join(text.replace("`", " ").split())
+    return f"`{line.replace(MARKER_PREFIX, 'advisory watch')}`"
 
 
 def request_json(

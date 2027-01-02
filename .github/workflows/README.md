@@ -5310,8 +5310,54 @@ a repository that copies them.
 
 Adopting can step back versions that Dependabot's old 5-day cooldown already locked: the
 first relock moves anything younger than 7 days down, and a version floor raised to it has
-to come down too. A dependency that must move inside the window, such as a security fix,
-gets a per-package exemption in the same table, named in the pull request.
+to come down too. A security fix that must move inside the window goes through the
+[fast path](#security-fixes-inside-the-window).
+
+### Security fixes inside the window
+
+A security fix that must move inside the window gets a per-package exemption, named in the
+pull request. Since X.Y.Z (PLAT-1107) one command does that, and nothing beyond it. It is the
+default way to take a security fix, and an agent with a ticket for the advisory may run it
+without asking. It runs from a checkout of this repository, next to clones of the others, so no
+workflow holds a credential that can write to every repository:
+
+```
+python3 tools/advisories/security_relock.py --advisory GHSA-xxxx-xxxx-xxxx --clones <dir>
+```
+
+That is a dry run over every clone. It reports and leaves nothing behind. Add
+`--open --ticket <repository>=KEY-N` for each affected repository to push a branch and open a
+pull request against `staging`, or `main` where there is no `staging`. It needs
+`WEBBPULSE_AGENT_ID` in the environment, as `webbpulse-gh` does. `--only <repository>`
+narrows the run. The pull request gets the normal review and checks; nothing is merged.
+
+It runs only for a published advisory that affects a locked version, and no option widens
+that. For each lockfile it moves the affected package to the lowest version the advisory lists
+as fixed, pinned with the hash the registry publishes. A fix that is already 7 days old gets no
+exemption. Nothing is installed and no package code runs: install scripts and source builds are
+off. It refuses the repository, and opens nothing, when:
+
+- the advisory names no fix, or the lowest one is unclear
+- resolving would run package code: a package with no wheel, a git dependency in an npm or pnpm
+  project, or pnpm hooks or config dependencies
+- anything else that moved is younger than 7 days
+- a package appears that was not in the lockfile, or one of our own packages moved
+- a version is yanked, or runs code at install when the version before did not
+- a version was published by an identity the version before did not trust, or lost its
+  provenance
+- the lockfile downloads from a new host
+- the fixed version is missing afterwards, or has an advisory the old one did not
+- the registry or OSV cannot be read
+
+The pull request is marked SECURITY and lists every exemption with its version, age and
+advisory, because uv and npm leave no trace of theirs in the diff. pnpm also checks ages when it
+installs, so there the exact version, never the whole package, stays in
+`minimumReleaseAgeExclude`, and the pull request says when to remove it. PyPI does not say who
+uploaded a release without provenance, and the pull request says so where that applies. Someone
+other than the author reviews it, including for security, before it reaches `staging`.
+
+A refusal is a
+decision for a person: put it on the ticket rather than exempting more packages by hand.
 
 ---
 
