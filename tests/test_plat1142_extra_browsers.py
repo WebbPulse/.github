@@ -1,8 +1,7 @@
-"""Behaviour of the extra-browsers input and its system package cache on e2e-local.yml."""
+"""Behaviour of the extra-browsers input and its browser cache on e2e-local.yml."""
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import subprocess
@@ -17,16 +16,11 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ROOT / ".github" / "workflows" / "e2e-local.yml"
 READ = "Read the extra browsers"
 BROWSER_CACHE = "Restore the playwright browser cache"
-RESTORE = "Restore the browsers' system packages"
-CHECK = "Check the cached system packages"
 INSTALL_MAIN = "Install the browser"
 INSTALL = "Install the extra browsers"
-COLLECT = "Collect the browsers' system packages"
-SAVE = "Save the browsers' system packages"
 RESTORE_BROWSERS = "Restore the cache of several browsers"
 SAVE_BROWSERS = "Save the cache of several browsers"
 BROWSERS_PREFIX = "playwright-browsers-ubuntu24-X64-1.50.0-chromium-with-webkit-"
-PREFIX = "playwright-packages-ubuntu24-X64-1.50.0-chromium-with-webkit-"
 
 
 @dataclass(frozen=True)
@@ -164,9 +158,8 @@ def test_the_input_is_off_by_default() -> None:
     extra = document.get("on", document.get(True))["workflow_call"]["inputs"]["extra-browsers"]
     assert (extra["type"], extra["required"], extra["default"]) == ("string", False, "")
     assert step(READ)["if"] == "inputs.extra-browsers != ''"
-    for name in (RESTORE_BROWSERS, RESTORE, INSTALL):
+    for name in (RESTORE_BROWSERS, INSTALL):
         assert step(name)["if"] == "steps.extra-browsers.outputs.names != ''"
-    assert step(CHECK)["if"] == "steps.browser-packages.outputs.cache-matched-key != ''"
 
 
 def test_the_combined_cache_step_is_skipped_with_extra_browsers() -> None:
@@ -181,7 +174,7 @@ def test_names_are_normalised(tmp_path: Path, extra: str) -> None:
     """Case, separators, repeats and the main browser do not change what is installed."""
     result = read(tmp_path, extra)
     assert result.returncode == 0, result.text
-    assert result.outputs == {"names": "webkit", "browsers-prefix": BROWSERS_PREFIX, "packages-prefix": PREFIX}
+    assert result.outputs == {"names": "webkit", "browsers-prefix": BROWSERS_PREFIX}
 
 
 def test_the_order_of_names_does_not_change_the_keys(tmp_path: Path) -> None:
@@ -189,14 +182,13 @@ def test_the_order_of_names_does_not_change_the_keys(tmp_path: Path) -> None:
     first = read(tmp_path, "webkit,firefox", channel="chromium").outputs
     assert first == read(tmp_path, "firefox webkit", channel="chromium").outputs
     assert first["names"] == "firefox webkit"
-    assert first["packages-prefix"].endswith("-chromium-chromium-with-firefox+webkit-")
+    assert first["browsers-prefix"].endswith("-chromium-chromium-with-firefox+webkit-")
 
 
-@pytest.mark.parametrize("output", ["browsers-prefix", "packages-prefix"])
-def test_one_selection_never_matches_the_cache_of_another(tmp_path: Path, output: str) -> None:
-    """Both caches are restored by prefix, so no prefix may begin another selection's key."""
-    one = read(tmp_path, "firefox").outputs[output]
-    two = read(tmp_path, "firefox webkit").outputs[output]
+def test_one_selection_never_matches_the_cache_of_another(tmp_path: Path) -> None:
+    """The cache is restored by prefix, so no prefix may begin another selection's key."""
+    one = read(tmp_path, "firefox").outputs["browsers-prefix"]
+    two = read(tmp_path, "firefox webkit").outputs["browsers-prefix"]
     assert not two.startswith(one)
 
 
@@ -320,71 +312,6 @@ def test_the_launch_check_gives_the_main_browser_its_channel() -> None:
     assert cast("dict[str, str]", step(INSTALL)["env"])["CHANNEL"] == "${{ inputs.browser-channel }}"
 
 
-def test_only_packages_in_the_signed_index_are_used(tmp_path: Path) -> None:
-    """Apt trusts a cached archive on its size alone, so the step compares the digest first."""
-    cache = tmp_path / ".cache" / "playwright-packages"
-    cache.mkdir(parents=True)
-    (cache / "good.deb").write_bytes(b"good")
-    (cache / "evil.deb").write_bytes(b"evil")
-    (cache / "notes.txt").write_bytes(b"good")
-    archives = tmp_path / "archives"
-    archives.mkdir()
-    stub(tmp_path, "sudo", 'if [ "$1" = apt-get ]; then exit 0; fi\nexec "$@"')
-    stub(tmp_path, "apt-cache", f"echo 'Package: good'\necho 'SHA256: {hashlib.sha256(b'good').hexdigest()}'")
-    result = run(tmp_path, CHECK, {"APT_ARCHIVES": str(archives)})
-    assert result.returncode == 0, result.text
-    assert [path.name for path in archives.iterdir()] == ["good.deb"]
-    assert "1 cached packages match" in result.text
-    assert "1 do not" in result.text
-
-
-def collect(tmp_path: Path, matched: str = "") -> Outcome:
-    """Run the collect step against the test's archive folder.
-
-    Args:
-        tmp_path: The test's scratch directory.
-        matched: The cache key restored earlier in the job.
-
-    Returns:
-        The finished run.
-    """
-    (tmp_path / "archives").mkdir(exist_ok=True)
-    return run(
-        tmp_path,
-        COLLECT,
-        {"APT_ARCHIVES": str(tmp_path / "archives"), "MATCHED_KEY": matched, "PREFIX": PREFIX},
-    )
-
-
-def test_packages_are_saved_once_per_content(tmp_path: Path) -> None:
-    """The key follows the packages, so an unchanged set is not saved again."""
-    archives = tmp_path / "archives"
-    archives.mkdir()
-    (archives / "one.deb").write_bytes(b"one")
-    first = collect(tmp_path)
-    assert first.returncode == 0, first.text
-    assert first.outputs["key"].startswith(PREFIX)
-    assert (tmp_path / ".cache" / "playwright-packages" / "one.deb").read_bytes() == b"one"
-    assert collect(tmp_path, first.outputs["key"]).outputs == {}
-    (archives / "one.deb").write_bytes(b"two")
-    assert collect(tmp_path, first.outputs["key"]).outputs["key"] != first.outputs["key"]
-
-
-def test_nothing_downloaded_saves_nothing(tmp_path: Path) -> None:
-    """An empty archive folder is not an error."""
-    result = collect(tmp_path)
-    assert result.returncode == 0, result.text
-    assert result.outputs == {}
-
-
-@pytest.mark.parametrize("name", [COLLECT, SAVE, SAVE_BROWSERS])
-def test_only_a_push_saves(name: str) -> None:
-    """Dropping the event condition from any step that saves fails here."""
-    condition = cast("str", step(name)["if"])
-    assert condition.endswith("&& github.event_name == 'push'")
-    assert "||" not in condition
-
-
 def test_every_cache_step_for_extra_browsers_is_split() -> None:
     """The combined action saves at the end of any job, so only the older step may use it."""
     combined = [candidate for candidate in steps() if str(candidate.get("uses", "")).startswith("actions/cache@")]
@@ -394,10 +321,22 @@ def test_every_cache_step_for_extra_browsers_is_split() -> None:
         if "playwright" in cast("dict[str, str]", candidate["with"])["path"]
     ]
     assert touching == [BROWSER_CACHE]
-    for restore, save in ((RESTORE, SAVE), (RESTORE_BROWSERS, SAVE_BROWSERS)):
-        assert cast("str", step(restore)["uses"]).startswith("actions/cache/restore@")
-        assert cast("str", step(save)["uses"]).startswith("actions/cache/save@")
-        assert settings(save)["path"] == settings(restore)["path"]
+    assert cast("str", step(RESTORE_BROWSERS)["uses"]).startswith("actions/cache/restore@")
+    assert cast("str", step(SAVE_BROWSERS)["uses"]).startswith("actions/cache/save@")
+    assert settings(SAVE_BROWSERS)["path"] == settings(RESTORE_BROWSERS)["path"]
+
+
+def test_no_system_package_is_cached() -> None:
+    """Apt trusts a package already in its archive folder on size alone, so none may come from a cache."""
+    cached = [
+        cast("dict[str, str]", candidate["with"])["path"]
+        for candidate in steps()
+        if str(candidate.get("uses", "")).startswith("actions/cache")
+    ]
+    assert cached
+    assert not [path for path in cached if "packages" in path or "/apt" in path]
+    scripts = [str(candidate.get("run", "")) for candidate in steps()]
+    assert not [script for script in scripts if "/var/cache/apt" in script or ".deb" in script]
 
 
 def test_a_repaired_browser_cache_can_replace_a_damaged_one() -> None:
@@ -408,10 +347,7 @@ def test_a_repaired_browser_cache_can_replace_a_damaged_one() -> None:
 
 
 def test_the_steps_run_in_order() -> None:
-    """Packages are checked before any install and collected before the suite can add more."""
+    """The cache is restored before any install and saved after the launch check."""
     names = [candidate.get("name") for candidate in steps()]
-    positions = [
-        names.index(name)
-        for name in (READ, RESTORE_BROWSERS, RESTORE, CHECK, INSTALL_MAIN, INSTALL, SAVE_BROWSERS, COLLECT, SAVE)
-    ]
+    positions = [names.index(name) for name in (READ, RESTORE_BROWSERS, INSTALL_MAIN, INSTALL, SAVE_BROWSERS)]
     assert positions == sorted(positions)
