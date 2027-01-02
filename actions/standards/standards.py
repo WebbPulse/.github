@@ -66,6 +66,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent / "checks-common")]
 
 import checks_common
 import floor
+import preset_files
 from checks_common import Allowlist, Report, discover, load_allowlist, publish
 from comments import Comment, Language, find_comments, language_of
 
@@ -1221,7 +1222,7 @@ def check(options: Options, allowlist: Allowlist[Rule]) -> tuple[list[Finding], 
             floor.preset_table(allowlist.document),
             options.allowlist,
             options.tflint_preset,
-            floor.fetch_url,
+            preset_files.read_preset,
         )
     )
     findings.extend(shellcheck_findings(root, files))
