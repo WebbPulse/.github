@@ -452,77 +452,6 @@ jobs:
           echo "::error::affected-tests must be off or report, got $AFFECTED_TESTS."
           exit 1
 
-      - name: Name the affected test artifacts
-        id: affected-names
-        if: inputs.affected-tests == 'report'
-        continue-on-error: true
-        env:
-          WORKING_DIRECTORY: ${{ inputs.working-directory }}
-        run: |
-          set -euo pipefail
-          python3 "$RUNNER_TEMP/affected-tests/affected_tests.py" names \
-            --working-directory "$WORKING_DIRECTORY"
-
-      - name: Select the affected tests
-        id: affected
-        if: inputs.affected-tests == 'report'
-        continue-on-error: true
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          AFFECTED_BASE: ${{ inputs.affected-tests-base }}
-          WORKING_DIRECTORY: ${{ inputs.working-directory }}
-          SELECT_UNIT: ${{ inputs.test-command != '' }}
-          RUN_ALL_PATHS: ${{ inputs.affected-run-all-paths }}
-          E2E_TEST_MAP: ${{ inputs.e2e-test-map }}
-          E2E_SMOKE_TESTS: ${{ inputs.e2e-smoke-tests }}
-        run: |
-          set -euo pipefail
-          python3 "$RUNNER_TEMP/affected-tests/affected_tests.py" select \
-            --event-name "$EVENT_NAME" \
-            --base "$AFFECTED_BASE" \
-            --working-directory "$WORKING_DIRECTORY" \
-            --unit "$SELECT_UNIT" \
-            --run-all-paths "$RUN_ALL_PATHS" \
-            --e2e-map "$E2E_TEST_MAP" \
-            --e2e-smoke "$E2E_SMOKE_TESTS" \
-            --workspace "$GITHUB_WORKSPACE" \
-            --vitest-output "$RUNNER_TEMP/affected-tests-work/vitest-list.json" \
-            --output "$RUNNER_TEMP/affected-tests-selection/selection.json"
-
-      - name: Check out the scanned upload action
-        id: scanned-upload-tooling
-        if: always()
-        continue-on-error: true
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: WebbPulse/.github
-          ref: ${{ steps.tooling-ref.outputs.ref }}
-          path: .scanned-upload-tooling
-          sparse-checkout: actions/scanned-upload
-          persist-credentials: false
-
-      - name: Upload the affected test selection
-        if: steps.affected-names.outcome == 'success' && steps.scanned-upload-tooling.outcome == 'success'
-        continue-on-error: true
-        uses: ./.scanned-upload-tooling/actions/scanned-upload
-        env:
-          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
-          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
-          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
-          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
-        with:
-          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
-          name: ${{ steps.affected-names.outputs.selection-artifact }}
-          path: ${{ runner.temp }}/affected-tests-selection/selection.json
-          retention-days: 7
-          if-no-files-found: warn
-
-      - name: Remove the scanned upload action
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ github.workspace }}
-        run: rm -rf .scanned-upload-tooling
-
       - name: Audit dependencies for vulnerabilities
         id: audit
         if: inputs.audit-level != ''
@@ -595,6 +524,77 @@ jobs:
             echo "::error::The npm login was not removed, so no check ran."
             exit 1
           fi
+
+      - name: Name the affected test artifacts
+        id: affected-names
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.affected-tests == 'report' }}
+        continue-on-error: true
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/affected-tests/affected_tests.py" names \
+            --working-directory "$WORKING_DIRECTORY"
+
+      - name: Select the affected tests
+        id: affected
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && inputs.affected-tests == 'report' }}
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          AFFECTED_BASE: ${{ inputs.affected-tests-base }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          SELECT_UNIT: ${{ inputs.test-command != '' }}
+          RUN_ALL_PATHS: ${{ inputs.affected-run-all-paths }}
+          E2E_TEST_MAP: ${{ inputs.e2e-test-map }}
+          E2E_SMOKE_TESTS: ${{ inputs.e2e-smoke-tests }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/affected-tests/affected_tests.py" select \
+            --event-name "$EVENT_NAME" \
+            --base "$AFFECTED_BASE" \
+            --working-directory "$WORKING_DIRECTORY" \
+            --unit "$SELECT_UNIT" \
+            --run-all-paths "$RUN_ALL_PATHS" \
+            --e2e-map "$E2E_TEST_MAP" \
+            --e2e-smoke "$E2E_SMOKE_TESTS" \
+            --workspace "$GITHUB_WORKSPACE" \
+            --vitest-output "$RUNNER_TEMP/affected-tests-work/vitest-list.json" \
+            --output "$RUNNER_TEMP/affected-tests-selection/selection.json"
+
+      - name: Check out the scanned upload action
+        id: scanned-upload-tooling
+        if: always()
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: WebbPulse/.github
+          ref: ${{ steps.tooling-ref.outputs.ref }}
+          path: .scanned-upload-tooling
+          sparse-checkout: actions/scanned-upload
+          persist-credentials: false
+
+      - name: Upload the affected test selection
+        if: ${{ !cancelled() && steps.affected-names.outcome == 'success' && steps.scanned-upload-tooling.outcome == 'success' }}
+        continue-on-error: true
+        uses: ./.scanned-upload-tooling/actions/scanned-upload
+        env:
+          SCAN_CODEARTIFACT_TOKEN: ${{ steps.ci-setup.outputs.codeartifact-token }}
+          SCAN_AWS_ACCESS_KEY_ID: ${{ steps.ci-setup.outputs.aws-access-key-id }}
+          SCAN_AWS_SECRET_ACCESS_KEY: ${{ steps.ci-setup.outputs.aws-secret-access-key }}
+          SCAN_AWS_SESSION_TOKEN: ${{ steps.ci-setup.outputs.aws-session-token }}
+        with:
+          known-secret-env: ${{ steps.ci-setup.outputs.codeartifact-token != '' && 'SCAN_CODEARTIFACT_TOKEN' || '' }} ${{ steps.ci-setup.outputs.aws-access-key-id != '' && 'SCAN_AWS_ACCESS_KEY_ID' || '' }} ${{ steps.ci-setup.outputs.aws-secret-access-key != '' && 'SCAN_AWS_SECRET_ACCESS_KEY' || '' }} ${{ steps.ci-setup.outputs.aws-session-token != '' && 'SCAN_AWS_SESSION_TOKEN' || '' }}
+          name: ${{ steps.affected-names.outputs.selection-artifact }}
+          path: ${{ runner.temp }}/affected-tests-selection/selection.json
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Remove the scanned upload action
+        if: always()
+        continue-on-error: true
+        working-directory: ${{ github.workspace }}
+        run: rm -rf .scanned-upload-tooling
 
       - name: Install madge from its lockfile
         id: madge

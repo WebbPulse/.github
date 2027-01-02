@@ -103,6 +103,7 @@ work as before.
 - In `typescript-ci.yml`, no check runs until the `Confirm the setup finished` step has seen the
   CI tooling leave the workspace and, when `codeartifact-domain` is set, the npm login removed.
   A failed audit still removes the login, and the checks still run.
+  The [affected test selection](#affected-test-selection) waits for the same step.
 - A step that needs another one's result is skipped when that one fails: the circular import
   check needs madge, the coverage gate needs passing unit tests, and the bundle budget needs a
   successful build.
