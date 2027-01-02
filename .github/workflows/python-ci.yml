@@ -335,7 +335,7 @@ jobs:
             echo "::error::pytest-pool-domains sizes the pooled domains by time, so it needs pytest-shard-target-seconds."
             exit 1
           fi
-          if [ "${COMBINE_STATIC_CHECKS:-false}" = "true" ] && printf '%s' "$REQUIRED_WHEN_CHANGED" | grep -Eq '^[[:space:]]*(typecheck|security)[[:space:]]*:'; then
+          if [ "${COMBINE_STATIC_CHECKS:-false}" = "true" ] && grep -Eq '^[[:space:]]*(typecheck|security)[[:space:]]*:' <<< "$REQUIRED_WHEN_CHANGED"; then
             echo "::error::combine-static-checks runs the type check and security scans in the lint job, so name lint in required-when-changed instead of typecheck or security."
             exit 1
           fi

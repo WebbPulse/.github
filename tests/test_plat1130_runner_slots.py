@@ -215,6 +215,13 @@ def test_pull_requests_do_not_start_the_durations_job() -> None:
         ({"POOL_DOMAINS": "true"}, 1),
         ({"COMBINE_STATIC_CHECKS": "true", "REQUIRED_WHEN_CHANGED": "lint: security"}, 0),
         ({"COMBINE_STATIC_CHECKS": "true", "REQUIRED_WHEN_CHANGED": "lint: backend\n  typecheck: backend"}, 1),
+        (
+            {
+                "COMBINE_STATIC_CHECKS": "true",
+                "REQUIRED_WHEN_CHANGED": "typecheck: backend\n" + "lint: backend\n" * 7000,
+            },
+            1,
+        ),
         ({"REQUIRED_WHEN_CHANGED": "security: backend"}, 0),
     ],
 )
@@ -233,7 +240,11 @@ def test_input_combinations_are_checked(values: dict[str, str], code: int) -> No
         "PATH": os.environ["PATH"],
     }
     result = subprocess.run(
-        ["bash", "-c", script], env={**defaults, **values}, capture_output=True, text=True, check=False
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        env={**defaults, **values},
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert result.returncode == code, result.stdout + result.stderr
 
