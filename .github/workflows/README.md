@@ -4080,6 +4080,45 @@ A composite action that judges once whether a push deploy to `staging` must hold
 - **It never fails a deploy.** On the last check, or at once when GitHub refuses a read, it
   prints a warning and the deploy goes ahead.
 
+## `actions/last-passing-base`
+
+A composite action for products whose CI runs on `staging` pushes and picks its jobs with
+`dorny/paths-filter`. On a push, that filter compares only with the previous push. GitHub cancels
+a queued run when a newer push arrives, so the cancelled run's changes are then never checked.
+This finds the nearest earlier commit whose push run of the same workflow passed. Since X.Y.Z
+(PLAT-1156).
+
+| Output | What it holds |
+|---|---|
+| `base` | The full commit sha to compare with. Empty on any event but a push, and when `run-all` is `true`. |
+| `run-all` | `true` when a push has nothing to compare with, so every job must run. |
+
+```yaml
+  changes:
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      backend: ${{ steps.since.outputs.run-all == 'true' || steps.filter.outputs.backend }}
+      frontend: ${{ steps.since.outputs.run-all == 'true' || steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@<sha>
+      - id: since
+        uses: WebbPulse/.github/actions/last-passing-base@v3
+      - id: filter
+        uses: dorny/paths-filter@<sha>
+        with:
+          base: ${{ steps.since.outputs.base }}
+          filters: ...
+```
+
+- **Every output needs the `run-all` test.** Without it, a push with no base falls back to the
+  previous push.
+- **Only a run that passed counts.** A failed run may have stopped before some jobs ran.
+- **It looks back 99 commits.** When none of them passed, or GitHub does not answer, it prints a
+  warning and sets `run-all`. It never fails the job.
+- **Pull requests are unchanged:** both the action and the filter ignore `base` there.
+
 ## `staging-turn.yml`
 
 Holds a push deploy to `staging` until the suite verifying an older commit has finished. Since

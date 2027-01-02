@@ -30,6 +30,8 @@ the templates and some examples, are here and are public.
   as an artifact only after scanning it for credentials;
   [`actions/staging-turn`](actions/staging-turn/action.yml), which judges whether a
   staging deploy must hold for the suite on an older commit, for `staging-turn.yml`;
+  [`actions/last-passing-base`](actions/last-passing-base/action.yml), which finds the
+  commit a staging push's change filter should compare with;
   [`actions/visual-review`](actions/visual-review/action.yml), which compares a pull
   request's page captures with the base branch's and draws contact sheets;
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on

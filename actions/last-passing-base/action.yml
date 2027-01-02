@@ -1,0 +1,30 @@
+name: Last passing base
+description: >-
+  Finds the commit a branch push should be compared with: the nearest earlier commit whose run
+  of the same workflow passed. GitHub cancels a queued run when a newer push arrives, so comparing
+  with the previous push alone skips the cancelled run's changes. Only reads, and never fails the
+  job: when there is no such commit, or GitHub does not answer, `run-all` is true. The job needs
+  `actions: read` and `contents: read`.
+
+outputs:
+  base:
+    description: >-
+      The full commit sha to compare with, for the `base` of dorny/paths-filter. Empty on any event
+      but a push, and when `run-all` is true.
+    value: ${{ steps.find.outputs.base }}
+  run-all:
+    description: "true when a push has no commit to compare with, so every job must run, otherwise false."
+    value: ${{ steps.find.outputs.run-all }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find the last commit that passed
+      id: find
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python3 -I "$ACTION_PATH/last_passing_base.py"
