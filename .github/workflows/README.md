@@ -2723,10 +2723,18 @@ fails the gate, so a dispatch cannot point the suite, which runs with the Enviro
 credentials and publishes `e2e (<environment>)`, at a commit from a fork or an unmerged branch.
 Since 3.81.0 (SEC-45).
 
-- On `workflow_dispatch`, when `deploy-workflows` is empty, or on any event that is neither
-  `workflow_run` nor `push`, the run owns the suite. The commit is the `sha` input or
+- When `deploy-workflows` is empty, or on any event that is not `workflow_run`, `push` or
+  `workflow_dispatch`, the run owns the suite. The commit is the `sha` input or
   `github.sha`, and the environment is the `environment` input or derived from
   `github.ref_name`.
+- On `workflow_dispatch` with `deploy-workflows` set, the commit and environment are found the
+  same way. Since 3.203.0 (PLAT-938) the gate then waits up to 30 minutes for every listed
+  deploy on that commit. If one ended without a success, it publishes the failed check and the
+  suite does not run. It does the same when the latest finished run of a listed deploy, on that
+  commit or an older one, did not succeed. If one is still unfinished after the wait, the run fails and publishes no
+  check. A run that had to wait yields when another run opened the check after the last deploy
+  finished, so one suite judges the commit. With `staging-turns` on, the run also fails without
+  a check while a listed deploy of an older commit is unfinished.
 - On `push` with `deploy-workflows` set, the commit is the `sha` input or `github.sha` and the
   environment is derived from the pushed branch the same way. The gate looks up runs of every
   listed name on that commit. If any exists, whatever its state, the run that deploy triggers

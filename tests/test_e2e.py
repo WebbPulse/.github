@@ -260,6 +260,7 @@ def run_gate(
         "PRODUCTION_BRANCH": "main",
         "INPUT_ENVIRONMENT": "",
         "INPUT_SHA": "",
+        "INPUT_CHECK_NAME": "",
         "FALLBACK_BRANCH": "staging",
         "READ_ONLY_ENVIRONMENTS": "production",
         "GITHUB_SHA": SHA,
@@ -626,16 +627,271 @@ def test_dispatch_warns_that_its_check_may_not_satisfy_the_ruleset(tmp_path: Pat
     """A dispatched run owns the suite and says in the job summary how to get a counted check."""
     summary = tmp_path / "summary.md"
     gate = run_gate(
-        tmp_path, {}, EVENT_NAME="workflow_dispatch", DEPLOY_WORKFLOWS=deploy_workflows, GITHUB_STEP_SUMMARY=str(summary)
+        tmp_path,
+        {**SETTLED, ON_COMMIT: [runs()]},
+        EVENT_NAME="workflow_dispatch",
+        DEPLOY_WORKFLOWS=deploy_workflows,
+        GITHUB_STEP_SUMMARY=str(summary),
     )
     assert gate.process.returncode == 0, gate.log
     assert gate.outputs["run"] == "true"
-    assert gate.calls == []
+    assert bool(gate.calls) is bool(deploy_workflows)
     assert "::warning::A dispatched run" in gate.log
     written = summary.read_text(encoding="utf-8")
     assert "push or pull_request" in written
     assert "gh run rerun" in written
     assert "never merge it by API" in written
+
+
+STAGING_CHECK = f"repos/WebbPulse/Example/commits/{SHA}/check-runs?check_name=e2e%20%28staging%29"
+DEPLOYED_AT = "2027-01-01T06:36:51Z"
+HISTORY = f"repos/WebbPulse/Example/commits?sha={SHA}"
+SETTLED: dict[str, list[object]] = {
+    HISTORY: [[{"sha": SHA}, {"sha": BEFORE}]],
+    ON_BRANCH: [{"workflow_runs": []}],
+}
+
+
+def finished(name: str, run_id: int, conclusion: str = "success") -> dict[str, object]:
+    """Build a finished deploy run on the dispatched commit.
+
+    Args:
+        name: The deploy workflow's name.
+        run_id: The run id.
+        conclusion: The run's conclusion.
+
+    Returns:
+        The run mapping.
+    """
+    return run(
+        {
+            "id": run_id,
+            "name": name,
+            "status": "completed",
+            "conclusion": conclusion,
+            "run_attempt": 1,
+            "created_at": "2027-01-01T06:30:00Z",
+            "updated_at": DEPLOYED_AT,
+        }
+    )
+
+
+def check_opened(started_at: str, app: str = "github-actions") -> dict[str, object]:
+    """List one e2e check run on the dispatched commit.
+
+    Args:
+        started_at: When the check run started.
+        app: The slug of the App that published it.
+
+    Returns:
+        The listing mapping.
+    """
+    return {"check_runs": [{"app": {"slug": app}, "started_at": started_at, "status": "in_progress"}]}
+
+
+@pytest.mark.parametrize("status", ["queued", "waiting", "in_progress"])
+def test_a_dispatched_run_waits_for_every_listed_deploy(tmp_path: Path, status: str) -> None:
+    """The frontend's dispatch must not test the old backend while its deploy is still moving."""
+    frontend = finished("Frontend Deploy", 2)
+    moving = run({"id": 1, "status": status})
+    gate = run_gate(
+        tmp_path,
+        {
+            **SETTLED,
+            ON_COMMIT: [runs(frontend, moving), runs(frontend, moving), runs(frontend, finished("Deploy Backend", 1))],
+            STAGING_CHECK: [{"check_runs": []}],
+        },
+        EVENT_NAME="workflow_dispatch",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.sleeps == [120]
+
+
+def test_a_dispatched_run_never_passes_a_deploy_that_outlasts_the_wait(tmp_path: Path) -> None:
+    """Running out of time fails the run and leaves the commit without a check."""
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs(run())]}, EVENT_NAME="workflow_dispatch", DEPLOY_ATTEMPTS="3")
+    assert gate.process.returncode == 1
+    assert gate.outputs == {}
+    assert "did not finish within 6 minutes" in gate.log
+
+
+@pytest.mark.parametrize("status", ["queued", "waiting", "in_progress"])
+def test_a_deploy_that_never_finishes_ends_the_dispatched_run_in_half_an_hour(tmp_path: Path, status: str) -> None:
+    """With the shipped limits the run stops by itself, inside the job's timeout, and says what to do."""
+    gate = run_gate(tmp_path, {ON_COMMIT: [runs(run({"id": 1, "status": status}))]}, EVENT_NAME="workflow_dispatch")
+    job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["gate"]
+    assert gate.process.returncode == 1
+    assert gate.outputs == {}
+    assert gate.sleeps == [120] * 15
+    assert sum(gate.sleeps) < job["timeout-minutes"] * 60
+    assert f"::error::Deploy Backend on {SHA} did not finish within 30 minutes" in gate.log
+    assert "The suite did not run and no check run was published." in gate.log
+    assert "Dispatch it again once that deploy has finished." in gate.log
+
+
+def test_a_waiting_gate_holds_no_lock_and_starts_no_suite() -> None:
+    """Only the suite job queues, and it needs the gate's go-ahead, so a wait blocks no other run."""
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    assert "concurrency" not in document
+    assert "concurrency" not in document["jobs"]["gate"]
+    assert document["jobs"]["e2e"]["needs"] == "gate"
+    assert document["jobs"]["e2e"]["if"] == "needs.gate.outputs.run == 'true'"
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+def test_a_dispatched_run_publishes_a_failed_deploy(tmp_path: Path, conclusion: str) -> None:
+    """A commit whose deploy did not succeed is not on staging, so the suite never runs there."""
+    gate = run_gate(
+        tmp_path,
+        {ON_COMMIT: [runs(finished("Frontend Deploy", 2), finished("Deploy Backend", 1, conclusion))]},
+        EVENT_NAME="workflow_dispatch",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == f"Deploy Backend run 1 attempt 1 concluded {conclusion}"
+
+
+@pytest.mark.parametrize(
+    ("check", "owns"),
+    [
+        (check_opened("2027-01-01T06:37:10Z"), False),
+        (check_opened("2027-01-01T06:33:44Z"), True),
+        (check_opened("2027-01-01T06:37:10Z", app="another-app"), True),
+        ({"check_runs": []}, True),
+    ],
+)
+def test_a_dispatched_run_that_waited_yields_to_the_one_that_did_not(
+    tmp_path: Path,
+    check: dict[str, object],
+    owns: bool,  # noqa: FBT001
+) -> None:
+    """The last deploy dispatches a run too, so the one that waited must not test the commit twice."""
+    settled = runs(finished("Frontend Deploy", 2), finished("Deploy Backend", 1))
+    gate = run_gate(
+        tmp_path,
+        {**SETTLED, ON_COMMIT: [runs(run()), runs(run()), settled], STAGING_CHECK: [check]},
+        EVENT_NAME="workflow_dispatch",
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == str(owns).lower()
+    assert gate.outputs["failed"] == ""
+
+
+def test_a_dispatched_run_on_a_settled_commit_repeats_the_suite(tmp_path: Path) -> None:
+    """Asking again for a commit that is already deployed always runs the suite."""
+    gate = run_gate(
+        tmp_path,
+        {
+            **SETTLED,
+            ON_COMMIT: [runs(finished("Frontend Deploy", 2), finished("Deploy Backend", 1))],
+            STAGING_CHECK: [check_opened("2027-01-01T06:37:10Z")],
+        },
+        EVENT_NAME="workflow_dispatch",
+    )
+    assert gate.outputs["run"] == "true", gate.log
+    assert gate.sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("branch", "code"),
+    [([runs(run({"id": 7, "status": "waiting"}, sha=BEFORE))], 1), ([runs()], 0), (None, 1)],
+    ids=["older-held", "settled", "refused"],
+)
+def test_with_turns_on_a_dispatched_run_needs_older_deploys_finished(
+    tmp_path: Path, branch: list[object] | None, code: int
+) -> None:
+    """A commit that deploys nothing cannot pass by hand while an older one is still held."""
+    fixture: dict[str, list[object]] = {
+        ON_COMMIT: [runs()],
+        HISTORY: [[{"sha": SHA}, {"sha": BEFORE}]],
+    }
+    if branch is not None:
+        fixture[ON_BRANCH] = branch
+    gate = run_gate(tmp_path, fixture, EVENT_NAME="workflow_dispatch", STAGING_TURNS="true")
+    assert gate.process.returncode == code, gate.log
+    assert gate.outputs.get("run") == ("true" if code == 0 else None)
+
+
+def older_deploy(run_id: int, conclusion: str, *, sha: str = BEFORE, name: str = "Frontend Deploy") -> dict[str, object]:
+    """Build a finished deploy of another commit on the branch; a higher id was created later.
+
+    Args:
+        run_id: The run id, also the minute it was created.
+        conclusion: The run's conclusion.
+        sha: The commit it deployed.
+        name: The deploy workflow's name.
+
+    Returns:
+        The run mapping.
+    """
+    return run(
+        {
+            "id": run_id,
+            "name": name,
+            "status": "completed",
+            "conclusion": conclusion,
+            "run_attempt": 1,
+            "created_at": f"2027-01-01T05:{run_id:02d}:00Z",
+        },
+        sha=sha,
+    )
+
+
+@pytest.mark.parametrize("turns", ["true", "false"])
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out"])
+@pytest.mark.parametrize("own", [(), (finished("Deploy Backend", 30),)], ids=["deploys-nothing", "deploys-the-other"])
+def test_a_dispatched_run_fails_when_an_older_deploy_did_not_succeed(
+    tmp_path: Path, own: tuple[dict[str, object], ...], conclusion: str, turns: str
+) -> None:
+    """The target contains the older commit, so staging without that deploy does not hold the target."""
+    gate = run_gate(
+        tmp_path,
+        {
+            **SETTLED,
+            ON_COMMIT: [runs(*own)],
+            ON_BRANCH: [runs(*own, older_deploy(7, conclusion), older_deploy(3, "success"))],
+        },
+        EVENT_NAME="workflow_dispatch",
+        STAGING_TURNS=turns,
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "false"
+    assert gate.outputs["failed"] == f"Frontend Deploy run 7 attempt 1 on {BEFORE[:7]} concluded {conclusion}"
+
+
+@pytest.mark.parametrize("turns", ["true", "false"])
+@pytest.mark.parametrize(
+    "others",
+    [
+        (older_deploy(7, "failure"), older_deploy(9, "success")),
+        (older_deploy(7, "success"), older_deploy(9, "failure", sha=OTHER_SHA)),
+    ],
+    ids=["later-success", "newer-commit-failed"],
+)
+def test_a_dispatched_run_ignores_a_cleared_failure_and_a_newer_commits(
+    tmp_path: Path, others: tuple[dict[str, object], ...], turns: str
+) -> None:
+    """A later green run deployed the older commit's work, and a newer commit is not part of the target."""
+    gate = run_gate(
+        tmp_path,
+        {**SETTLED, ON_COMMIT: [runs()], ON_BRANCH: [runs(*others)]},
+        EVENT_NAME="workflow_dispatch",
+        STAGING_TURNS=turns,
+    )
+    assert gate.process.returncode == 0, gate.log
+    assert gate.outputs["run"] == "true"
+    assert gate.outputs["failed"] == ""
+
+
+@pytest.mark.parametrize("missing", [HISTORY, ON_BRANCH])
+def test_a_dispatched_run_never_runs_the_suite_when_older_deploys_cannot_be_read(tmp_path: Path, missing: str) -> None:
+    """Without GitHub's answer an older failure could be hidden, so the run fails and publishes nothing."""
+    fixture = {path: answers for path, answers in SETTLED.items() if path != missing}
+    gate = run_gate(tmp_path, {**fixture, ON_COMMIT: [runs()]}, EVENT_NAME="workflow_dispatch")
+    assert gate.process.returncode == 1
+    assert gate.outputs == {}
+    assert "no check run was published" in gate.log
 
 
 @pytest.mark.parametrize("event", ["push", "workflow_run"])
