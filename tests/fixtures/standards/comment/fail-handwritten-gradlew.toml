@@ -1,0 +1,16 @@
+description = "A hand-written file named gradlew is checked for comments and file-wide directives."
+expect = [
+  "scripts/gradlew:2: directive-scope",
+  "scripts/gradlew:3: comment",
+]
+
+[event]
+title = "PLAT-1: Add the Android project"
+
+[head]
+"scripts/gradlew" = '''
+#!/bin/sh
+# shellcheck disable=SC2086
+# explain
+echo $1
+'''

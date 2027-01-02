@@ -25,6 +25,7 @@ Rules over a pull request only:
   the declared license header, the `# vX.Y.Z` trailer after a SHA-pinned `uses:`, and a
   line whose old counterpart in the same hunk already had a comment are exempt. Files
   a tool writes, such as `.terraform.lock.hcl` and `pnpm-lock.yaml`, are not scanned.
+  A `gradlew` is skipped only while it is byte for byte a known Gradle wrapper script.
 * `directive-scope`: no added directive that disables checks for a whole file or block,
   or for every rule on a line.
 * `pr-title`: the title is `KEY-N: Capitalised sentence`, at most 100 characters; a
@@ -46,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -200,6 +202,11 @@ UNSCOPED: tuple[tuple[re.Pattern[str], str], ...] = (
 SHELLCHECK_FILE_SCOPE = re.compile(r"shellcheck\s+disable=")
 SHELL_SUFFIXES = frozenset({".sh", ".bash"})
 GENERATED_FILES = frozenset({".terraform.lock.hcl", "pnpm-lock.yaml"})
+GRADLE_WRAPPER = "gradlew"
+GRADLE_WRAPPER_SHA256: Mapping[str, str] = {
+    "8.14": "b187b4c52e749f5760afdd6fadc31b2a98ad35fb249bf0dff03b72650f320409",
+    "9.8.2": "a5a5c199ba02189ae8c46a334223371a20599d9c298ef65e7540ede4a3f72d59",
+}
 CI_WORKFLOWS = frozenset(
     {
         PurePosixPath(".github/workflows/ci.yml"),
@@ -439,6 +446,22 @@ def is_version_trailer(
     return bool(PINNED_USES.match(before) and VERSION_TRAILER.fullmatch(comment.body))
 
 
+def is_gradle_wrapper(path: PurePosixPath, text: str) -> bool:
+    """Tell whether a file is an unedited Gradle wrapper script.
+
+    Args:
+        path: The file.
+        text: The file's contents.
+
+    Returns:
+        True when it is named `gradlew` and its SHA-256 is one recorded for a
+        Gradle version.
+
+    """
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return path.name == GRADLE_WRAPPER and digest in GRADLE_WRAPPER_SHA256.values()
+
+
 @dataclass(frozen=True)
 class DiffScan:
     """Inputs for the rules that read the lines a pull request adds.
@@ -494,7 +517,7 @@ class DiffScan:
             if change.path.name in GENERATED_FILES:
                 continue
             text = self.show(self.head, change.path)
-            if text is None:
+            if text is None or is_gradle_wrapper(change.path, text):
                 continue
             language = language_of(change.path, text)
             if language is None:
