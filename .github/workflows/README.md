@@ -5622,7 +5622,7 @@ tag moved and put back between two runs is not seen.
 ## `advisory-watch.yml`
 
 Not reusable: it runs only in this repository, every six hours and on `workflow_dispatch`, and
-only on `main`. Since 3.205.0 (PLAT-1107). It finds a newly published advisory before an
+only on `main`. Since 3.206.0 (PLAT-1107). It finds a newly published advisory before an
 unrelated pull request does, and gives it a ticket.
 
 It reads every `uv.lock`, `package-lock.json` and `pnpm-lock.yaml` on the default branch and
