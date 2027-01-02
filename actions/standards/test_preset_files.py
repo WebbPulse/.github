@@ -373,3 +373,132 @@ def test_an_unreadable_source_fails(
     """
     assert sync([], tmp_path / "absent", shipped) == 1
     assert "::error::Could not compare the presets" in capsys.readouterr().out
+
+
+def test_require_all_passes_when_every_release_is_shipped(
+    source: Path, shipped: Path
+) -> None:
+    """The scheduled run is green when nothing is missing.
+
+    Args:
+        source: The stand-in repository.
+        shipped: The shipped presets.
+
+    """
+    assert sync(["--require-all"], source, shipped) == 0
+
+
+def test_require_all_fails_on_a_newer_release_and_prints_the_command(
+    source: Path, shipped: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The scheduled run goes red when a release was not shipped, even an identical one.
+
+    Args:
+        source: The stand-in repository.
+        shipped: The shipped presets.
+        capsys: The pytest output capture fixture.
+
+    """
+    release(source, "0.12.0", "a = 2\n")
+    assert sync(["--require-all"], source, shipped) == 1
+    printed = capsys.readouterr().out
+    assert "::error::Presets not shipped yet for 0.12.0." in printed
+    assert "python3 actions/standards/sync_presets.py --write" in printed
+
+
+def test_require_all_fails_when_a_shipped_tag_moved(
+    source: Path, shipped: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The scheduled run still compares versions that are already shipped.
+
+    Args:
+        source: The stand-in repository.
+        shipped: The shipped presets.
+        capsys: The pytest output capture fixture.
+
+    """
+    run_git(source, "tag", "--delete", "v0.10.0")
+    release(source, "0.10.0", "a = 9\n")
+    assert sync(["--require-all"], source, shipped) == 1
+    assert "webbpulse-python v0.10.0 published" in capsys.readouterr().out
+
+
+def test_require_all_fails_when_the_source_is_unreadable(
+    tmp_path: Path, shipped: Path
+) -> None:
+    """The scheduled run never passes because it could not fetch.
+
+    Args:
+        tmp_path: The pytest temporary directory.
+        shipped: The shipped presets.
+
+    """
+    assert sync(["--require-all"], tmp_path / "absent", shipped) == 1
+
+
+def test_require_all_fails_when_no_release_tag_is_found(
+    source: Path, shipped: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An empty list of releases is a failure, not nothing to do.
+
+    Args:
+        source: The stand-in repository.
+        shipped: The shipped presets.
+        capsys: The pytest output capture fixture.
+
+    """
+    run_git(source, "tag", "vnext")
+    for version in ("0.9.0", "0.10.0", "0.11.0"):
+        run_git(source, "tag", "--delete", f"v{version}")
+    assert sync(["--require-all"], source, shipped) == 1
+    assert "no webbpulse-python release tag was found" in capsys.readouterr().out
+
+
+def test_require_all_fails_when_the_newest_release_has_no_presets(
+    source: Path, shipped: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Moving the presets in webbpulse-python cannot leave the scheduled run green.
+
+    Args:
+        source: The stand-in repository.
+        shipped: The shipped presets.
+        capsys: The pytest output capture fixture.
+
+    """
+    run_git(source, "rm", "-r", "--quiet", sync_presets.SOURCE_DIRECTORY)
+    run_git(source, "commit", "--quiet", "--message", "Move the presets")
+    run_git(source, "tag", "v0.12.0")
+    assert sync(["--require-all"], source, shipped) == 1
+    assert "v0.12.0 publishes no ruff.toml" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "tag", ["v0.12.0-rc1", "v0.12", "vnext", "v0.12.0;id", "v0.12.\u0663"]
+)
+def test_a_tag_that_is_not_a_release_is_ignored(
+    source: Path, shipped: Path, capsys: pytest.CaptureFixture[str], tag: str
+) -> None:
+    """Only strict vX.Y.Z tags count, and no other tag name is printed.
+
+    Args:
+        source: The stand-in repository.
+        shipped: The shipped presets.
+        capsys: The pytest output capture fixture.
+        tag: The tag name.
+
+    """
+    run_git(source, "tag", tag)
+    assert sync(["--require-all"], source, shipped) == 0
+    assert tag not in capsys.readouterr().out
+
+
+def test_write_and_require_all_cannot_be_combined(source: Path, shipped: Path) -> None:
+    """The scheduled mode can never rewrite the presets.
+
+    Args:
+        source: The stand-in repository.
+        shipped: The shipped presets.
+
+    """
+    with pytest.raises(SystemExit):
+        sync(["--require-all", "--write"], source, shipped)
