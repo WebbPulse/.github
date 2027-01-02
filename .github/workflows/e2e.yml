@@ -57,7 +57,9 @@ on:
         description: >-
           Set true when every listed deploy workflow runs staging-turn.yml before its other
           jobs. A deploy of a newer commit that is still held then neither delays nor supersedes
-          the suite. False counts every started deploy of a newer commit.
+          the suite, a Terraform run of a newer commit supersedes it, and a push run yields while
+          an older commit's deploy is unfinished. False counts every started deploy of a newer
+          commit.
         type: boolean
         required: false
         default: false
@@ -843,23 +845,45 @@ jobs:
               exit 0
             fi
 
+            unsettled_runs() {
+              local LISTED HELD
+              LISTED=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&per_page=100") || return 1
+              if [ "$STAGING_TURNS" != "true" ]; then
+                printf '%s\n' "$LISTED"
+                return
+              fi
+              HELD=$(gh api "repos/${REPOSITORY}/actions/runs?branch=$1&status=waiting&per_page=100") || return 1
+              printf '%s\n' "$LISTED" "$HELD" | jq -cs '{workflow_runs: (map(.workflow_runs[]) | unique_by(.id))}'
+            }
+
             ACTIVE=""
             HISTORY=""
+            REFUSED="the runs list, which the GitHub API refused"
             for ATTEMPT in $(seq 1 "$SETTLE_ATTEMPTS"); do
               if [ "$STAGING_TURNS" = "true" ] && [ -z "$HISTORY" ]; then
                 HISTORY=$(gh api "repos/${REPOSITORY}/commits?sha=${SHA}&per_page=100" | jq -ce 'map(.sha)') || HISTORY=""
               fi
-              if ! ACTIVE=$(gh api "repos/${REPOSITORY}/actions/runs?branch=${FALLBACK_BRANCH}&per_page=100" \
+              if ! ACTIVE=$(unsettled_runs "$FALLBACK_BRANCH" \
                 | jq -r --argjson names "$NAMES_JSON" --argjson history "${HISTORY:-null}" --arg sha "$SHA" \
                   '[.workflow_runs[] | select(.status != "completed" and .head_sha != $sha and ($history == null or (.head_sha as $head | $history | index($head))) and (.name as $name | $names | index($name))) | "\(.name) run \(.id) on \(.head_sha[0:7])"] | join(", ")'); then
-                ACTIVE="the runs list, which the GitHub API refused"
+                ACTIVE="$REFUSED"
               fi
               if [ -z "$ACTIVE" ]; then
                 break
               fi
+              if [ "$STAGING_TURNS" = "true" ] && [ "$ACTIVE" != "$REFUSED" ]; then
+                echo "::notice::${ACTIVE} has not finished, and its staging turn can hold it for an hour, so ${ENVIRONMENT} does not hold all of ${SHA} yet. This push run yields without a check run. The e2e run that deploy triggers verifies ${SHA}."
+                emit false "$SHA" "$ENVIRONMENT"
+                exit 0
+              fi
               echo "Waiting for ${ACTIVE} to finish, so the suite verifies a settled ${ENVIRONMENT} (attempt ${ATTEMPT}/${SETTLE_ATTEMPTS})."
               sleep "$SETTLE_POLL_SECONDS"
             done
+            if [ -n "$ACTIVE" ] && [ "$STAGING_TURNS" = "true" ]; then
+              echo "::warning::GitHub refused the runs list for $(( SETTLE_ATTEMPTS * SETTLE_POLL_SECONDS )) seconds, so an older deploy may still be unfinished. This push run yields without a check run; the next deploy on ${FALLBACK_BRANCH} triggers a suite."
+              emit false "$SHA" "$ENVIRONMENT"
+              exit 0
+            fi
             if [ -n "$ACTIVE" ]; then
               echo "::warning::Still waiting on ${ACTIVE} after $(( SETTLE_ATTEMPTS * SETTLE_POLL_SECONDS )) seconds; the suite runs against whatever is deployed now."
             fi
@@ -2659,6 +2683,8 @@ jobs:
           BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           MAX_COMPARES: "20"
           STAGING_TURNS: ${{ inputs.staging-turns }}
+          WORKSPACES: ${{ inputs.terraform-workspaces }}
+          PLANE_CHECK: webbpulse-terraform
         run: |
           set -uo pipefail
 
@@ -2669,6 +2695,43 @@ jobs:
 
           mapfile -t NAMES < <(echo "$DEPLOY_WORKFLOWS" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' || true)
           NAMES_JSON=$(printf '%s\n' "${NAMES[@]}" | jq -R . | jq -sc 'map(select(. != ""))')
+          declare -A STATUSES=()
+
+          supersede_by() {
+            echo "::notice::$2 reached ${E2E_ENVIRONMENT} from $1, which ${TARGET_SHA} does not contain, so this run publishes a neutral check and a later run publishes the real result."
+            echo "by=$1" >> "$GITHUB_OUTPUT"
+            echo "deploy=$2" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [ "$STAGING_TURNS" = "true" ]; then
+            if ! NEWER=$(gh api "repos/${REPOSITORY}/compare/${TARGET_SHA}...${BRANCH}" \
+              | jq -er 'if (.commits | length) < .total_commits then error("incomplete") else "listed", .commits[].sha end'); then
+              supersede_by unknown "A change GitHub could not rule out"
+            fi
+            mapfile -t SPACES < <(echo "$WORKSPACES" | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | grep -vx none || true)
+            while read -r OTHER; do
+              if [ "$OTHER" = "listed" ]; then
+                continue
+              fi
+              STATUSES[$OTHER]=ahead
+              for SPACE in "${SPACES[@]}"; do
+                CHECK=$(jq -rn --arg value "${PLANE_CHECK}/${SPACE}" '$value | @uri')
+                if ! APPLIES=$(gh api "repos/${REPOSITORY}/commits/${OTHER}/check-runs?check_name=${CHECK}&filter=all&per_page=100" \
+                  | jq -er --arg app "$PLANE_CHECK" \
+                    '[.check_runs[]
+                      | select(.app.slug == $app and .status != "queued")
+                      | select((.output.title // "") as $title
+                          | ["Planned and finished", "Run discarded", "Superseded by a newer commit"] | index($title) | not)]
+                     | length'); then
+                  supersede_by "$OTHER" "A Terraform run on ${SPACE} GitHub could not rule out"
+                fi
+                if [ "$APPLIES" -gt 0 ]; then
+                  supersede_by "$OTHER" "The Terraform run on ${SPACE}"
+                fi
+              done
+            done <<<"$NEWER"
+          fi
 
           if ! COMMITTED=$(gh api "repos/${REPOSITORY}/commits/${TARGET_SHA}" | jq -er '.commit.committer.date'); then
             echo "::warning::GitHub did not return the commit date of ${TARGET_SHA}, so this run cannot tell whether a newer deploy replaced ${E2E_ENVIRONMENT}; the check keeps the suite's result."
@@ -2681,8 +2744,9 @@ jobs:
                 | select(.head_sha != $sha
                     and ($turns != "true" or ((.event // "") | startswith("pull_request") | not))
                     and (.name as $name | $names | index($name))
-                    and (.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
-                    and .conclusion != "skipped")]
+                    and ($turns == "true"
+                      or ((.status as $status | ["queued", "waiting", "requested", "pending"] | index($status) | not)
+                        and .conclusion != "skipped")))]
                | sort_by(.created_at, .id)
                | .[]
                | "\(.head_sha) \(.id) \(.conclusion // .status) \(.name) run \(.id)"'); then
@@ -2695,7 +2759,7 @@ jobs:
             if [ "$STAGING_TURNS" != "true" ] || [ "$outcome" = "success" ]; then
               return 0
             fi
-            if ! started=$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" \
+            if ! started=$(gh api "repos/${REPOSITORY}/actions/runs/${run_id}/jobs?filter=all&per_page=100" \
               | jq -er 'if .total_count > (.jobs | length) then 1 else
                   [.jobs[]
                     | select((.name | endswith(" / Wait for the staging suite") | not)
@@ -2708,7 +2772,6 @@ jobs:
           }
 
           COMPARED=0
-          declare -A STATUSES=()
           while read -r OTHER RUN_ID OUTCOME DEPLOY; do
             if [ -z "$OTHER" ]; then
               continue
