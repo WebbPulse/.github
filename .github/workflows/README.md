@@ -3231,6 +3231,18 @@ commit nobody is looking at.
 
 Outputs: none. The result is the check run.
 
+### Checking the runner's package archive
+
+Playwright installs each browser's system packages from Ubuntu's archive. A runner can start
+with no Ubuntu archive configured, and apt then refreshes without an error and the install
+fails with a list of packages it cannot locate. Before installing a browser, `e2e-local.yml`,
+`e2e.yml` and `typescript-ci.yml` check that the archive is configured. They look up to four
+times, 10 seconds apart, then fail the job with one line that blames the runner. A healthy
+runner waits for nothing and the check makes no network call. Nothing else is retried, so a
+failed browser install or test still fails the job. An `install-command` that installs browsers
+itself runs before the check and is not covered: use `extra-browsers` instead. Since 3.211.0
+(PLAT-1159).
+
 ### Affected end to end selection
 
 `affected-tests: report` does for the pytest suite what it does for `typescript-ci.yml`'s
