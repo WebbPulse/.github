@@ -182,6 +182,15 @@ on:
         type: string
         required: false
         default: ""
+      extra-browsers:
+        description: >-
+          More Playwright browsers to install beside `browser`, from chromium, firefox and webkit,
+          separated by commas or whitespace. Each is launched once before the suite, and the job
+          fails if one cannot be installed or launched. They are cached with their system packages. Empty
+          installs only `browser`.
+        type: string
+        required: false
+        default: ""
       page-budget-config:
         description: >-
           Page-load budget file, relative to working-directory: {"runs": <int, default 5>,
@@ -912,12 +921,90 @@ jobs:
             echo "::notice::playwright is not in the e2e group, so the browser groups are skipped."
           fi
 
+      - name: Read the extra browsers
+        id: extra-browsers
+        if: inputs.extra-browsers != ''
+        env:
+          BROWSER: ${{ inputs.browser }}
+          CHANNEL: ${{ inputs.browser-channel }}
+          EXTRA_BROWSERS: ${{ inputs.extra-browsers }}
+          PLAYWRIGHT_VERSION: ${{ steps.playwright-version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PLAYWRIGHT_VERSION" ]; then
+            echo "::error::extra-browsers is set, but playwright is not in the e2e group, so no browser can be installed."
+            exit 1
+          fi
+          names=()
+          for name in $(printf '%s' "$EXTRA_BROWSERS" | tr ',' ' ' | tr '[:upper:]' '[:lower:]'); do
+            case "$name" in
+              chromium | firefox | webkit) ;;
+              *)
+                echo "::error::extra-browsers may name only chromium, firefox and webkit."
+                exit 1
+                ;;
+            esac
+            if [ "$name" != "$BROWSER" ]; then
+              names+=("$name")
+            fi
+          done
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "extra-browsers names no browser besides $BROWSER, so nothing more is installed."
+            exit 0
+          fi
+          sorted=$(printf '%s\n' "${names[@]}" | sort -u | paste -sd ' ' -)
+          selection="${ImageOS:-unknown}-${RUNNER_ARCH}-${PLAYWRIGHT_VERSION}-${BROWSER}${CHANNEL:+-$CHANNEL}-with-${sorted// /+}"
+          {
+            echo "names=$sorted"
+            echo "browsers-prefix=playwright-browsers-${selection}-"
+            echo "packages-prefix=playwright-packages-${selection}-"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Restore the playwright browser cache
-        if: steps.playwright-version.outputs.version != ''
+        if: steps.playwright-version.outputs.version != '' && steps.extra-browsers.outputs.names == ''
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: ms-playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}-${{ inputs.browser }}${{ inputs.browser-channel != '' && format('-{0}', inputs.browser-channel) || '' }}
+
+      - name: Restore the cache of several browsers
+        id: browsers-cache
+        if: steps.extra-browsers.outputs.names != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.extra-browsers.outputs.browsers-prefix }}
+
+      - name: Restore the browsers' system packages
+        id: browser-packages
+        if: steps.extra-browsers.outputs.names != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/playwright-packages
+          key: ${{ steps.extra-browsers.outputs.packages-prefix }}${{ github.run_id }}
+          restore-keys: ${{ steps.extra-browsers.outputs.packages-prefix }}
+
+      - name: Check the cached system packages
+        if: steps.browser-packages.outputs.cache-matched-key != ''
+        env:
+          APT_ARCHIVES: /var/cache/apt/archives
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          apt-cache dumpavail | sed -n 's/^SHA256: //p' | sort -u > "$RUNNER_TEMP/known-packages"
+          kept=0
+          dropped=0
+          while IFS= read -r -d '' package; do
+            digest=$(sha256sum < "$package")
+            if grep -qxF "${digest%% *}" "$RUNNER_TEMP/known-packages"; then
+              sudo install -m 0644 "$package" "$APT_ARCHIVES/"
+              kept=$((kept + 1))
+            else
+              dropped=$((dropped + 1))
+            fi
+          done < <(find "$HOME/.cache/playwright-packages" -maxdepth 1 -type f -name '*.deb' -print0)
+          echo "$kept cached packages match Ubuntu's package index; $dropped do not and are not used."
 
       - name: Install the browser
         if: steps.playwright-version.outputs.version != ''
@@ -940,6 +1027,87 @@ jobs:
           if [ "$channel" != "chromium" ]; then
             python -m playwright install --with-deps "$channel"
           fi
+
+      - name: Install the extra browsers
+        id: extra-install
+        if: steps.extra-browsers.outputs.names != ''
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          NAMES: ${{ steps.extra-browsers.outputs.names }}
+          BROWSER: ${{ inputs.browser }}
+          CHANNEL: ${{ inputs.browser-channel }}
+          MATCHED_KEY: ${{ steps.browsers-cache.outputs.cache-matched-key }}
+        run: |
+          set -euo pipefail
+          read -ra names <<< "$NAMES"
+          launch_all() {
+            python - "$BROWSER" "${names[@]}" <<'PY'
+          """Launch each browser, so one that is missing fails the job instead of skipping its tests."""
+
+          import os
+          import sys
+
+          from playwright.sync_api import sync_playwright
+
+          channel = os.environ["CHANNEL"].strip().lower() or None
+          with sync_playwright() as playwright:
+              for position, name in enumerate(sys.argv[1:]):
+                  browser = getattr(playwright, name).launch(channel=channel if position == 0 else None)
+                  browser.new_page().goto("about:blank")
+                  print(f"{name} {browser.version} launches")
+                  browser.close()
+          PY
+          }
+          save=false
+          if [ -z "$MATCHED_KEY" ]; then
+            save=true
+          fi
+          python -m playwright install --with-deps "${names[@]}"
+          if ! launch_all; then
+            echo "::warning::A browser did not launch, so the browsers are downloaded again. Restored cache: ${MATCHED_KEY:-none}. The next push run that downloads them saves a fresh copy."
+            save=true
+            rm -rf "$HOME/.cache/ms-playwright"
+            python -m playwright install --with-deps "$BROWSER" "${names[@]}"
+            launch_all
+          fi
+          echo "save=$save" >> "$GITHUB_OUTPUT"
+
+      - name: Save the cache of several browsers
+        if: steps.extra-install.outputs.save == 'true' && github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.extra-browsers.outputs.browsers-prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect the browsers' system packages
+        id: collected-packages
+        if: steps.extra-browsers.outputs.names != '' && github.event_name == 'push'
+        env:
+          APT_ARCHIVES: /var/cache/apt/archives
+          MATCHED_KEY: ${{ steps.browser-packages.outputs.cache-matched-key }}
+          PREFIX: ${{ steps.extra-browsers.outputs.packages-prefix }}
+        run: |
+          set -euo pipefail
+          packages="$HOME/.cache/playwright-packages"
+          rm -rf "$packages"
+          mkdir -p "$packages"
+          find "$APT_ARCHIVES" -maxdepth 1 -type f -name '*.deb' -exec cp {} "$packages/" \;
+          if [ -z "$(ls -A "$packages")" ]; then
+            echo "No system package was downloaded, so there is nothing to save."
+            exit 0
+          fi
+          digest=$(cd "$packages" && sha256sum -- *.deb | sha256sum)
+          key="${PREFIX}${digest%% *}"
+          if [ "$key" != "$MATCHED_KEY" ]; then
+            echo "key=$key" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save the browsers' system packages
+        if: steps.collected-packages.outputs.key != '' && github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/playwright-packages
+          key: ${{ steps.collected-packages.outputs.key }}
 
       - name: Resolve the page-load budget
         id: page-budget-setup
