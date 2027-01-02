@@ -1037,7 +1037,8 @@ jobs:
               "",
               `${process.env.FAILED}, so the environment does not hold this commit and the suite did not run.`,
               "",
-              "Re-run the deploy to green; the e2e run its completion triggers publishes a fresh check.",
+              "Get that deploy to green; the e2e run its completion triggers publishes a fresh check.",
+              "Re-run it, or, if it was dispatched with inputs that made it fail on purpose, such as a canary fault injection, dispatch a clean deploy instead: a re-run repeats the same inputs.",
             ].join("\n");
             await github.rest.checks.create({
               owner: context.repo.owner,

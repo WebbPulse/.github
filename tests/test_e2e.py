@@ -891,6 +891,14 @@ def test_gate_publishes_the_failed_deploy_on_the_deployed_commit() -> None:
     assert "head_sha: process.env.TARGET_SHA" in script
 
 
+def test_failed_deploy_check_says_when_to_dispatch_a_clean_deploy() -> None:
+    """A re-run repeats a fault injection's inputs, so the check offers a clean dispatch beside the re-run."""
+    step = next(step for step in gate_steps() if step.get("name") == "Publish the failed deploy as the check run")
+    script = step["with"]["script"]
+    assert "Re-run it" in script
+    assert "dispatch a clean deploy instead: a re-run repeats the same inputs" in script
+
+
 HEAD_OF_STAGING = "e" * 40
 BRANCH_HEAD = "repos/WebbPulse/Example/branches/staging"
 TO_NEWER = f"repos/WebbPulse/Example/compare/{SHA}...{HEAD_OF_STAGING}"
