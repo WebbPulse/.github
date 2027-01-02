@@ -30,6 +30,8 @@ the templates and some examples, are here and are public.
   as an artifact only after scanning it for credentials;
   [`actions/staging-turn`](actions/staging-turn/action.yml), which judges whether a
   staging deploy must hold for the suite on an older commit, for `staging-turn.yml`;
+  [`actions/visual-review`](actions/visual-review/action.yml), which compares a pull
+  request's page captures with the base branch's and draws contact sheets;
   [`actions/dependency-pins`](actions/dependency-pins/action.yml), which fails on
   unhashed lockfiles, floating installs, undigested images and unlocked Terraform;
   [`actions/all-needs-passed`](actions/all-needs-passed/action.yml), the body of every
@@ -112,6 +114,8 @@ secrets and behaviour.
   gating the check on new High risk alerts (since 3.87.0).
 - [`e2e-local.yml`](.github/workflows/README.md#e2e-localyml) runs the same suite on pull
   requests against a stack built from source on the runner.
+- [`visual-review.yml`](.github/workflows/README.md#visual-reviewyml) compares the pages a
+  pull request captured with the base branch's and names what changed in one comment.
 - [`codeartifact-publish-python.yml`](.github/workflows/README.md#codeartifact-publish-pythonyml-and-codeartifact-publish-npmyml)
   builds a Python package with uv and publishes it to CodeArtifact, skipping a version
   that is already published.
